@@ -112,6 +112,13 @@ class AgentComms:
                 reviewed_at TIMESTAMP
             );
         """)
+        await self._pg_execute("""
+            CREATE TABLE IF NOT EXISTS bbb_daily_summaries (
+                id SERIAL PRIMARY KEY,
+                summary TEXT,
+                created_at TIMESTAMP DEFAULT NOW()
+            );
+        """)
 
     async def save_state(self, key, value):
         state_json = json.dumps({key: value})
@@ -191,7 +198,11 @@ class AgentComms:
              verified_hash_val, proof_hash_val,
              submission.get('status', 'PENDING_FLEET1_REVIEW'), payload_meta)
         
-        print(f"[{self.agent_name}] ✅ Successfully committed {rev_id} with Proof Hash: {proof_hash_val[:16]}...")
+        # proof_hash_val can be None when a submission carries no
+        # proof/evidence/verified hash (see fix #5 key mismatches);
+        # never crash the handoff on its own success message.
+        proof_display = (proof_hash_val or "none")[:16]
+        print(f"[{self.agent_name}] ✅ Successfully committed {rev_id} with Proof Hash: {proof_display}...")
 
     async def save_bounty_lifecycle(
         self, bounty_id: str, bounty_title: str, platform: str, payout_usd: float,

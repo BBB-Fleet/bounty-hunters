@@ -58,6 +58,16 @@ async def setup_db():
     """)
     print("Created bbb_bounty_master_ledger.")
 
+    print("Creating bbb_daily_summaries table...")
+    await conn.execute("""
+        CREATE TABLE IF NOT EXISTS bbb_daily_summaries (
+            id SERIAL PRIMARY KEY,
+            summary TEXT,
+            created_at TIMESTAMP DEFAULT NOW()
+        );
+    """)
+    print("Created bbb_daily_summaries.")
+
     await conn.close()
     print("Database setup complete.")
 

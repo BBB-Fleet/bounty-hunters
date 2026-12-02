@@ -424,7 +424,7 @@ async def run(
 
     # Fallback: scan source files for EVM contract address if not explicitly passed in target
     if not contract_address and source_files:
-        address_pattern = [re.com](https://re.com)pile(r"0x[a-fA-F0-9]{40}")
+        address_pattern = re.compile(r"0x[a-fA-F0-9]{40}")
         for file_info in source_files:
             content = file_info.get("content", "")
             matches = address_pattern.findall(content)

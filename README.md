@@ -44,7 +44,7 @@ Fleet 2 operates on a **17-Run Daily Cycle** (~85-minute interval loop):
 | 4 | **Sandbox & War Room** | Specialists (3–7) + Agent 8 (Watchdog) | Watchdog builds private sandbox, guards firewall against data leakage, specialists write PoC |
 | 5 | **3-Trial Consensus** | Agent 10 (Boss) | 3-Trial Consensus: 1. Did it work? 2. Peer agreement? 3. Unanimous 3rd try pass (100% agreement or DENIED) |
 | 6 | **Platform Formatting** | Agent 9 (Broadcaster) | Formats report layout to match target platform standards (Immunefi, Code4rena, Sherlock, disclose.io) for PDF rendering |
-| 7 | **Handoff & Invoice** | Agent 2 (Accountant) + Agent 11 (Closer) | Wipes sandbox cleanly, signs SHA-256 evidence chain, and commits to Neon `bbb_fleet_handoff` for Fleet 1 |
+| 7 | **Handoff & Invoice** | Agent 2 (Accountant) + Agent 11 (Closer) | Wipes sandbox cleanly, signs SHA-256 evidence chain, and commits to Neon `bbb_bounty_master_ledger` for Fleet 1 |
 
 ---
 
@@ -71,7 +71,7 @@ Fleet 2 operates on a **17-Run Daily Cycle** (~85-minute interval loop):
 
 - **Compute**: GitHub Actions / Cloud Runner
 - **LLM**: Groq API free tier / Ollama local
-- **Database**: Neon Postgres (`bounty_` table prefix & `bbb_fleet_handoff`)
+- **Database**: Neon Postgres (`bbb_bounty_master_ledger` handoff table)
 - **Cache**: Upstash Redis (`bounty:` key prefix)
 - **Payout**: Splits.org Mercenary Vault (`0xc87c3e8CB21e5A630Baf8D38b2060aCBb047afCb`)
 

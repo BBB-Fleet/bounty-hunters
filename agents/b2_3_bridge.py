@@ -37,9 +37,9 @@ def pure_keccak256(data: bytes) -> bytes:
 
     r = 136
     padded = bytearray(data)
-    [padded.app](https://padded.app)end(0x01)
+    padded.append(0x01)
     while len(padded) % r != 0:
-        [padded.app](https://padded.app)end(0x00)
+        padded.append(0x00)
     padded[-1] |= 0x80
 
     for b in range(0, len(padded), r):

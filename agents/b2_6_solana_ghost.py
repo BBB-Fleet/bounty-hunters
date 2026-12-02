@@ -30,23 +30,23 @@ def calculate_repository_risk_score(repo_data: dict) -> dict:
         content = f.get("content", "")
         if "eval(unescape(" in content or "\\x" * 10 in content:
             risk_score += 40
-            [flags.app](https://flags.app)end("Obfuscated code detected")
+            flags.append("Obfuscated code detected")
 
         # 2. Dangerous install scripts (e.g., hidden curl|bash)
         if f.get("path", "").endswith(".sh") or "Makefile" in f.get("path", ""):
             if "curl " in content and "| bash" in content:
                 risk_score += 50
-                [flags.app](https://flags.app)end("Suspicious shell execution (curl | bash)")
+                flags.append("Suspicious shell execution (curl | bash)")
 
         # 3. Cryptocurrency Miners
         if "stratum+tcp://" in content or "xmrig" in content.lower():
             risk_score += 100
-            [flags.app](https://flags.app)end("Cryptocurrency miner signatures detected")
+            flags.append("Cryptocurrency miner signatures detected")
 
         # 4. Binary Blobs disguised as text or hidden inside JSON
         if len(content) > 10000 and content.count("\\0") > 50:
             risk_score += 60
-            [flags.app](https://flags.app)end("Suspicious binary blob detected in source file")
+            flags.append("Suspicious binary blob detected in source file")
 
     # Determine Risk Category
     if risk_score >= 80:
