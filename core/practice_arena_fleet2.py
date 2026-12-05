@@ -129,19 +129,30 @@ async def review_and_file_practice_submission(
         f"AGENT'S SUBMITTED FINDINGS:\n{agent_vulnerabilities_found[:1200]}\n\n"
         f"INSTRUCTIONS:\n"
         f"Provide a structured evaluation with EXACTLY these 3 sections:\n"
-        f"1. VERDICT & SCORE (e.g. 90/100 - APPROVED FOR FLEET 1 REVIEW)\n"
+        f"1. VERDICT & SCORE (e.g. 78/100 - NEEDS MORE EVIDENCE)\n"
         f"2. RIGHT DOINGS (What the agent identified correctly regarding scope and contracts)\n"
         f"3. WRONG DOINGS & LESSONS (Actionable notes for Fleet 1 manual review)\n\n"
+        f"Do not approve a finding unless it cites concrete evidence (a demonstrated exploit or a "
+        f"verified on-chain signal). When evidence is missing, say so plainly.\n\n"
         f"Keep the feedback constructive, precise, and under 250 words."
     )
 
     feedback = await query_llm(prompt)
     if not feedback or "unavailable" in feedback.lower():
+        # Honest fallback (fix #6): the old code fabricated a
+        # "90/100 - APPROVED FOR FLEET 1 REVIEW" verdict with invented
+        # praise ("correctly scoped ... verified balance invariant
+        # logic") whenever the LLM was unreachable. An unevaluated
+        # finding is recorded as UNEVALUATED — never approved.
         feedback = (
-            f"1. VERDICT & SCORE: 90/100 - APPROVED FOR FLEET 1 REVIEW\n"
-            f"2. RIGHT DOINGS: Correctly scoped {target_file} and verified balance invariant logic.\n"
-            f"3. WRONG DOINGS & LESSONS: Ensure all test assertions are linked before Fleet 1 final approval."
+            "1. VERDICT & SCORE: NOT EVALUATED — LLM feedback unavailable; no approval granted.\n"
+            "2. RIGHT DOINGS: Not evaluated (no LLM feedback received).\n"
+            "3. WRONG DOINGS & LESSONS: Re-run the evaluation when the LLM is reachable. "
+            "This finding must NOT be treated as approved or staged as verified."
         )
+        evaluated = False
+    else:
+        evaluated = True
 
     # Render PDF Report
     pdf = Fleet2PracticePDF()
@@ -208,9 +219,14 @@ async def review_and_file_practice_submission(
                     platform_url, repo_url, severity, vulnerability_type, estimated_payout,
                     consensus_trials, status, fleet1_review_notes, proof_hash, payload, created_at
                 ) VALUES ($1, 'fleet2', 'AUDIT_RUN', 'practice_arena', $2, $3, $4, $5, 'AUDITED', $6, 0.0, 1, 'PENDING_FLEET1_REVIEW', $7, $8, $9, NOW())
-                ON CONFLICT (review_id) DO UPDATE SET 
-                    payload = EXCLUDED.payload, 
-                    status = 'PENDING_FLEET1_REVIEW',
+                ON CONFLICT (review_id) DO UPDATE SET
+                    payload = EXCLUDED.payload,
+                    -- Never overwrite a Fleet 1-side decision (fix #7).
+                    status = CASE
+                        WHEN bbb_bounty_master_ledger.status IN ('FLEET1_APPROVED', 'FLEET1_REJECTED', 'FLEET1_REVIEW_HOLD')
+                        THEN bbb_bounty_master_ledger.status
+                        ELSE 'PENDING_FLEET1_REVIEW'
+                    END,
                     created_at = NOW()
             """, rev_id, target_id, f"Audit: {repo_name}", repo_url, repo_url, category, feedback[:1000], proof_hash, payload_json)
 
@@ -223,6 +239,7 @@ async def review_and_file_practice_submission(
         "target": repo_name,
         "agent": agent_name,
         "feedback": feedback,
+        "evaluated": evaluated,
         "pdf_path": pdf_path,
         "proof_hash": proof_hash,
     }
@@ -254,10 +271,14 @@ async def main():
     print(f"URL: {target.get('repo_url')} | Scope: {', '.join(target.get('vulnerability_types', []))}")
     print("=" * 75)
 
+    # Standalone demo only. These are SAMPLE findings, not a real audit:
+    # they assert a vulnerability with no evidence and must never be
+    # treated as a verified finding. The runner's practice cycle always
+    # supplies real specialist output instead.
     sample_findings = (
-        "Found critical reentrancy vulnerability in withdrawal logic. "
-        "State _balances[msg.sender] updated after external call msg.sender.call{value: amount}. "
-        "Attacker contract can execute recursive fallback function to drain contract vault."
+        "SAMPLE FINDINGS ONLY (not a real audit, no evidence attached): "
+        "hypothesized reentrancy in withdrawal logic — state _balances[msg.sender] "
+        "updated after an external call. UNVERIFIED: no PoC, no on-chain signal."
     )
     result = await review_and_file_practice_submission(1, "B2 Scanner", target, sample_findings)
     print("\n[B2 Boss Practice Feedback Summary]:")

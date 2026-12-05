@@ -13,13 +13,15 @@
 
 ## Architectural Overview
 
-BBB Fleet 2 operates purely on logic, zero capital, and strict peer consensus. The fleet is a cloud-based autonomous bounty hunting system that discovers, analyzes, solves, and submits real bounties across open AI-friendly bug bounty platforms.
+BBB Fleet 2 operates purely on logic, zero capital, and strict peer consensus. The fleet is a cloud-based autonomous bounty hunting system that discovers, analyzes, and verifies real bounties across open AI-friendly bug bounty platforms — and stages verified findings for Fleet 1 review. **The fleet never submits to any bounty platform; submission is always Blade's, by hand.**
 
-### 17-Run Daily Schedule
+### Daily Run Schedule (reconciled, fix #8)
 
-Fleet 2 operates on a **17-Run Daily Cycle** (~85-minute interval loop):
-- **1 Practice Run** (Cycle 1): Curated Daily Target Arena for continuous model alignment and validation.
-- **16 Real Vulnerability Runs** (Cycles 2–17): Real money-generating vulnerability discovery across the 12 Master Sources (1 vulnerability hunt per run).
+One scheduled run per day, driven by `.github/workflows/deploy-v3.yml`:
+- **When**: daily at **06:00 UTC** (~midnight CST), `0 6 * * *`. Job timeout 300 minutes.
+- **Cycle 0 — Practice Run**: one curated Daily Target Arena audit (Damn Vulnerable DeFi, rotating by day) with findings from a real specialist run — never canned text. Practice never blocks the real run.
+- **Cycles 1–16 — Real Vulnerability Runs**: the scanner runs **once** per daily run; cycle *i* processes bounty *i−1* from that single scan — one bounty per cycle, 16 bounties max per day.
+- **Manual hunts**: `.github/workflows/manual_hunt.yml` (`workflow_dispatch`) runs the same runner for one program URL via `TARGET_BOUNTY_URL`, plus the practice cycle.
 
 ---
 

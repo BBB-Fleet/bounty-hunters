@@ -71,8 +71,32 @@ GROQ_API_KEY: Optional[str] = os.environ.get("GROQ_API_KEY")
 NEON_CONNECTION_STRING: Optional[str] = os.environ.get("NEON_CONNECTION_STRING")
 UPSTASH_REDIS_URL: Optional[str] = os.environ.get("UPSTASH_REDIS_URL")
 UPSTASH_REDIS_TOKEN: Optional[str] = os.environ.get("UPSTASH_REDIS_TOKEN")
+ALCHEMY_API_KEY: Optional[str] = os.environ.get("ALCHEMY_API_KEY")
+GITHUB_TOKEN: Optional[str] = os.environ.get("GITHUB_TOKEN")
+# Hex-encoded 32-byte seed for the fleet's persistent Ed25519 evidence
+# key (fix #6). The fleet NEVER generates a signing key per run: a
+# fresh-random key makes every past signature unverifiable. Set this as
+# a GitHub repository secret (EVIDENCE_SIGNING_KEY); the Evidence agent
+# fails closed when it is absent.
+EVIDENCE_SIGNING_KEY: Optional[str] = os.environ.get("EVIDENCE_SIGNING_KEY")
 OLLAMA_BASE_URL: str = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
 OLLAMA_MODEL: str = os.environ.get("OLLAMA_MODEL", "llama3")
+
+# === Groq model IDs (fix #4, verified 2026-12-04 against Groq's own
+# deprecation page, console.groq.com/docs/deprecations) ===
+# - llama3-70b-8192: shut down 2025-08-30. Groq's recommended replacement
+#   was llama-3.3-70b-versatile, which itself was shut down 2026-08-16
+#   for free/developer-tier usage (enterprise contracts unaffected).
+# - llama-3.1-8b-instant: shut down 2026-08-16 for free/developer-tier
+#   usage. Groq's recommended replacement: openai/gpt-oss-20b.
+# Current production replacements (Groq Supported Models page):
+# - fast/cheap (was 8B instant): openai/gpt-oss-20b, 131K context
+# - quality (was 70B): openai/gpt-oss-120b, 131K context
+# Both carry developer-plan rate limits (250K TPM / 1K RPM) and per-token
+# pricing ($0.17/$0.36 and $0.33/$0.71 per 1M input/output). Do not
+# reintroduce a retired llama* ID without re-checking the deprecation page.
+GROQ_MODEL_FAST: str = "openai/gpt-oss-20b"
+GROQ_MODEL_QUALITY: str = "openai/gpt-oss-120b"
 
 # === 12-Agent Fleet Registry ===
 AGENTS: Dict[int, str] = {
@@ -295,6 +319,63 @@ SPECIALIST_MAPPING: Dict[BountyType, int] = {
     "web_vulnerability": 7,     # Agent 7: Minter (fallback)
 }
 
+# === Fleet 2: Practice Arena Catalog (fix #8) ===
+# Real, public Damn Vulnerable DeFi v4 challenge targets. Cycle 1 of the
+# daily run audits one of these (rotating by day of year) as training;
+# findings come from a real specialist run, never from canned text.
+# NOTE: practice_arena_fleet2.py imports this name — it previously did
+# not exist in this module, so the import always fell back to [].
+FLEET2_PRACTICE_CATALOG: List[Dict[str, str]] = [
+    {
+        "id": "PRAC-UNSTOPPABLE-01",
+        "name": "Damn-Vulnerable-DeFi / Unstoppable",
+        "repo_url": "https://github.com/tinchoabbate/damn-vulnerable-defi",
+        "platform": "practice_arena",
+        "platform_url": "https://github.com/tinchoabbate/damn-vulnerable-defi",
+        "target_file": "contracts/unstoppable/UnstoppableVault.sol",
+        "category": "defi_vulnerability",
+        "bounty_type": "defi_vulnerability",
+        "vulnerability_types": "Flash loan pool invariant balance check desynchronization; strict equality DoS",
+        "scope": "contracts/unstoppable/UnstoppableVault.sol",
+    },
+    {
+        "id": "PRAC-NAIVE-RECEIVER-02",
+        "name": "Damn-Vulnerable-DeFi / Naive Receiver",
+        "repo_url": "https://github.com/tinchoabbate/damn-vulnerable-defi",
+        "platform": "practice_arena",
+        "platform_url": "https://github.com/tinchoabbate/damn-vulnerable-defi",
+        "target_file": "contracts/naive-receiver/NaiveReceiverLenderPool.sol",
+        "category": "defi_vulnerability",
+        "bounty_type": "defi_vulnerability",
+        "vulnerability_types": "Flash loan fee griefing; unprotected receiver callback",
+        "scope": "contracts/naive-receiver/NaiveReceiverLenderPool.sol",
+    },
+    {
+        "id": "PRAC-TRUSTER-03",
+        "name": "Damn-Vulnerable-DeFi / Truster",
+        "repo_url": "https://github.com/tinchoabbate/damn-vulnerable-defi",
+        "platform": "practice_arena",
+        "platform_url": "https://github.com/tinchoabbate/damn-vulnerable-defi",
+        "target_file": "contracts/truster/TrusterLenderPool.sol",
+        "category": "defi_vulnerability",
+        "bounty_type": "defi_vulnerability",
+        "vulnerability_types": "Arbitrary external call via flash loan; allowance abuse",
+        "scope": "contracts/truster/TrusterLenderPool.sol",
+    },
+    {
+        "id": "PRAC-SELFIE-04",
+        "name": "Damn-Vulnerable-DeFi / Selfie",
+        "repo_url": "https://github.com/tinchoabbate/damn-vulnerable-defi",
+        "platform": "practice_arena",
+        "platform_url": "https://github.com/tinchoabbate/damn-vulnerable-defi",
+        "target_file": "contracts/selfie/SelfiePool.sol",
+        "category": "defi_vulnerability",
+        "bounty_type": "defi_vulnerability",
+        "vulnerability_types": "Flash loan governance vote manipulation; snapshot timing",
+        "scope": "contracts/selfie/SelfiePool.sol",
+    },
+]
+
 # === Fleet 2: Run Schedule ===
 # 17 runs x 84 min = 1,428 min, inside a 1,440-minute day. (85 min/run
 # drifted to 1,445 min, spilling the 17th run into the next day.)
@@ -334,11 +415,19 @@ class FleetConfig:
         default_factory=lambda: MappingProxyType(SPECIALIST_MAPPING)
     )
     groq_api_key: Optional[str] = GROQ_API_KEY
+    groq_model_fast: str = GROQ_MODEL_FAST
+    groq_model_quality: str = GROQ_MODEL_QUALITY
+    alchemy_api_key: Optional[str] = ALCHEMY_API_KEY
+    evidence_signing_key: Optional[str] = EVIDENCE_SIGNING_KEY
+    github_token: Optional[str] = GITHUB_TOKEN
     neon_connection_string: Optional[str] = NEON_CONNECTION_STRING
     upstash_redis_url: Optional[str] = UPSTASH_REDIS_URL
     upstash_redis_token: Optional[str] = UPSTASH_REDIS_TOKEN
     ollama_base_url: str = OLLAMA_BASE_URL
     ollama_model: str = OLLAMA_MODEL
+    practice_catalog: Tuple[Dict[str, str], ...] = field(
+        default_factory=lambda: tuple(FLEET2_PRACTICE_CATALOG)
+    )
     total_daily_runs: int = TOTAL_DAILY_RUNS
     real_bounty_runs_per_day: int = REAL_BOUNTY_RUNS_PER_DAY
     cycle_interval_minutes: int = CYCLE_INTERVAL_MINUTES

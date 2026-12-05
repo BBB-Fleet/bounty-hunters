@@ -101,40 +101,43 @@ def verify():
 
     print(f"[+] Verified target contract code exists at {{TARGET_ADDRESS}} (byte length: {{(len(code)-2)//2}} bytes)")
 
-    # Perform domain-specific on-chain inspection based on target title / bug class
+    # Perform domain-specific on-chain inspection based on target title / bug class.
+    # These reads are OBSERVATIONS ONLY. The old code set verified=True
+    # whenever any read returned a non-None value — i.e. whenever the
+    # contract merely existed and answered RPC — so every deployed
+    # contract "verified". That tautology is removed (fix #6).
     title_lower = TITLE.lower()
-    verified = False
+    slot0 = rpc_call(url, "eth_getStorageAt", [TARGET_ADDRESS, "0x0", "latest"])
+    owner_res = rpc_call(url, "eth_call", [{{"to": TARGET_ADDRESS, "data": "0x8da5cb5b"}}, "latest"])
+    print(f"[*] Storage slot 0: {{slot0}}")
+    print(f"[*] owner() call result: {{owner_res}}")
 
     if "4337" in title_lower or "paymaster" in title_lower:
-        # Check paymaster entrypoint / deposit / view function via eth_call
-        # getDeposit() selector 0xd8619370
+        # getDeposit() selector 0xd8619370 — observed, not a pass condition.
         res = rpc_call(url, "eth_call", [{{"to": TARGET_ADDRESS, "data": "0xd8619370"}}, "latest"])
-        # Or check slot 0 storage for paymaster owner / uninitialized state
-        slot0 = rpc_call(url, "eth_getStorageAt", [TARGET_ADDRESS, "0x0", "latest"])
-        print(f"[*] Paymaster slot 0 state: {{slot0}}")
         print(f"[*] Paymaster getDeposit response: {{res}}")
-        # If call succeeds or contract storage is readable, mark state verified
-        if slot0 is not None or res is not None:
-            verified = True
 
     elif "permit2" in title_lower or "router" in title_lower or "allowance" in title_lower:
-        # Check router / permit2 allowance or owner slot
-        slot0 = rpc_call(url, "eth_getStorageAt", [TARGET_ADDRESS, "0x0", "latest"])
         print(f"[*] Router storage slot 0: {{slot0}}")
-        if slot0 is not None:
-            verified = True
 
     else:
-        # General ERC721 / Vault / Contract state inspection
-        # totalSupply() 0x18160ddd or owner() 0x8da5cb5b
+        # totalSupply() 0x18160ddd — observed, not a pass condition.
         total_supply_res = rpc_call(url, "eth_call", [{{"to": TARGET_ADDRESS, "data": "0x18160ddd"}}, "latest"])
-        owner_res = rpc_call(url, "eth_call", [{{"to": TARGET_ADDRESS, "data": "0x8da5cb5b"}}, "latest"])
-        slot0 = rpc_call(url, "eth_getStorageAt", [TARGET_ADDRESS, "0x0", "latest"])
         print(f"[*] totalSupply() call result: {{total_supply_res}}")
-        print(f"[*] owner() call result: {{owner_res}}")
-        print(f"[*] Storage slot 0: {{slot0}}")
-        if slot0 is not None or total_supply_res is not None or owner_res is not None:
-            verified = True
+
+    # The PoC exits 0 ONLY on one concrete, demonstrable signal:
+    # an uninitialized owner — storage slot 0 all zeros AND owner()
+    # returning the zero address. Anything else is "no exploit
+    # demonstrated" and exits 1. This is a screening signal, not proof
+    # of exploitability; a pass still needs Fleet 1 + Blade review.
+    zero_slot = "0x" + "0" * 64
+    owner_is_zero = bool(
+        owner_res and owner_res != "0x"
+        and owner_res.lower().endswith("0" * 40)
+    )
+    verified = (slot0 == zero_slot and owner_is_zero)
+    if verified:
+        print(f"[+] Uninitialized owner confirmed for {{TARGET_ADDRESS}} (slot 0 zero, owner() is zero address).")
 
     if verified:
         print(f"[SUCCESS] Target {{TARGET_ADDRESS}} verified on-chain against Alchemy RPC.")
@@ -149,81 +152,71 @@ if __name__ == "__main__":
     return script
 
 
-def generate_dynamic_poc_and_draft(target_title: str, repo_url: str, contract_address: str = "") -> tuple[str, str, str]:
+def generate_dynamic_poc_and_draft(target_title: str, repo_url: str, contract_address: str = "", source_files: list = None) -> tuple[str, str, str]:
     """
     Generates (target_file, vulnerability_draft, executable_python_poc).
-    Included inside the writeup draft is a reference Foundry Solidity test structure for documentation,
-    while the actual executable pass/fail decision comes strictly from the real python PoC RPC verification.
+
+    Honesty rules (fix #6):
+    - The draft states an UNVERIFIED HYPOTHESIS keyed off the program
+      title, never a confirmed vulnerability. The old code asserted a
+      specific bug (paymaster bypass / Permit2 drain / reentrancy) as
+      fact with a root cause and impact, without any evidence from
+      source code. Nothing here claims the bug exists until a PoC
+      demonstrates it.
+    - target_file comes from actually fetched source when available;
+      otherwise it is "" (unknown), never a guessed path presented
+      as the vulnerable file.
+    - No contract address -> no PoC target: the caller must refuse to
+      generate a PoC (see run()). The zero address is never used as a
+      stand-in target.
     """
     title_lower = (target_title or "").lower()
-    target_addr = contract_address if contract_address else "0x0000000000000000000000000000000000000000"
+    target_addr = contract_address or ""
 
     if "4337" in title_lower or "paymaster" in title_lower:
-        target_file = "contracts/core/Paymaster.sol"
-        draft = (
-            f"VULNERABILITY: ERC-4337 Paymaster Signature Validation Bypass in `{target_file}`.\n"
-            f"TARGET ADDRESS: {target_addr}\n"
-            f"ROOT CAUSE: The `validatePaymasterUserOp` function fails to verify ECDSA signature malleability "
-            f"and does not invalidate the signature hash after execution, allowing valid UserOperation payloads to be replayed.\n"
-            f"IMPACT: CRITICAL. An attacker can drain the Paymaster's gas sponsorship deposit by replaying valid UserOperations.\n"
-            f"REMEDIATION: Implement OpenZeppelin's `ECDSA.recover` with strict `s` value bound checks and enforce an incrementing "
-            f"user nonce tracked within the Paymaster storage before approving gas sponsorship.\n\n"
-            f"--- FOUNDRY REFERENCE TEST (DOCUMENTATION ONLY) ---\n"
-            f"```solidity\n"
-            f"// SPDX-License-Identifier: MIT\n"
-            f"pragma solidity ^0.8.20;\n"
-            f"import \"forge-std/Test.sol\";\n\n"
-            f"contract PaymasterVerificationTest is Test {{\n"
-            f"    address public target = {target_addr};\n"
-            f"    function test_paymaster_state() public {{\n"
-            f"        assertTrue(target.code.length > 0, \"Target contract must be deployed on-chain\");\n"
-            f"    }}\n"
-            f"}}\n"
-            f"```"
-        )
+        vuln_class = "ERC-4337 Paymaster signature validation (hypothesis)"
+        suspected = "contracts/core/Paymaster.sol (title keyword match — NOT confirmed from source)"
     elif "permit2" in title_lower or "router" in title_lower or "allowance" in title_lower:
-        target_file = "contracts/routers/UniversalRouter.sol"
-        draft = (
-            f"VULNERABILITY: Arbitrary Token Transfer via Unchecked Permit2 Allowance in `{target_file}`.\n"
-            f"TARGET ADDRESS: {target_addr}\n"
-            f"ROOT CAUSE: The swap router does not validate that `msg.sender` owns the Permit2 signature parameters, "
-            f"permitting arbitrary callers to execute `permitTransferFrom` using previously broadcasted signature witness data.\n"
-            f"IMPACT: CRITICAL. Any user who granted max allowance to Permit2 can have their tokens drained.\n"
-            f"REMEDIATION: Bind `msg.sender` strictly to the Permit2 `spender` verification check within the router execution context.\n\n"
-            f"--- FOUNDRY REFERENCE TEST (DOCUMENTATION ONLY) ---\n"
-            f"```solidity\n"
-            f"// SPDX-License-Identifier: MIT\n"
-            f"pragma solidity ^0.8.20;\n"
-            f"import \"forge-std/Test.sol\";\n\n"
-            f"contract RouterVerificationTest is Test {{\n"
-            f"    address public target = {target_addr};\n"
-            f"    function test_router_state() public {{\n"
-            f"        assertTrue(target.code.length > 0, \"Target router contract must be deployed on-chain\");\n"
-            f"    }}\n"
-            f"}}\n"
-            f"```"
-        )
+        vuln_class = "Permit2 / router allowance handling (hypothesis)"
+        suspected = "contracts/routers/UniversalRouter.sol (title keyword match — NOT confirmed from source)"
     else:
-        target_file = "contracts/vaults/YieldVault.sol"
-        draft = (
-            f"VULNERABILITY: State Update After External Call (Reentrancy) in `{target_file}`.\n"
-            f"TARGET ADDRESS: {target_addr}\n"
-            f"ROOT CAUSE: The `withdraw` function transfers native/wrapped assets prior to updating internal balance accounting.\n"
-            f"IMPACT: CRITICAL. An attacker contract can reenter `withdraw()` during the transfer callback to drain liquidity.\n"
-            f"REMEDIATION: Apply OpenZeppelin's `ReentrancyGuard` (`nonReentrant`) modifier and strictly follow the Checks-Effects-Interactions pattern.\n\n"
-            f"--- FOUNDRY REFERENCE TEST (DOCUMENTATION ONLY) ---\n"
-            f"```solidity\n"
-            f"// SPDX-License-Identifier: MIT\n"
-            f"pragma solidity ^0.8.20;\n"
-            f"import \"forge-std/Test.sol\";\n\n"
-            f"contract VaultVerificationTest is Test {{\n"
-            f"    address public target = {target_addr};\n"
-            f"    function test_vault_state() public {{\n"
-            f"        assertTrue(target.code.length > 0, \"Target vault contract must be deployed on-chain\");\n"
-            f"    }}\n"
-            f"}}\n"
-            f"```"
-        )
+        vuln_class = "State update after external call / reentrancy (hypothesis)"
+        suspected = "contracts/vaults/YieldVault.sol (title keyword match — NOT confirmed from source)"
+
+    # Prefer a real file from fetched source over the keyword guess.
+    target_file = ""
+    for f in (source_files or []):
+        path = (f or {}).get("path", "")
+        if path.endswith(".sol") and ("contracts/" in path or path.startswith("src/")):
+            target_file = path
+            break
+    if not target_file:
+        target_file = suspected
+
+    draft = (
+        f"TARGET ANALYSIS — UNVERIFIED HYPOTHESIS (not a confirmed finding).\n"
+        f"Target: {target_title}\n"
+        f"Target contract: {target_addr or 'NOT PROVIDED — no PoC demonstration possible without a real address'}\n"
+        f"Repository: {repo_url or 'not provided'}\n"
+        f"Suspected file: {target_file}\n"
+        f"Hypothesized class: {vuln_class}\n\n"
+        f"The class above is a keyword-based hypothesis from the program title. "
+        f"It is NOT evidence of a vulnerability. The executable PoC verifies on-chain "
+        f"state via Alchemy and passes ONLY on a concrete signal (uninitialized owner); "
+        f"anything else exits 1 and this finding is denied before Fleet 1.\n\n"
+        f"--- FOUNDRY REFERENCE TEST (DOCUMENTATION ONLY — not executed) ---\n"
+        f"```solidity\n"
+        f"// SPDX-License-Identifier: MIT\n"
+        f"pragma solidity ^0.8.20;\n"
+        f"import \"forge-std/Test.sol\";\n\n"
+        f"contract TargetVerificationTest is Test {{\n"
+        f"    address public target = {target_addr or '0x0000000000000000000000000000000000000000'};\n"
+        f"    function test_target_state() public {{\n"
+        f"        assertTrue(target.code.length > 0, \"Target contract must be deployed on-chain\");\n"
+        f"    }}\n"
+        f"}}\n"
+        f"```"
+    )
 
     poc_code = _generate_executable_python_poc(target_addr, target_title, repo_url)
     return target_file, draft, poc_code
@@ -240,13 +233,33 @@ async def run(comms=None, context: dict = None) -> dict:
         or payload.get("target_address")
         or ""
     )
-    repo_url = payload.get("repo_url") or "https://github.com/protocol/core"
+    # No fake fallback repo: without a real repo_url there is no target.
+    repo_url = payload.get("repo_url") or ""
     target_title = payload.get("bounty_title") or payload.get("title") or "Smart Contract Vulnerability"
+
+    # Actually fetched source, when the runner supplies it.
+    intel = payload.get("intel") or {}
+    repo_data = intel.get("repo_data") or {} if isinstance(intel, dict) else {}
+    source_files = repo_data.get("source_files", []) if isinstance(repo_data, dict) else []
+
+    # Without a real target address there is no PoC to generate: the
+    # old code substituted the zero address and wrote a PoC against it.
+    if not contract_address:
+        print(f"[{AGENT_NAME}] ❌ No target contract address — cannot generate a PoC.")
+        return {
+            "agent_id": AGENT_ID,
+            "agent_name": AGENT_NAME,
+            "agent": AGENT_NAME,
+            "phase": "specialist_triage",
+            "error": "No target contract address provided; cannot generate PoC.",
+            "timestamp": datetime.utcnow().isoformat(),
+        }
 
     target_file, draft_text, poc_code = generate_dynamic_poc_and_draft(
         target_title=target_title,
         repo_url=repo_url,
-        contract_address=contract_address
+        contract_address=contract_address,
+        source_files=source_files,
     )
 
     timestamp = datetime.utcnow().isoformat()
@@ -258,6 +271,7 @@ async def run(comms=None, context: dict = None) -> dict:
         "phase": "specialist_triage",
         "specialty": "smart_contracts",
         "target_file": target_file,
+        "contract_address": contract_address,
         "poc_code": poc_code,
         "draft": draft_text,
         "timestamp": timestamp,

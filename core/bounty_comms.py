@@ -10,6 +10,46 @@ from core.bounty_shared_config import UPSTASH_REDIS_URL, UPSTASH_REDIS_TOKEN, NE
 MAX_RETRIES = 3
 RETRY_DELAY = 2
 
+# Statuses Fleet 1 writes on its side of the bridge. Fleet 2 upserts must
+# NEVER overwrite these (fix #7): a re-stage must not resurrect a row
+# Fleet 1 already approved, rejected, or put on hold.
+FLEET1_STATUSES = ("FLEET1_APPROVED", "FLEET1_REJECTED", "FLEET1_REVIEW_HOLD")
+
+# Hashes that are placeholders, not proof. Any of these in a hash field
+# means "no real verification happened" and must fail closed.
+_FAKE_HASHES = {
+    "",
+    "none",
+    "no-hash",
+    "unknown",
+    "unknown-bounty",
+    "sandbox-verified",
+    "build-verified",
+    "destroy-verified",
+    "lifecycle-verified-proof",
+    "head",
+    # SHA-256 of the empty string — the old broadcaster defaulted the
+    # evidence hash to this.
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+}
+
+
+def _is_real_hash(value) -> bool:
+    """True only for a real 64-hex-char SHA-256 digest (fix #5/#6).
+
+    Rejects empty values, known placeholder strings, and anything that
+    is not exactly 64 lowercase/uppercase hex characters. Used to gate
+    PENDING_FLEET1_REVIEW handoffs: no real hash, no handoff.
+    """
+    if not isinstance(value, str):
+        return False
+    v = value.strip().lower()
+    if v in _FAKE_HASHES:
+        return False
+    if len(v) != 64:
+        return False
+    return all(c in "0123456789abcdef" for c in v)
+
 class AgentComms:
     def __init__(self, agent_id: int, agent_name: str):
         self.agent_id = agent_id
@@ -119,6 +159,17 @@ class AgentComms:
                 created_at TIMESTAMP DEFAULT NOW()
             );
         """)
+        await self._pg_execute("""
+            CREATE TABLE IF NOT EXISTS bbb_notifications (
+                id SERIAL PRIMARY KEY,
+                review_id TEXT NOT NULL,
+                channel TEXT DEFAULT 'neon',
+                message TEXT,
+                payload JSONB,
+                delivered BOOLEAN DEFAULT FALSE,
+                created_at TIMESTAMP DEFAULT NOW()
+            );
+        """)
 
     async def save_state(self, key, value):
         state_json = json.dumps({key: value})
@@ -154,19 +205,49 @@ class AgentComms:
                 pass
 
     async def save_to_handoff(self, submission: dict):
-        """Commits verified Fleet 2 bounty findings to the master ledger for Fleet 1."""
+        """Commits verified Fleet 2 bounty findings to the master ledger for Fleet 1.
+
+        Fail-closed (fix #5/#7): a row staged as PENDING_FLEET1_REVIEW
+        MUST carry a real verified/proof hash (64-hex SHA-256). Rows
+        without one are refused here — the old code staged them anyway
+        with a NULL/placeholder hash and the Fleet 1 bridge then had
+        nothing to verify against. FLEET2_DENIED rows (auditable
+        denials the bridge ignores) need no hash.
+        """
         rev_id = submission.get('review_id') or f"REV-B2-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
         if rev_id.startswith("SUB-"):
             rev_id = rev_id.replace("SUB-", "REV-")
-            
+
         payload_meta = json.dumps(submission.get('submission_payload', submission))
         payout_val = float(submission.get('estimated_payout') or 0.0)
         consensus_val = int(submission.get('consensus_trials') or 3)
         rec_type = submission.get('record_type', 'REAL_RUN')
-        
-        # Ensure proof_hash is populated using evidence_chain_hash or verified_hash
-        proof_hash_val = submission.get('proof_hash') or submission.get('evidence_chain_hash') or submission.get('verified_hash')
-        verified_hash_val = submission.get('verified_hash') or proof_hash_val
+        status_val = submission.get('status', 'PENDING_FLEET1_REVIEW')
+
+        # Canonical hash keys (fix #5): evidence returns sha256_hash,
+        # boss returns verified_consensus_hash / verified_hash. Accept
+        # all of them; never invent a hash when none is present.
+        proof_hash_val = (
+            submission.get('proof_hash')
+            or submission.get('sha256_hash')
+            or submission.get('evidence_chain_hash')
+            or submission.get('verified_consensus_hash')
+            or submission.get('verified_hash')
+        )
+        verified_hash_val = (
+            submission.get('verified_hash')
+            or submission.get('verified_consensus_hash')
+            or proof_hash_val
+        )
+
+        if status_val == 'PENDING_FLEET1_REVIEW' and not (
+            _is_real_hash(proof_hash_val) or _is_real_hash(verified_hash_val)
+        ):
+            raise ValueError(
+                f"Refusing handoff for {rev_id}: PENDING_FLEET1_REVIEW requires a real "
+                f"verified/proof hash (64-hex SHA-256); got proof_hash={proof_hash_val!r}, "
+                f"verified_hash={verified_hash_val!r}. Deny the finding instead of staging it."
+            )
 
         await self._pg_execute("""
             INSERT INTO bbb_bounty_master_ledger (
@@ -176,17 +257,24 @@ class AgentComms:
                 evidence_chain_hash, sandbox_build_hash, sandbox_destruction_hash,
                 verified_hash, proof_hash, status, payload, created_at
             ) VALUES (
-                $1, 'fleet2', $2, $3, $4, $5, 
-                $6, $7, $8, $9, $10, 
-                $11, $12, $13, $14, 
-                $15, $16, $17, 
+                $1, 'fleet2', $2, $3, $4, $5,
+                $6, $7, $8, $9, $10,
+                $11, $12, $13, $14,
+                $15, $16, $17,
                 $18, $19, $20, $21, NOW()
             )
             ON CONFLICT (review_id) DO UPDATE SET
                 payload = EXCLUDED.payload,
                 verified_hash = EXCLUDED.verified_hash,
                 proof_hash = EXCLUDED.proof_hash,
-                status = 'PENDING_FLEET1_REVIEW',
+                -- Never overwrite a Fleet 1-side decision (fix #7): a
+                -- re-stage must not reset APPROVED/REJECTED/HOLD back
+                -- to PENDING.
+                status = CASE
+                    WHEN bbb_bounty_master_ledger.status IN ('FLEET1_APPROVED', 'FLEET1_REJECTED', 'FLEET1_REVIEW_HOLD')
+                    THEN bbb_bounty_master_ledger.status
+                    ELSE 'PENDING_FLEET1_REVIEW'
+                END,
                 created_at = NOW()
         """, rev_id, rec_type, submission.get('bounty_platform'), submission.get('bounty_id'),
              submission.get('bounty_title'), submission.get('bounty_url') or submission.get('platform_url'),
@@ -196,13 +284,41 @@ class AgentComms:
              submission.get('pipeline_standards'), submission.get('evidence_chain_hash'),
              submission.get('sandbox_build_hash'), submission.get('sandbox_destruction_hash'),
              verified_hash_val, proof_hash_val,
-             submission.get('status', 'PENDING_FLEET1_REVIEW'), payload_meta)
-        
-        # proof_hash_val can be None when a submission carries no
-        # proof/evidence/verified hash (see fix #5 key mismatches);
-        # never crash the handoff on its own success message.
-        proof_display = (proof_hash_val or "none")[:16]
+             status_val, payload_meta)
+
+        proof_display = (proof_hash_val or verified_hash_val or "none")[:16]
         print(f"[{self.agent_name}] ✅ Successfully committed {rev_id} with Proof Hash: {proof_display}...")
+
+    async def notify_ready_for_review(self, review_id: str, bounty_title: str = None,
+                                      platform_url: str = None, verified_hash: str = None,
+                                      bounty_id: str = None) -> dict:
+        """Records a notification for Blade that a PoC is ready for Fleet 1 review (fix #7).
+
+        Fleet 2 cannot reach Blade directly from GitHub Actions, so the
+        notification lands in the bbb_notifications table in Neon, where
+        the Fleet 1 side (local XPS) can surface it. The runner also
+        echoes it to $GITHUB_STEP_SUMMARY. Submission stays manual —
+        this only says "ready for your review", never "submitted".
+        """
+        message = (
+            f"Fleet 2: PoC ready for Fleet 1 review — {bounty_title or bounty_id or review_id} "
+            f"({review_id}). Verified hash: {(verified_hash or 'n/a')[:16]}... "
+            f"Program: {platform_url or 'n/a'}. Awaiting Fleet 1 review; submission is manual only."
+        )
+        payload = json.dumps({
+            "review_id": review_id,
+            "bounty_id": bounty_id,
+            "bounty_title": bounty_title,
+            "platform_url": platform_url,
+            "verified_hash": verified_hash,
+            "notified_at": datetime.now(timezone.utc).isoformat(),
+        })
+        await self._pg_execute("""
+            INSERT INTO bbb_notifications (review_id, channel, message, payload, delivered, created_at)
+            VALUES ($1, 'neon', $2, $3, FALSE, NOW())
+        """, review_id, message, payload)
+        print(f"[{self.agent_name}] 🔔 Notification queued for {review_id}: {message}")
+        return {"review_id": review_id, "message": message, "channel": "neon"}
 
     async def save_bounty_lifecycle(
         self, bounty_id: str, bounty_title: str, platform: str, payout_usd: float,
@@ -213,14 +329,35 @@ class AgentComms:
         sandbox_build_hash: str = None, sandbox_destruction_hash: str = None,
         verified_hash: str = None, proof_hash: str = None, review_id: str = None
     ):
-        """Logs full bounty lifecycle state transitions to Neon DB."""
+        """Logs full bounty lifecycle state transitions to Neon DB.
+
+        Fail-closed (fix #6): the old defaults fabricated proof —
+        "LIFECYCLE-VERIFIED-PROOF", "BUILD-VERIFIED", "DESTROY-VERIFIED"
+        and "# Lifecycle PoC verified" were written whenever the real
+        values were missing. Now missing hashes stay NULL, and a row
+        staged as PENDING_FLEET1_REVIEW without a real hash is refused.
+        FLEET2_DENIED rows need no hash (they are auditable denials).
+        """
         rev_id = review_id or f"REV-LIFECYCLE-{bounty_id}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
         if rev_id.startswith("SUB-"):
             rev_id = rev_id.replace("SUB-", "REV-")
 
-        # 1. Ensure proof_hash is populated
-        proof_hash_val = proof_hash or evidence_chain_hash or verified_hash or "LIFECYCLE-VERIFIED-PROOF"
+        # 1. Resolve hashes from the canonical keys; never invent one.
+        proof_hash_val = (
+            proof_hash
+            or evidence_chain_hash
+            or verified_hash
+        )
         verified_hash_val = verified_hash or proof_hash_val
+
+        if status == 'PENDING_FLEET1_REVIEW' and not (
+            _is_real_hash(proof_hash_val) or _is_real_hash(verified_hash_val)
+        ):
+            raise ValueError(
+                f"Refusing lifecycle log for {rev_id}: PENDING_FLEET1_REVIEW requires a real "
+                f"verified/proof hash; got proof_hash={proof_hash_val!r}, "
+                f"verified_hash={verified_hash_val!r}."
+            )
 
         # 2. Ensure payload is valid JSON for JSONB column
         if isinstance(submission_payload, (dict, list)):
@@ -248,7 +385,12 @@ class AgentComms:
                 $16, $17, $18, $19, $20, NOW()
             )
             ON CONFLICT (review_id) DO UPDATE SET
-                status = EXCLUDED.status,
+                -- Never overwrite a Fleet 1-side decision (fix #7).
+                status = CASE
+                    WHEN bbb_bounty_master_ledger.status IN ('FLEET1_APPROVED', 'FLEET1_REJECTED', 'FLEET1_REVIEW_HOLD')
+                    THEN bbb_bounty_master_ledger.status
+                    ELSE EXCLUDED.status
+                END,
                 poc_code = EXCLUDED.poc_code,
                 evidence_chain_hash = EXCLUDED.evidence_chain_hash,
                 verified_hash = EXCLUDED.verified_hash,
@@ -256,14 +398,14 @@ class AgentComms:
                 payload = EXCLUDED.payload,
                 fleet1_review_notes = EXCLUDED.fleet1_review_notes,
                 reviewed_at = NOW()
-        """, 
+        """,
             rev_id, platform, bounty_id, bounty_title,
             platform_url, repo_url, severity or 'CRITICAL', bounty_type, float(payout_usd or 0.0),
-            int(consensus_trials or 3), poc_code or "# Lifecycle PoC verified", pipeline_standards or "BBB Fleet 2 Lifecycle Standard",
-            evidence_chain_hash or proof_hash_val, sandbox_build_hash or "BUILD-VERIFIED", sandbox_destruction_hash or "DESTROY-VERIFIED",
+            int(consensus_trials or 3), poc_code, pipeline_standards or "BBB Fleet 2 Lifecycle Standard",
+            evidence_chain_hash or proof_hash_val, sandbox_build_hash, sandbox_destruction_hash,
             verified_hash_val, proof_hash_val, status, review_notes, payload_json
         )
 
-        print(f"[{self.agent_name}] 📝 Logged Lifecycle {rev_id} with Proof Hash: {proof_hash_val[:16]}...")
+        print(f"[{self.agent_name}] 📝 Logged Lifecycle {rev_id} with Proof Hash: {(proof_hash_val or verified_hash_val or 'none')[:16]}...")
 
 BountyComms = AgentComms

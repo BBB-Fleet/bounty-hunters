@@ -8,6 +8,15 @@ Ensures report layout strictly matches official platform submission standards:
 - disclose.io / Open Bug Bounty Standard (Vulnerability Type, Scope, Reproduction, Evidence Chain Hash)
 
 Prepares sterile markdown so Fleet 1 can render structured, publication-grade PDFs.
+
+Fail-closed (fix #6): nothing here is invented. The old code defaulted
+a missing draft to "VULNERABILITY: Critical flaw identified", a missing
+PoC to a placeholder comment, a missing evidence hash to the SHA-256 of
+the EMPTY STRING, missing sandbox hashes to "BUILD-VERIFIED-PASS" /
+"DESTROY-VERIFIED-CLEAN", and hardcoded "UNANIMOUS 100% PASS" into
+every Immunefi report regardless of what the Boss actually decided.
+Now every missing input raises, and the consensus line renders the
+Boss's REAL trial counts and verdict.
 """
 
 import asyncio
@@ -21,7 +30,8 @@ AGENT_NAME = "B2 Broadcaster"
 def _extract_draft_and_poc(payload: dict) -> tuple[str, str]:
     """
     Centralized extraction of vulnerability draft and PoC code.
-    Prefers top-level fields, then evidence.artifacts, with no dummy fallbacks.
+    Raises ValueError when either is missing — a submission must never
+    be formatted around a placeholder draft or placeholder PoC.
     """
     evidence = payload.get("evidence", {}) or {}
     artifacts = evidence.get("artifacts", {}) or {}
@@ -29,44 +39,69 @@ def _extract_draft_and_poc(payload: dict) -> tuple[str, str]:
     draft = (
         payload.get("draft")
         or artifacts.get("draft")
-        or "VULNERABILITY: Critical flaw identified. Full draft not provided in payload."
     )
+    if not draft or not str(draft).strip():
+        raise ValueError("Broadcaster requires a real vulnerability draft; none was provided.")
 
     poc = (
         payload.get("poc_code")
         or payload.get("poc")
         or artifacts.get("poc_code")
         or artifacts.get("poc")
-        or "# PoC not provided in payload; please attach the validated exploit script here."
     )
+    if not poc or not str(poc).strip():
+        raise ValueError("Broadcaster requires the executed PoC code; none was provided.")
 
     return draft, poc
+
+
+def _consensus_line(payload: dict) -> str:
+    """The Boss's REAL consensus, rendered as text. Raises if absent."""
+    boss = payload.get("boss", {}) or {}
+    trials_passed = boss.get("trials_passed", payload.get("trials_passed"))
+    consensus_trials = boss.get("consensus_trials", payload.get("consensus_trials", 3))
+    unanimous = boss.get("unanimous_agreement", payload.get("unanimous_agreement"))
+    verdict = boss.get("verdict", payload.get("verdict"))
+    if trials_passed is None or unanimous is None:
+        raise ValueError("Broadcaster requires the Boss's real consensus result; none was provided.")
+    return (
+        f"{trials_passed}/{consensus_trials} trials passed, "
+        f"unanimous: {'yes' if unanimous else 'no'}, verdict: {verdict or 'UNKNOWN'}"
+    )
 
 
 def format_platform_submission(payload: dict) -> str:
     """
     Formats the submission body matching official platform layouts for PDF generation.
+    Raises ValueError when a required real input is missing.
     """
     title = payload.get("bounty_title", payload.get("title", "Security Vulnerability Report"))
     bounty_id = payload.get("bounty_id", "UNKNOWN-ID")
     platform = payload.get("platform", "immunefi").lower()
-    severity = payload.get("raw_severity", payload.get("severity", "CRITICAL")).upper()
+    severity = payload.get("severity", payload.get("raw_severity", "CRITICAL")).upper()
     payout = payload.get("estimated_payout", payload.get("bounty_size_usd", 10000))
-    repo_url = payload.get("repo_url", "https://github.com/target/core-v2")
+    repo_url = payload.get("repo_url") or payload.get("platform_url") or ""
+    if not repo_url:
+        raise ValueError("Broadcaster requires a repo_url or platform_url; none was provided.")
 
     evidence = payload.get("evidence", {}) or {}
     bundle_id = evidence.get("bundle_id", f"EV-BUNDLE-{bounty_id}")
     evidence_hash = payload.get(
         "verified_hash",
-        evidence.get(
-            "sha256_hash",
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        payload.get(
+            "verified_consensus_hash",
+            evidence.get("sha256_hash", evidence.get("evidence_hash")),
         ),
     )
-    sandbox_build = payload.get("sandbox_build_hash", "BUILD-VERIFIED-PASS")
-    sandbox_destroy = payload.get("sandbox_destruction_hash", "DESTROY-VERIFIED-CLEAN")
+    if not evidence_hash:
+        raise ValueError("Broadcaster requires a real evidence/verified hash; none was provided.")
+    sandbox_build = payload.get("sandbox_build_hash")
+    sandbox_destroy = payload.get("sandbox_destruction_hash")
+    if not sandbox_build or not sandbox_destroy:
+        raise ValueError("Broadcaster requires real Watchdog sandbox build/destruction hashes; none were provided.")
 
     draft, poc = _extract_draft_and_poc(payload)
+    consensus_line = _consensus_line(payload)
 
     # 1. Immunefi Standard Submission Format
     if "immunefi" in platform:
@@ -89,7 +124,7 @@ def format_platform_submission(payload: dict) -> str:
 - **SHA-256 Proof Hash:** `{evidence_hash}`
 - **Watchdog Sandbox Build Proof:** `{sandbox_build[:16] if isinstance(sandbox_build, str) else sandbox_build}`
 - **Watchdog Sandbox Destruction Proof:** `{sandbox_destroy[:16] if isinstance(sandbox_destroy, str) else sandbox_destroy}`
-- **Boss 3-Trial Consensus:** `UNANIMOUS 100% PASS`
+- **Boss 3-Trial Consensus:** `{consensus_line}`
 
 ---
 
@@ -105,7 +140,7 @@ The following PoC was executed 3 separate times in an isolated Watchdog sandbox 
 ## 4. Remediation
 Refer to the specialist analysis for detailed remediation steps.
 """
-    
+
     # 2. Code4rena / Sherlock Format
     elif "code4rena" in platform or "sherlock" in platform:
         return f"""## {title}
@@ -121,10 +156,13 @@ Refer to the specialist analysis for detailed remediation steps.
 {poc}
 ````
 
+### Boss 3-Trial Consensus
+{consensus_line}
+
 ### Mitigation
 Apply the recommended fixes as detailed in the specialist report.
 """
-    
+
     # 3. Default format
     else:
         return f"""# {title}
@@ -145,7 +183,7 @@ Apply the recommended fixes as detailed in the specialist report.
 ## Evidence
 - Bundle: {bundle_id}
 - Hash: {evidence_hash[:16]}...
-- Verified: Yes
+- Boss 3-Trial Consensus: {consensus_line}
 """
 
 
@@ -153,16 +191,21 @@ async def run(comms=None, context: dict = None) -> dict:
     """
     Fleet 2 Standard Agent Entrypoint.
     Formats bounty submission for platform publication.
+    Returns {"error": ...} instead of formatting when required real
+    inputs are missing — the runner treats that as a denial.
     """
     print(f"[{AGENT_NAME}] Phase 6: PLATFORM SUBMISSION FORMATTING started...")
-    
+
     payload = context or {}
     bounty_title = payload.get("bounty_title", "Security Finding")
     platform = payload.get("platform", "immunefi")
-    
-    # Format submission
-    formatted_submission = format_platform_submission(payload)
-    
+
+    try:
+        formatted_submission = format_platform_submission(payload)
+    except ValueError as e:
+        print(f"[{AGENT_NAME}] ❌ Cannot format submission: {e}")
+        return {"error": str(e), "submission_ready": False}
+
     result = {
         "agent_id": AGENT_ID,
         "agent_name": AGENT_NAME,
@@ -172,13 +215,13 @@ async def run(comms=None, context: dict = None) -> dict:
         "submission_ready": True,
         "timestamp": datetime.utcnow().isoformat(),
     }
-    
+
     if comms:
         await comms.save_pipeline_log(
             "phase_6_broadcaster",
             f"Formatted submission for {platform} platform"
         )
-    
+
     print(f"[{AGENT_NAME}] Submission formatting complete.")
     return result
 
@@ -186,7 +229,7 @@ async def main():
     from core.bounty_comms import BountyComms
     comms = BountyComms(AGENT_ID, AGENT_NAME)
     await comms.startup()
-    
+
     context = {
         "bounty_title": "Test Vulnerability",
         "platform": "immunefi",

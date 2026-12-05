@@ -3,29 +3,44 @@ import json
 import time
 import asyncio
 import aiohttp
-from core.bounty_shared_config import GROQ_API_KEY, OLLAMA_BASE_URL, OLLAMA_MODEL
+from core.bounty_shared_config import (
+    GROQ_API_KEY,
+    GROQ_MODEL_FAST,
+    OLLAMA_BASE_URL,
+    OLLAMA_MODEL,
+)
 
 last_request_time = 0
 
-async def query_llm(prompt: str, system_prompt: str = '', temperature: float = 0.7, max_tokens: int = 1024) -> str:
+async def query_llm(prompt: str, system_prompt: str = '', temperature: float = 0.7, max_tokens: int = 1024, model: str = None) -> str:
+    """
+    Query the fleet LLM. Groq when GROQ_API_KEY is set, else local Ollama.
+
+    `model` selects the Groq model; default is GROQ_MODEL_FAST
+    ("openai/gpt-oss-20b"). Pass GROQ_MODEL_QUALITY ("openai/gpt-oss-120b")
+    for the heavier reasoning calls. Both IDs were verified 2026-12-04
+    against Groq's Supported Models / deprecation pages (fix #4): the old
+    llama3-70b-8192 and llama-3.1-8b-instant IDs were shut down
+    2025-08-30 and 2026-08-16 for free/developer-tier usage.
+    """
     global last_request_time
-    
+
     use_groq = bool(GROQ_API_KEY)
-    
+
     if use_groq:
         current_time = time.time()
         time_since_last = current_time - last_request_time
         if time_since_last < 2.0:
             await asyncio.sleep(2.0 - time_since_last)
         last_request_time = time.time()
-        
+
         url = "https://api.groq.com/openai/v1/chat/completions"
         headers = {
             "Authorization": f"Bearer {GROQ_API_KEY}",
             "Content-Type": "application/json"
         }
         payload = {
-            "model": "llama-3.1-8b-instant",
+            "model": model or GROQ_MODEL_FAST,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt}
@@ -46,7 +61,7 @@ async def query_llm(prompt: str, system_prompt: str = '', temperature: float = 0
                 "num_predict": max_tokens
             }
         }
-    
+
     retries = 3
     for attempt in range(retries):
         try:
@@ -57,7 +72,7 @@ async def query_llm(prompt: str, system_prompt: str = '', temperature: float = 0
                         continue
                     resp.raise_for_status()
                     data = await resp.json()
-                    
+
                     if use_groq:
                         return data['choices'][0]['message']['content']
                     else:

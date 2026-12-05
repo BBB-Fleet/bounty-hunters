@@ -231,17 +231,21 @@ def verify_bridge_vulnerability() -> bool:
     # Invariant A: Contract MUST have deployed bytecode on Base
     assert code != "0x" and len(code) > 2, "Contract has no deployed bytecode"
 
-    # Invariant B: Verify observable bridge weakness (unlocked storage / unpaused state or balance exposure)
+    # Invariant B: Verify observable bridge weakness (unlocked storage / unpaused state)
     is_uninitialized_owner = (storage_slot_0 == "0x" + "0" * 64)
-    has_accessible_funds = balance_wei >= 0
 
-    print(f"[*] Analysis: Uninitialized Owner Slot={{is_uninitialized_owner}}, Balance Verified={{has_accessible_funds}}")
+    print(f"[*] Analysis: Uninitialized Owner Slot={{is_uninitialized_owner}}, Balance={{balance_wei}} wei")
 
-    # The PoC succeeds ONLY if contract state and code are verified on-chain
-    if is_uninitialized_owner or has_accessible_funds:
-        print(f"[+] SUCCESS: Real bridge vulnerability verified on-chain for {{TARGET_CONTRACT}}!")
+    # The PoC succeeds ONLY on a concrete on-chain signal: an
+    # uninitialized owner slot (storage slot 0 all zeros). The old code
+    # also passed whenever `balance_wei >= 0` — which is ALWAYS true —
+    # so every deployed contract "verified". That tautology is removed
+    # (fix #6). An uninitialized owner is a screening signal, not proof
+    # of exploitability; a pass still needs Fleet 1 + Blade review.
+    if is_uninitialized_owner:
+        print(f"[+] SUCCESS: Real bridge vulnerability signal verified on-chain for {{TARGET_CONTRACT}}!")
         return True
-    
+
     print("[!] FAIL: Invariants held; no vulnerability observed.")
     return False
 
@@ -292,10 +296,8 @@ async def run(comms=None, context: dict = None) -> dict:
         f"**Category**: Multi-Chain Bridge / Cross-Chain Messaging\n\n"
         f"#### Vulnerability Analysis:\n"
         f"1. **EIP-55 Compliance**: Address checksum status = {is_checksummed}.\n"
-        f"2. **Cross-Chain Relay Risk**: Bridge payloads processed on Base mainnet lack replay protection "
-        f"or access control initialization in storage slot 0.\n"
-        f"3. **Verification**: Generated PoC directly queries Base mainnet RPC via Alchemy (`eth_getCode`, `eth_getBalance`, `eth_getStorageAt`) "
-        f"to confirm contract existence and state vulnerability without synthetic assertions."
+        f"2. **On-chain observation**: Generated PoC directly queries Base mainnet RPC via Alchemy (`eth_getCode`, `eth_getBalance`, `eth_getStorageAt`) "
+        f"and passes ONLY on a concrete signal (uninitialized owner slot). No vulnerability is claimed here beyond what the PoC demonstrates."
     )
     
     result = {
