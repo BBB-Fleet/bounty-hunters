@@ -2,13 +2,16 @@ name: Deploy BBB Fleet 2 Sovereign Pipeline
 
 on:
   schedule:
-    # Runs 17 times daily (approximately every 85 minutes)
-    - cron: '0 */1 * * *'
+    # Once daily at 06:00 UTC (~midnight CST) — 1 practice cycle + 16 real
+    # cycles, one bounty per cycle (fix #8). The old comment claimed
+    # "17 times daily" while the cron ran hourly; both were wrong.
+    - cron: '0 6 * * *'
   workflow_dispatch: # Allows manual execution from GitHub UI
 
 jobs:
   run-pipeline:
     runs-on: ubuntu-latest
+    timeout-minutes: 300
 
     steps:
       - name: Checkout Sovereign Repository
@@ -30,5 +33,7 @@ jobs:
           NEON_CONNECTION_STRING: ${{ secrets.NEON_CONNECTION_STRING }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVIDENCE_SIGNING_KEY: ${{ secrets.EVIDENCE_SIGNING_KEY }}
         run: |
           python run_bounty_16_cycles.py
