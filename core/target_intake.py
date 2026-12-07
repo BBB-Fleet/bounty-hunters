@@ -16,6 +16,13 @@ result is returned. `resolvable` is False when neither a contract
 address/program ID nor any fetched source file exists — the runner
 skips such bounties instead of letting specialists invent a target.
 
+Fix #9: repo resolution now also derives the repo from github.com
+in-scope asset URLs and from a small curated mapping (each entry
+verified against the live GitHub API before adoption); the target
+carries `repo_source`, `chain` / `executable_chain` (from the asset
+explorer hosts), and `availability` (UNAVAILABLE when nothing could be
+resolved from the program's own sources).
+
 Only stdlib is used (urllib). No secrets are sent anywhere except the
 optional GITHUB_TOKEN to api.github.com for rate limits.
 """
@@ -44,6 +51,41 @@ IMMUNEFI_API_URL = "https://immunefi.com/public-api/bounties.json"
 # In-process cache: the Immunefi list is fetched at most once per run.
 _immunefi_cache: Optional[list] = None
 _immunefi_fetched = False
+
+# Curated program -> repo mapping (fix #9). Every entry was verified
+# against the live GitHub API on 2026-12-07 (repo exists, default branch
+# noted) AND is adopted at intake only after _github_repo_exists()
+# confirms it again — a renamed, deleted, or mistyped repo can never be
+# claimed. Add entries only for programs whose official public repo you
+# have verified; never guess a repo from a program name. Programs with
+# no public repo (most Bugcrowd / disclose.io web programs) are honestly
+# UNAVAILABLE, not mapped.
+# Verified 2026-12-07: gmx-io/gmx-contracts (master),
+# stargate-protocol/stargate (main), 0xProject/0x-monorepo (development),
+# sky-ecosystem/dss (master). Deliberately NOT mapped: Spark (the
+# scanner's sparkdotfi/spark-dev-docs is 404 and no verified contracts
+# repo was found), USDT0 (no verified repo found).
+CURATED_PROGRAM_REPOS = {
+    "immunefi:gmx": "https://github.com/gmx-io/gmx-contracts",
+    "immunefi:stargate": "https://github.com/stargate-protocol/stargate",
+    "immunefi:sky": "https://github.com/sky-ecosystem/dss",
+    "disclose:0x": "https://github.com/0xProject/0x-monorepo",
+}
+
+# Asset-URL host -> chain. The Watchdog sandbox can only reach the
+# Alchemy endpoints for base and solana, so only those two chains are
+# executable on-chain; everything else is source-analysis only.
+CHAIN_HOSTS = {
+    "basescan.org": "base",
+    "arbiscan.io": "arbitrum",
+    "etherscan.io": "ethereum",
+    "polygonscan.com": "polygon",
+    "bscscan.com": "bsc",
+    "optimistic.etherscan.io": "optimism",
+    "solscan.io": "solana",
+    "explorer.solana.com": "solana",
+}
+EXECUTABLE_CHAINS = ("base", "solana")
 
 
 def _http_get_json(url: str, headers: Optional[dict] = None):
@@ -96,6 +138,53 @@ def _parse_github_repo(repo_url: str):
     if not m:
         return None, None
     return m.group(1), re.sub(r"\.git$", "", m.group(2))
+
+
+def _github_repo_exists(owner: str, repo: str) -> bool:
+    """True only when the GitHub API can read the repo (fix #9).
+
+    The curated mapping is adopted only through this check, so a
+    renamed / deleted / mistyped repo is never claimed as a target.
+    """
+    if not owner or not repo:
+        return False
+    meta = _http_get_json(
+        f"https://api.github.com/repos/{owner}/{repo}", _github_headers()
+    )
+    return isinstance(meta, dict) and bool(meta.get("full_name"))
+
+
+def _repo_url_from_link(url: str) -> str:
+    """Normalize any github.com link (repo, blob, tree, org page) to a
+    repo root URL, or '' when it is not a repo link.
+
+    Blob/tree links (e.g. .../sky-ecosystem/dss/blob/master/src/dai.sol)
+    collapse to the repo root; org-only links (no second segment) are
+    NOT repos and return ''. Mirrors the scanner's normalization.
+    """
+    if not url:
+        return ""
+    m = re.match(r"https?://github\.com/([^/\s]+)/([^/\s#?]+)", url.strip())
+    if not m:
+        return ""
+    owner, repo = m.group(1), re.sub(r"\.git$", "", m.group(2))
+    if owner.lower() in ("settings", "orgs", "marketplace", "features",
+                         "pricing", "about", "security"):
+        return ""
+    return f"https://github.com/{owner}/{repo}"
+
+
+def _chain_from_url(url: str) -> str:
+    """Chain implied by an asset URL's explorer host, or ''."""
+    if not url:
+        return ""
+    m = re.match(r"https?://([^/\s]+)", url.strip().lower())
+    if not m:
+        return ""
+    host = m.group(1)
+    if host.startswith("www."):
+        host = host[4:]
+    return CHAIN_HOSTS.get(host, "")
 
 
 def _extract_addresses(text: str) -> List[str]:
@@ -224,11 +313,22 @@ def resolve_target(bounty: dict) -> dict:
     Resolve real target data for one normalized bounty dict.
     Returns a target dict; `resolvable` False means the runner must skip
     this bounty (no address, no program ID, no fetched source).
+
+    Fix #9: repo resolution now has four scope-derived sources, tried in
+    order — the scanner's repo_url, the Immunefi entry's githubUrl (a
+    real repo only; org-only links are not repos), github.com links in
+    the program's own in-scope asset URLs, and the curated mapping
+    (verified against the live GitHub API before adoption). A program
+    with no repo and no addresses is UNAVAILABLE, never faked.
+    The target also carries its chain (from the asset explorer hosts)
+    and the executable chain, so the source-analysis step knows whether
+    an on-chain PoC can run in the Watchdog sandbox at all.
     """
     notes: List[str] = []
     platform = (bounty.get("platform") or bounty.get("bounty_platform") or "").lower()
     bounty_id = bounty.get("bounty_id") or ""
     repo_url = bounty.get("repo_url") or ""
+    repo_source = "scanner" if repo_url else ""
 
     contract_addresses: List[str] = []
     program_ids: List[str] = []
@@ -236,6 +336,7 @@ def resolve_target(bounty: dict) -> dict:
     program_rules = ""
     source_files: List[dict] = []
     repo_commit = ""
+    addr_chain: Dict[str, str] = {}
 
     # --- Immunefi: addresses + scope straight from the program entry ---
     if platform == "immunefi" and bounty_id.startswith("immunefi:"):
@@ -248,16 +349,34 @@ def resolve_target(bounty: dict) -> dict:
                 owner, repo = _parse_github_repo(entry["githubUrl"])
                 if owner:
                     repo_url = f"https://github.com/{owner}/{repo}"
+                    repo_source = "immunefi_githubUrl"
+                else:
+                    notes.append(
+                        "Immunefi githubUrl is not a repo URL "
+                        f"(org link?): {entry['githubUrl']!r}"
+                    )
             for asset in entry.get("assets") or []:
                 if not isinstance(asset, dict):
                     continue
                 url = asset.get("url") or ""
                 if asset.get("type") == "smart_contract":
+                    # A github.com in-scope asset IS the program's repo
+                    # (Sky's assets point at blob URLs in sky-ecosystem/dss).
+                    # Only smart_contract assets count: a website asset
+                    # could link at an unrelated GitHub page.
+                    if not repo_url:
+                        candidate = _repo_url_from_link(url)
+                        if candidate:
+                            repo_url = candidate
+                            repo_source = "immunefi_asset"
+                    chain = _chain_from_url(url)
                     for addr in _extract_addresses(url):
                         if addr not in contract_addresses:
                             contract_addresses.append(addr)
                         if addr not in in_scope_addresses:
                             in_scope_addresses.append(addr)
+                        if chain and addr.lower() not in addr_chain:
+                            addr_chain[addr.lower()] = chain
                 program_ids.extend(
                     pid for pid in _extract_solana_program_ids(url)
                     if pid not in program_ids
@@ -273,9 +392,38 @@ def resolve_target(bounty: dict) -> dict:
             if not contract_addresses and not program_ids:
                 notes.append("Immunefi entry lists no in-scope contract addresses")
 
+    # --- Curated mapping: verified program -> repo (fix #9) ---
+    # Tried when no repo was resolved yet, or when the resolved repo
+    # turned out unreadable (e.g. the scanner's repo is a dead docs
+    # repo). Adoption requires the live GitHub API to confirm the repo.
+    if bounty_id in CURATED_PROGRAM_REPOS:
+        mapped = CURATED_PROGRAM_REPOS[bounty_id]
+        if mapped != repo_url and not repo_url:
+            owner, repo = _parse_github_repo(mapped)
+            if _github_repo_exists(owner or "", repo or ""):
+                repo_url = mapped
+                repo_source = "curated_mapping"
+                notes.append(f"repo resolved from curated mapping: {mapped}")
+            else:
+                notes.append(f"curated mapping repo no longer exists: {mapped}")
+
     # --- GitHub repo: actually fetched source code + HEAD commit ---
     if repo_url:
         source_files, repo_commit = _fetch_repo_source_files(repo_url, notes)
+        if not source_files and bounty_id in CURATED_PROGRAM_REPOS:
+            mapped = CURATED_PROGRAM_REPOS[bounty_id]
+            if mapped != repo_url:
+                owner, repo = _parse_github_repo(mapped)
+                if _github_repo_exists(owner or "", repo or ""):
+                    alt_files, alt_commit = _fetch_repo_source_files(mapped, notes)
+                    if alt_files:
+                        notes.append(
+                            f"resolved repo {repo_url} yielded no source; "
+                            f"fell back to curated mapping {mapped}"
+                        )
+                        repo_url = mapped
+                        repo_source = "curated_mapping"
+                        source_files, repo_commit = alt_files, alt_commit
         for f in source_files:
             for addr in _extract_addresses(f.get("content", "")):
                 if addr not in contract_addresses:
@@ -285,16 +433,47 @@ def resolve_target(bounty: dict) -> dict:
 
     resolvable = bool(contract_addresses or program_ids or source_files)
 
+    # --- Chain: from the in-scope asset hosts (deterministic) ---
+    chain = ""
+    executable_chain = ""
+    for addr in in_scope_addresses:
+        c = addr_chain.get(addr.lower(), "")
+        if c and not chain:
+            chain = c
+        if c in EXECUTABLE_CHAINS and not executable_chain:
+            executable_chain = c
+    if program_ids and not chain:
+        chain = "solana"
+        if not executable_chain:
+            executable_chain = "solana"
+
+    if resolvable:
+        availability = "AVAILABLE"
+        unavailable_reason = ""
+    else:
+        availability = "UNAVAILABLE"
+        unavailable_reason = (
+            "no repo could be resolved from the program's own sources "
+            "and no in-scope contract address or program ID was published; "
+            "there is nothing to audit"
+        )
+        notes.append(f"target UNAVAILABLE: {unavailable_reason}")
+
     return {
         "contract_address": contract_addresses[0] if contract_addresses else "",
         "contract_addresses": contract_addresses,
         "program_id": program_ids[0] if program_ids else "",
         "program_ids": program_ids,
         "repo_url": repo_url,
+        "repo_source": repo_source,
         "repo_commit": repo_commit,
         "source_files": source_files,
         "in_scope_addresses": in_scope_addresses,
         "program_rules": program_rules,
+        "chain": chain,
+        "executable_chain": executable_chain,
         "resolvable": resolvable,
+        "availability": availability,
+        "unavailable_reason": unavailable_reason,
         "notes": notes,
     }

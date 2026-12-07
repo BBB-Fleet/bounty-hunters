@@ -6,6 +6,9 @@ Orchestrates full Fleet 2 pipeline:
 Phase 0: Practice cycle (real Damn Vulnerable DeFi target, real specialist run)
 Phase 1: Scanner (Agent 1)
 Phase 2: Accountant (Agent 2)
+Phase 2.5: LLM source analysis (fix #9) — grounds the PoC in a real
+  file/function/lines from the fetched source; writes a simulation PoC
+  when the target has no reachable on-chain deployment
 Phase 3: Specialist (Agents 3–7: Bridge / Lender / Gas / Solana / Minter)
 Phase 4: Watchdog (Agent 8) — runs each PoC 3 times
 Phase 4b: EVM math check (Accountant.validate_evm_math on the real trial logs)
@@ -50,6 +53,7 @@ from agents.b2_12_evidence import run as run_b2_evidence        # Agent 12: Evid
 from core.bounty_comms import BountyComms
 from core.bounty_shared_config import SPECIALIST_MAPPING
 from core.target_intake import resolve_target
+from core.source_analysis import analyze_source
 from core.practice_arena_fleet2 import (
     get_daily_practice_target,
     review_and_file_practice_submission,
@@ -206,13 +210,16 @@ def normalize_scanner_output(scanner_result) -> list[dict]:
 # ─── Helper: Stage an auditable denial ──────────────────────────────────
 
 async def _stage_denied(comms: BountyComms, bounty: dict, target: dict, reason: str,
-                        poc_code: str = "", cycle_index: int = 0) -> None:
+                        poc_code: str = "", cycle_index: int = 0,
+                        analysis: dict = None) -> None:
     """Stages a FLEET2_DENIED row for a bounty that failed a gate (fix #5/#6).
 
     Denials are auditable but never reach Fleet 1: the bridge only pulls
     PENDING_FLEET1_REVIEW / FLEET1_REVIEW_HOLD rows, and the handoff's
     fail-closed hash gate does not apply to denied rows (they claim no
     proof). A Neon failure here must not mask the original denial.
+    When a source analysis ran, it is attached to the payload (fix #9)
+    so the denial shows what the LLM actually found, grounded or not.
     """
     bounty_id = bounty.get("bounty_id") or "UNKNOWN"
     print(f"[PIPELINE] 🚫 Denied {bounty_id}: {reason}")
@@ -244,10 +251,40 @@ async def _stage_denied(comms: BountyComms, bounty: dict, target: dict, reason: 
                 "cycle": cycle_index,
                 "denial_reason": reason,
                 "denied_at": datetime.now(timezone.utc).isoformat(),
+                "analysis": analysis,
             },
         })
     except Exception as e:
         print(f"[PIPELINE] ⚠️ Could not stage denial row for {bounty_id}: {e}")
+
+
+def _analysis_draft(analysis: dict, bounty: dict, target: dict) -> str:
+    """Markdown draft for a source-grounded simulation finding (fix #9).
+
+    Cites only facts the analysis validated against the fetched source.
+    Marked UNVERIFIED until the Watchdog trials + math gate + Boss pass
+    and Fleet 1 reviews it — the simulation demonstrates the invariant
+    break in the source logic; it is not an on-chain exploit.
+    """
+    return (
+        f"# Security Analysis: Source-Grounded Simulation Report (UNVERIFIED)\n\n"
+        f"**Target:** {bounty.get('bounty_title') or bounty.get('bounty_id')}\n"
+        f"**Repository:** {target.get('repo_url') or 'none'}"
+        f" @ {target.get('repo_commit') or 'unknown commit'}\n"
+        f"**Target file:** `{analysis.get('target_file')}`\n"
+        f"**Target function:** `{analysis.get('target_function')}` "
+        f"(lines {analysis.get('line_start')}-{analysis.get('line_end')})\n"
+        f"**Vulnerability class:** {analysis.get('vulnerability_class')}\n"
+        f"**Chain:** {analysis.get('chain')} "
+        f"(no reachable on-chain deployment in the sandbox — "
+        f"finding demonstrated by source simulation, not an on-chain call)\n\n"
+        f"## Hypothesis\n{analysis.get('hypothesis')}\n\n"
+        f"## PoC plan\n{analysis.get('poc_plan')}\n\n"
+        f"## Grounding\n"
+        f"File, function, and line range were verified against the source "
+        f"actually fetched from the repository above. Validation notes: "
+        f"{'; '.join(analysis.get('validation_notes') or []) or 'none'}.\n"
+    )
 
 
 # ─── Practice Cycle (Cycle 0) ───────────────────────────────────────────
@@ -313,7 +350,8 @@ async def run_practice_cycle(comms: BountyComms) -> None:
 async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: int) -> None:
     """
     Runs full Fleet 2 pipeline for a single bounty:
-    Target intake -> Accountant -> Specialist -> Watchdog (x3) -> EVM math
+    Target intake -> Source analysis (fix #9) -> Accountant ->
+    Specialist (or grounded simulation PoC) -> Watchdog (x3) -> EVM math
     -> Evidence -> Boss -> Broadcaster -> Closer -> Neon handoff (+ notify)
 
     Any gate failure stages a FLEET2_DENIED row and returns; only a
@@ -348,6 +386,50 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "in_scope_addresses": target.get("in_scope_addresses", []),
     }
 
+    # Phase 2.5: LLM source analysis (fix #9) — one focused call, only
+    # when source was actually fetched. It grounds the PoC in a real
+    # file / function / line range and resolves the on-chain target.
+    # - grounded + executable (base/solana + in-scope address): the
+    #   grounded target is injected for the specialist below.
+    # - grounded + simulation PoC: the target has no reachable on-chain
+    #   deployment (e.g. Sky/Maker on Ethereum); the LLM-written
+    #   simulation reimplements the vulnerable function from the source
+    #   and is used as the PoC directly (the Watchdog + math gate +
+    #   Boss still vet it). The specialist is skipped.
+    # - source fetched but analysis ungrounded, or grounded with neither
+    #   an executable target nor a valid simulation: fail-closed denial.
+    #   The analysis rides in the denial payload for audit.
+    # - no source fetched: the analysis is a no-op and the existing
+    #   template path runs (address-only targets).
+    analysis = await analyze_source(target, bounty)
+    simulation_poc = ""
+    if target.get("source_files"):
+        if not analysis.get("grounded"):
+            await _stage_denied(
+                comms, bounty, target,
+                f"Source analysis unusable: "
+                f"{'; '.join(analysis.get('validation_notes', [])) or 'no grounded finding'}",
+                cycle_index=cycle_index, analysis=analysis,
+            )
+            return
+        if analysis.get("simulation_poc"):
+            simulation_poc = analysis["simulation_poc"]
+        elif analysis.get("executable"):
+            target["target_file"] = analysis["target_file"]
+            target["target_function"] = analysis["target_function"]
+            target["function_selector"] = analysis.get("function_selector", "")
+            target["contract_address"] = analysis["target_address"]
+            target["analysis"] = analysis
+            intel["analysis"] = analysis
+        else:
+            await _stage_denied(
+                comms, bounty, target,
+                "Grounded finding but no executable PoC: "
+                f"{'; '.join(analysis.get('validation_notes', [])) or 'no on-chain target and no valid simulation'}",
+                cycle_index=cycle_index, analysis=analysis,
+            )
+            return
+
     # Phase 2: Accountant (risk / payout normalization)
     accountant_payload = {
         "bounty": bounty,
@@ -360,29 +442,44 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     }
     accountant_res = await run_b2_accountant(comms, accountant_payload)
 
-    # Phase 3: Specialist selection + run (target + intel wired through)
-    agent_id, specialist_name, specialist_run = select_specialist_agent(bounty)
-    print(f"[PIPELINE] Specialist: Agent {agent_id} ({specialist_name})")
-    specialist_payload = {
-        "bounty_title": bounty_title,
-        "repo_url": bounty.get("repo_url"),
-        "vulnerability_type": bounty.get("vulnerability_type"),
-        "bounty": bounty,
-        "target": target,
-        "intel": intel,
-        "accountant": accountant_res,
-    }
-    specialist_res = await specialist_run(comms, specialist_payload)
+    # Phase 3: Specialist selection + run (target + intel wired through).
+    # The simulation path skips the specialist: its PoC is already the
+    # grounded, statically vetted simulation from the analysis.
+    if simulation_poc:
+        specialist_res = {
+            "agent": "B2 Source Analysis",
+            "agent_name": "B2 Source Analysis",
+            "poc_code": simulation_poc,
+            "draft": _analysis_draft(analysis, bounty, target),
+            "target_file": analysis.get("target_file", ""),
+            "contract_address": analysis.get("target_address", ""),
+            "analysis": analysis,
+        }
+        poc_code = simulation_poc
+    else:
+        agent_id, specialist_name, specialist_run = select_specialist_agent(bounty)
+        print(f"[PIPELINE] Specialist: Agent {agent_id} ({specialist_name})")
+        specialist_payload = {
+            "bounty_title": bounty_title,
+            "repo_url": bounty.get("repo_url"),
+            "vulnerability_type": bounty.get("vulnerability_type"),
+            "bounty": bounty,
+            "target": target,
+            "intel": intel,
+            "accountant": accountant_res,
+            "analysis": analysis,
+        }
+        specialist_res = await specialist_run(comms, specialist_payload)
 
-    # Phase 4: Watchdog sandbox execution of PoC (3 trials, fix #6)
-    poc_code = specialist_res.get("poc_code") or specialist_res.get("poc") or ""
-    if specialist_res.get("error") or not poc_code or not poc_code.strip():
-        await _stage_denied(
-            comms, bounty, target,
-            f"Specialist produced no usable PoC: {specialist_res.get('error') or 'empty PoC'}",
-            poc_code=poc_code, cycle_index=cycle_index,
-        )
-        return
+        # Phase 4: Watchdog sandbox execution of PoC (3 trials, fix #6)
+        poc_code = specialist_res.get("poc_code") or specialist_res.get("poc") or ""
+        if specialist_res.get("error") or not poc_code or not poc_code.strip():
+            await _stage_denied(
+                comms, bounty, target,
+                f"Specialist produced no usable PoC: {specialist_res.get('error') or 'empty PoC'}",
+                poc_code=poc_code, cycle_index=cycle_index,
+            )
+            return
     watchdog_payload = {
         "bounty": bounty,
         "target": target,

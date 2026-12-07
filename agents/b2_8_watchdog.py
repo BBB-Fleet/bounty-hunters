@@ -86,13 +86,24 @@ TRIAL_TIMEOUT_SECONDS = 30
 TRIAL_COUNT = 3
 
 
-def validate_target_scope(bounty_metadata: dict, repo_url: str) -> bool:
-    """Ensures target matches the authorized bounty scope."""
-    if not repo_url:
-        print(f"[{AGENT_NAME}] SCOPE VIOLATION: No repository target specified.")
-        return False
-    print(f"[{AGENT_NAME}] Scope verified: {repo_url}")
-    return True
+def validate_target_scope(bounty_metadata: dict, repo_url: str, addresses: list = None) -> bool:
+    """Ensures target matches the authorized bounty scope.
+
+    Fix #9: a real repo URL is the usual scope proof, but a program
+    whose in-scope list publishes contract addresses without a public
+    repo (GMX, USDT0 — Dec 6, 2026) is also authorized scope: the
+    address comes from the program's own published assets, not from a
+    guess. Only a target with NEITHER a repo NOR an in-scope address
+    is a scope violation.
+    """
+    if repo_url:
+        print(f"[{AGENT_NAME}] Scope verified: {repo_url}")
+        return True
+    if addresses:
+        print(f"[{AGENT_NAME}] Scope verified: in-scope address {addresses[0]} (no public repo).")
+        return True
+    print(f"[{AGENT_NAME}] SCOPE VIOLATION: No repository target or in-scope address specified.")
+    return False
 
 def initialize_isolated_sandbox(repo_url: str) -> tuple[str, str]:
     """
@@ -256,9 +267,17 @@ async def run(comms=None, context: dict = None) -> dict:
     # No fake fallback URL: without a real repo target there is no scope.
     repo_url = bounty.get("repo_url") or (payload.get("telemetry") or {}).get("repo_url") or ""
     poc = payload.get("poc", "")
+    # In-scope addresses from target intake are authorized scope too
+    # (fix #9): a program can publish contract addresses with no repo.
+    target = payload.get("target") or {}
+    scope_addresses = (
+        target.get("in_scope_addresses")
+        or ([target["contract_address"]] if target.get("contract_address") else [])
+        or []
+    )
 
-    if not validate_target_scope(bounty, repo_url):
-        return {"error": "Scope violation: no real repo_url target"}
+    if not validate_target_scope(bounty, repo_url, scope_addresses):
+        return {"error": "Scope violation: no real repo_url target or in-scope address"}
 
     if not poc or not poc.strip():
         return {"error": "Empty PoC: nothing to execute", "triple_run_results": [], "trials_passed": 0}
