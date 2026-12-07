@@ -14,6 +14,9 @@ Phase 4: Watchdog (Agent 8) — runs each PoC 3 times
 Phase 4b: EVM math check (Accountant.validate_evm_math on the real trial logs)
 Phase 5: Evidence (Agent 12) — seals the bundle with a persistent Ed25519 key
 Phase 6: Boss (Agent 10) — triple-run consensus, no fabricated defaults
+Phase 6.5: Finding-level severity (fix #10) — severity from grounded
+  evidence + trial results; payout stays unestimated; program max
+  travels only as `program_max_payout_usd`
 Phase 7: Broadcaster (Agent 9)
 Phase 8: Closer (Agent 11) — final gate + program-guideline check
 Neon DB Handoff: BountyComms.save_to_handoff (fail-closed on missing hash)
@@ -54,6 +57,7 @@ from core.bounty_comms import BountyComms
 from core.bounty_shared_config import SPECIALIST_MAPPING
 from core.target_intake import resolve_target
 from core.source_analysis import analyze_source
+from core.finding_severity import assess_finding_severity
 from core.practice_arena_fleet2 import (
     get_daily_practice_target,
     review_and_file_practice_submission,
@@ -124,9 +128,15 @@ def _manual_bounty_from_url(url: str) -> dict:
         "bounty_platform": platform,
         "platform_url": url,
         "repo_url": "",
-        "severity": "CRITICAL",
+        # Fix #10 (F2-M11): a manual URL carries no finding yet — no
+        # CRITICAL-by-fiat severity, no payout. Finding-level severity
+        # is assessed after the gates (Phase 6.5); the program maximum
+        # is unknown for a bare URL.
+        "severity": "UNKNOWN",
+        "program_severity": "UNKNOWN",
+        "program_max_payout_usd": None,
+        "estimated_payout": None,
         "vulnerability_type": "smart_contract_audit",
-        "estimated_payout": 0.0,
         "raw": {"manual_url": url},
     }
 
@@ -190,16 +200,24 @@ def normalize_scanner_output(scanner_result) -> list[dict]:
     for b in bounties:
         if not isinstance(b, dict):
             continue
-        # Ensure core fields exist
+        # Ensure core fields exist. Fix #10 (F2-H1): `severity` here is
+        # the FINDING's severity and stays UNKNOWN until Phase 6.5
+        # assesses it from grounded evidence + trial results. The
+        # program's tier travels as `program_severity`; its published
+        # maximum as `program_max_payout_usd`. `estimated_payout` is
+        # ALWAYS None at intake — no finding-level estimate exists —
+        # and is never filled from the program max.
         norm = {
             "bounty_id": b.get("bounty_id") or b.get("id") or f"UNKNOWN-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}",
             "bounty_title": b.get("bounty_title") or b.get("title") or "Untitled Bounty",
             "bounty_platform": b.get("platform") or b.get("source") or TARGET_PLATFORM,
             "platform_url": b.get("platform_url") or b.get("url") or "",
             "repo_url": b.get("repo_url") or b.get("target_repo") or "",
-            "severity": b.get("severity") or "CRITICAL",
+            "severity": "UNKNOWN",
+            "program_severity": b.get("program_severity") or b.get("raw_severity") or "UNKNOWN",
+            "program_max_payout_usd": b.get("program_max_payout_usd", b.get("bounty_size_usd")),
+            "estimated_payout": None,
             "vulnerability_type": b.get("vulnerability_type") or "smart_contract_audit",
-            "estimated_payout": b.get("estimated_payout") or b.get("bounty_size_usd") or 0.0,
             "raw": b,
         }
         normalized.append(norm)
@@ -231,9 +249,13 @@ async def _stage_denied(comms: BountyComms, bounty: dict, target: dict, reason: 
             "bounty_title": bounty.get("bounty_title"),
             "bounty_url": bounty.get("platform_url"),
             "repo_url": bounty.get("repo_url") or (target or {}).get("repo_url") or "",
-            "severity": bounty.get("severity", "CRITICAL"),
+            # Fix #10: a denial establishes no finding, so it carries
+            # no finding-level severity and no estimated payout. The
+            # program maximum is kept under its honest name.
+            "severity": "UNKNOWN",
+            "program_max_payout_usd": bounty.get("program_max_payout_usd", bounty.get("bounty_size_usd")),
             "vulnerability_type": bounty.get("vulnerability_type", "smart_contract_audit"),
-            "estimated_payout": bounty.get("estimated_payout") or 0.0,
+            "estimated_payout": None,
             "consensus_trials": 3,
             "poc_code": poc_code,
             "formatted_submission": None,
@@ -305,9 +327,13 @@ async def run_practice_cycle(comms: BountyComms) -> None:
             "bounty_platform": "practice_arena",
             "platform_url": target_repo.get("platform_url") or target_repo.get("repo_url", ""),
             "repo_url": target_repo.get("repo_url", ""),
-            "severity": "CRITICAL",
+            # Fix #10: practice has no finding yet and no program
+            # maximum — no severity, no payout.
+            "severity": "UNKNOWN",
+            "program_severity": "UNKNOWN",
+            "program_max_payout_usd": None,
+            "estimated_payout": None,
             "vulnerability_type": target_repo.get("category") or "defi_vulnerability",
-            "estimated_payout": 0.0,
             "raw": target_repo,
         }
         target = resolve_target(bounty)
@@ -557,6 +583,26 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         )
         return
 
+    # Phase 6.5: Finding-level severity (fix #10 / F2-H1). The Boss
+    # passed on real trials, but no severity or payout has been
+    # established yet — the scanner's program tier and the program max
+    # are NOT finding facts. Assess the severity from the finding's own
+    # evidence (grounded analysis + trial results); the payout stays
+    # unestimated (no pipeline step quantifies a finding's worth).
+    # Ungrounded / template-path findings get UNKNOWN, never CRITICAL.
+    finding = assess_finding_severity(
+        analysis,
+        trials_passed=boss_res.get("trials_passed", 0),
+        trials_total=boss_res.get("consensus_trials", 3),
+        math_verified=math_verified,
+        executable_onchain=bool(not simulation_poc and (analysis or {}).get("executable")),
+        simulation_only=bool(simulation_poc),
+    )
+    bounty["finding_severity"] = finding["severity"]
+    bounty["finding_severity_basis"] = finding["basis"]
+    bounty["severity"] = finding["severity"] or "UNKNOWN"
+    print(f"[PIPELINE] Finding severity: {bounty['severity']} — {finding['basis']}")
+
     # Phase 7: Broadcaster (platform-specific markdown). Raises on
     # missing draft / PoC / hash / sandbox hashes — fail closed.
     broadcaster_payload = {
@@ -564,7 +610,13 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "bounty_title": bounty_title,
         "platform": platform,
         "severity": bounty.get("severity"),
-        "estimated_payout": bounty.get("estimated_payout"),
+        "finding_severity": bounty.get("severity"),
+        "finding_severity_basis": bounty.get("finding_severity_basis"),
+        # Program ceiling under its honest name; the finding-level
+        # estimate is None (fix #10) — the Broadcaster renders it as
+        # not established and never substitutes the program max.
+        "program_max_payout_usd": bounty.get("program_max_payout_usd", bounty.get("bounty_size_usd")),
+        "estimated_payout": None,
         "repo_url": bounty.get("repo_url"),
         "draft": specialist_res.get("draft") or boss_res.get("vulnerability_draft"),
         "poc_code": poc_code,
@@ -625,9 +677,16 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "bounty_title": bounty_title,
         "bounty_url": bounty.get("platform_url"),
         "repo_url": bounty.get("repo_url"),
-        "severity": bounty.get("severity", "CRITICAL"),
+        # Fix #10: severity is the assessed FINDING severity (UNKNOWN
+        # when none was established); the payout columns carry no
+        # finding-level estimate — the program maximum travels under
+        # its honest name only.
+        "severity": bounty.get("severity", "UNKNOWN"),
+        "finding_severity": bounty.get("finding_severity"),
+        "finding_severity_basis": bounty.get("finding_severity_basis"),
+        "program_max_payout_usd": bounty.get("program_max_payout_usd", bounty.get("bounty_size_usd")),
         "vulnerability_type": bounty.get("vulnerability_type", "smart_contract_audit"),
-        "estimated_payout": bounty.get("estimated_payout"),
+        "estimated_payout": None,
         "consensus_trials": boss_res.get("consensus_trials", 3),
         "poc_code": poc_code,
         "formatted_submission": broadcaster_res.get("formatted_submission"),

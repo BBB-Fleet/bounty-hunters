@@ -133,9 +133,10 @@ class AgentComms:
                 bounty_title TEXT,
                 platform_url TEXT,
                 repo_url TEXT,
-                severity TEXT DEFAULT 'CRITICAL',
+                severity TEXT DEFAULT 'UNKNOWN',
                 vulnerability_type TEXT,
                 estimated_payout DECIMAL(12,2) DEFAULT 0.00,
+                program_max_payout_usd DECIMAL(12,2),
                 consensus_trials INT DEFAULT 3,
                 poc_code TEXT,
                 formatted_submission TEXT,
@@ -151,6 +152,15 @@ class AgentComms:
                 created_at TIMESTAMP DEFAULT NOW(),
                 reviewed_at TIMESTAMP
             );
+        """)
+        # Fix #10: severity defaults to UNKNOWN, never CRITICAL — a row
+        # must not claim a severity no finding established. The
+        # program's published maximum lives in its own column so it is
+        # never read as the finding's estimated payout. The ALTER is
+        # for ledgers created before this column existed.
+        await self._pg_execute("""
+            ALTER TABLE bbb_bounty_master_ledger
+            ADD COLUMN IF NOT EXISTS program_max_payout_usd DECIMAL(12,2);
         """)
         await self._pg_execute("""
             CREATE TABLE IF NOT EXISTS bbb_daily_summaries (
@@ -219,7 +229,16 @@ class AgentComms:
             rev_id = rev_id.replace("SUB-", "REV-")
 
         payload_meta = json.dumps(submission.get('submission_payload', submission))
+        # Fix #10: `estimated_payout` is a FINDING-level estimate. The
+        # pipeline never produces one, so this is normally None -> 0.00
+        # in the numeric column, meaning "no estimate established" —
+        # never the program maximum. The program maximum travels in
+        # `program_max_payout_usd` and is stored in its own column.
         payout_val = float(submission.get('estimated_payout') or 0.0)
+        program_max_raw = submission.get('program_max_payout_usd',
+                                         submission.get('bounty_size_usd'))
+        program_max_val = (float(program_max_raw)
+                           if program_max_raw is not None else None)
         consensus_val = int(submission.get('consensus_trials') or 3)
         rec_type = submission.get('record_type', 'REAL_RUN')
         status_val = submission.get('status', 'PENDING_FLEET1_REVIEW')
@@ -253,20 +272,24 @@ class AgentComms:
             INSERT INTO bbb_bounty_master_ledger (
                 review_id, source_fleet, record_type, bounty_platform, bounty_id, bounty_title,
                 platform_url, repo_url, severity, vulnerability_type, estimated_payout,
+                program_max_payout_usd,
                 consensus_trials, poc_code, formatted_submission, pipeline_standards,
                 evidence_chain_hash, sandbox_build_hash, sandbox_destruction_hash,
                 verified_hash, proof_hash, status, payload, created_at
             ) VALUES (
                 $1, 'fleet2', $2, $3, $4, $5,
                 $6, $7, $8, $9, $10,
-                $11, $12, $13, $14,
+                $11,
+                $12, $13, $14,
                 $15, $16, $17,
-                $18, $19, $20, $21, NOW()
+                $18, $19, $20, $21, $22, NOW()
             )
             ON CONFLICT (review_id) DO UPDATE SET
                 payload = EXCLUDED.payload,
                 verified_hash = EXCLUDED.verified_hash,
                 proof_hash = EXCLUDED.proof_hash,
+                program_max_payout_usd = EXCLUDED.program_max_payout_usd,
+                estimated_payout = EXCLUDED.estimated_payout,
                 -- Never overwrite a Fleet 1-side decision (fix #7): a
                 -- re-stage must not reset APPROVED/REJECTED/HOLD back
                 -- to PENDING.
@@ -278,8 +301,9 @@ class AgentComms:
                 created_at = NOW()
         """, rev_id, rec_type, submission.get('bounty_platform'), submission.get('bounty_id'),
              submission.get('bounty_title'), submission.get('bounty_url') or submission.get('platform_url'),
-             submission.get('repo_url'), submission.get('severity', 'CRITICAL'),
+             submission.get('repo_url'), submission.get('severity', 'UNKNOWN'),
              submission.get('vulnerability_type', 'smart_contract_audit'), payout_val,
+             program_max_val,
              consensus_val, submission.get('poc_code'), submission.get('formatted_submission'),
              submission.get('pipeline_standards'), submission.get('evidence_chain_hash'),
              submission.get('sandbox_build_hash'), submission.get('sandbox_destruction_hash'),
@@ -400,7 +424,7 @@ class AgentComms:
                 reviewed_at = NOW()
         """,
             rev_id, platform, bounty_id, bounty_title,
-            platform_url, repo_url, severity or 'CRITICAL', bounty_type, float(payout_usd or 0.0),
+            platform_url, repo_url, severity or 'UNKNOWN', bounty_type, float(payout_usd or 0.0),
             int(consensus_trials or 3), poc_code, pipeline_standards or "BBB Fleet 2 Lifecycle Standard",
             evidence_chain_hash or proof_hash_val, sandbox_build_hash, sandbox_destruction_hash,
             verified_hash_val, proof_hash_val, status, review_notes, payload_json

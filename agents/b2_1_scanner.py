@@ -79,9 +79,12 @@ def _log(msg: str) -> None:
     print(f"[{AGENT_NAME}] {msg}", flush=True)
 
 
-def compute_priority_score(reward_value: float, severity: str, ai_friendliness: float) -> float:
+def compute_priority_score(reward_value: float, program_severity: str, ai_friendliness: float) -> float:
+    # `program_severity` ranks PROGRAMS for discovery only. It is the
+    # program's published-max tier, never a finding's severity — no
+    # finding exists at scan time (fix #10 / F2-H1).
     severity_weights = {"CRITICAL": 1.5, "HIGH": 1.2, "MEDIUM": 1.0, "LOW": 0.5}
-    weight = severity_weights.get(severity.upper(), 1.0)
+    weight = severity_weights.get(program_severity.upper(), 1.0)
     # Log scale for reward: a linear term let one $1M Immunefi program
     # (~501,590) starve every other source out of the top-N. log10
     # compresses the range ($1M -> ~3,000; $10k -> ~2,000; $0 -> 0) so
@@ -105,7 +108,12 @@ def _parse_money(text) -> float:
 
 
 def _severity_for_reward(reward: float) -> str:
-    """Program-level severity derived ONLY from the published max payout."""
+    """Program-level tier derived ONLY from the published max payout.
+
+    Fix #10 (F2-H1): this is a PROGRAM tier used to rank programs for
+    discovery. It must never be presented as a finding's severity —
+    no finding exists at scan time.
+    """
     if reward is None or reward <= 0:
         return "MEDIUM"
     if reward >= 100_000:
@@ -190,7 +198,9 @@ def _raw(program_name, platform_url, reward, vulnerability_type, repo_url,
         "program_name": program_name,
         "platform_url": platform_url,
         "reward_info": float(reward or 0.0),
-        "severity": _severity_for_reward(float(reward or 0.0)),
+        # Program tier only (fix #10): no finding exists yet, so there
+        # is no finding-level severity to carry here.
+        "program_severity": _severity_for_reward(float(reward or 0.0)),
         "vulnerability_type": vulnerability_type,
         "repo_url": repo_url or "",
         "tier_name": tier_name,
@@ -529,13 +539,18 @@ def normalize_bounty(raw, platform_key, url):
     program_name = raw.get("program_name") or raw.get("name") or "Unknown Program"
     platform_url = raw.get("platform_url") or url or ""
     reward_value = _parse_money(raw.get("reward_info"))
-    severity = (raw.get("severity") or _severity_for_reward(reward_value)).upper()
+    # Program tier only, from the published max (fix #10). `severity`
+    # stays UNKNOWN: a finding-level severity is assessed later, from
+    # grounded evidence + trial results (core/finding_severity.py).
+    program_severity = (
+        raw.get("program_severity") or _severity_for_reward(reward_value)
+    ).upper()
     ai_friendliness = float(raw.get("ai_friendliness", 0.8))
     tier_name = raw.get("tier_name", "Tier 1")
     bounty_id = raw.get("bounty_id") or f"{platform_key}:{_slugify(program_name)}"
     title = f"{program_name} Bug Bounty Program"
     now = datetime.now(timezone.utc)
-    priority = compute_priority_score(reward_value, severity, ai_friendliness)
+    priority = compute_priority_score(reward_value, program_severity, ai_friendliness)
     return {
         # Short hash of the program identity, not a truncated slug:
         # same-prefix names (uniswap-v3 / uniswap-v4) collided in the
@@ -553,10 +568,17 @@ def normalize_bounty(raw, platform_key, url):
         "vulnerability_type": raw.get("vulnerability_type", "web_vulnerability"),
         "repo_url": raw.get("repo_url", "") or "",
         "commit_hash": "",
+        # The program's published maximum bounty (fix #10). This is a
+        # program ceiling, NOT a finding estimate: `estimated_payout`
+        # is None until a finding-level estimate exists (none does —
+        # no pipeline step quantifies what a finding is worth).
+        # `bounty_size_usd` is kept as a compat alias for the same
+        # program-max value; readers must not treat it as a payout.
         "bounty_size_usd": reward_value,
-        "estimated_payout": reward_value,
-        "raw_severity": severity,
-        "severity": severity,
+        "program_max_payout_usd": reward_value,
+        "estimated_payout": None,
+        "program_severity": program_severity,
+        "severity": "UNKNOWN",
         "ai_friendliness": ai_friendliness,
         "discovered_at": now.isoformat(),
         "state": "DISCOVERED",

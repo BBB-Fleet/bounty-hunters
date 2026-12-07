@@ -61,13 +61,41 @@ def _extract_verified_hash(payload: dict):
     return None
 
 def validate_target_scope(payload: dict) -> dict:
+    """Scope/severity gate — finding-level severity only (fix #10).
+
+    The severity checked here is the FINDING's severity, assessed from
+    grounded evidence + trial results (the runner sets
+    `finding_severity` before calling the Closer). Program-tier keys
+    (`raw_severity`, `program_severity`) are NEVER a finding severity
+    and are ignored: the old gate was vacuous because the scanner
+    guaranteed MEDIUM+ for any program with max >= $1,000 (F2-M8).
+
+    UNKNOWN means no finding-level severity was established (e.g. the
+    ungrounded template path). That does not fail this gate on its own
+    — the row is staged with severity UNKNOWN and flagged for Fleet 1,
+    so the pipeline keeps staging while the report stays honest — but
+    it is recorded explicitly, never passed off as a severity.
+    A finding-level severity below MEDIUM (e.g. LOW) still fails.
+    """
     bounty = payload.get("bounty", {})
-    # Scanner normalizes to `severity`; `raw_severity` is the legacy key.
-    raw_severity = (bounty.get("severity") or bounty.get("raw_severity") or "").upper()
+    finding_severity = (
+        bounty.get("finding_severity") or bounty.get("severity") or ""
+    ).upper()
     platform_url = bounty.get("platform_url", "")
     repo_url = bounty.get("repo_url", "")
 
-    severity_valid = raw_severity in ("MEDIUM", "HIGH", "CRITICAL")
+    if finding_severity in ("MEDIUM", "HIGH", "CRITICAL"):
+        severity_valid = True
+        severity_check = f"finding severity {finding_severity}"
+    elif finding_severity in ("UNKNOWN", ""):
+        severity_valid = True
+        severity_check = (
+            "UNKNOWN — no finding-level severity established; "
+            "flagged for Fleet 1 review"
+        )
+    else:
+        severity_valid = False
+        severity_check = f"finding severity {finding_severity} below MEDIUM"
     has_valid_platform = bool(platform_url and platform_url.startswith("http"))
     has_valid_repo = bool(repo_url and repo_url.startswith("http"))
 
@@ -76,7 +104,9 @@ def validate_target_scope(payload: dict) -> dict:
     return {
         "is_approved": is_approved,
         "target_state": "PENDING_FLEET1_REVIEW" if is_approved else "DENIED",
-        "reason": "Passed validation gate" if is_approved else "Failed scope/severity checks"
+        "reason": "Passed validation gate" if is_approved else "Failed scope/severity checks",
+        "severity_check": severity_check,
+        "finding_severity": finding_severity or "UNKNOWN",
     }
 
 def check_program_guidelines(payload: dict) -> dict:
@@ -163,6 +193,18 @@ async def run(comms, context: dict = None) -> dict:
         print(f"[{AGENT_NAME}] ❌ FATAL: Program guideline check failed: {guideline['reason']}")
         return {"error": guideline["reason"], "scope_valid": False, "guideline_check": guideline}
 
+    # Finding-level severity/scope gate (fix #10): validate_target_scope
+    # now checks the FINDING's severity, never the program's tier. A
+    # finding-level severity below MEDIUM denies; UNKNOWN (no severity
+    # established) is flagged for Fleet 1 but does not deny on its own.
+    scope = validate_target_scope(payload)
+    if not scope["is_approved"]:
+        print(f"[{AGENT_NAME}] ❌ FATAL: Scope/severity gate failed: {scope['reason']} ({scope['severity_check']}).")
+        return {"error": scope["reason"], "scope_valid": False,
+                "guideline_check": guideline, "severity_check": scope["severity_check"],
+                "finding_severity": scope["finding_severity"]}
+    print(f"[{AGENT_NAME}] Scope/severity gate: {scope['severity_check']}.")
+
     payload["state"] = "PENDING_FLEET1_REVIEW"
     print(f"[{AGENT_NAME}] State transition to PENDING_FLEET1_REVIEW approved.")
     print(f"[{AGENT_NAME}] Guideline check: {guideline['guideline_check']} — {guideline['reason']}")
@@ -176,6 +218,10 @@ async def run(comms, context: dict = None) -> dict:
         "status": payload["state"],
         "scope_valid": True,
         "guideline_check": guideline,
+        # Finding-level severity (fix #10): what the report may claim.
+        # UNKNOWN means no finding-level severity was established.
+        "finding_severity": scope["finding_severity"],
+        "severity_check": scope["severity_check"],
         "verified_hash": verified_hash,
         "verified_consensus_hash": verified_hash,
         "timestamp": datetime.utcnow().isoformat()

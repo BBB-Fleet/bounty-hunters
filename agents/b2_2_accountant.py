@@ -112,6 +112,13 @@ def validate_evm_math(execution_log: str) -> tuple:
 def calculate_roi(gas_used: int, gas_price_gwei: Decimal, eth_price_usd: Decimal, estimated_bounty_usd: Decimal) -> dict:
     """
     Calculates the exact cost of executing the PoC on-chain vs the expected bounty payout.
+
+    Fix #10 (F2-M4 latent): `estimated_bounty_usd` MUST be a
+    finding-level payout estimate. The program's published maximum
+    (`program_max_payout_usd` / `bounty_size_usd`) is NEVER a valid
+    input here — the Dec 2 ROI figures came from exactly that
+    substitution. No finding-level estimate exists in this pipeline,
+    so in production this is never called with a real estimate.
     """
     gwei_in_eth = Decimal("1000000000")
 
@@ -167,9 +174,11 @@ def fetch_live_eth_price_usd() -> Decimal:
 async def run(comms, context: dict = None) -> dict:
     """Accountant verifies math and ROI before final sign-off.
 
-    Phase-2 ROI uses REAL inputs only: the bounty's published payout,
-    a live gas price (Alchemy), a live ETH price (CoinGecko), and a gas
-    figure only when the caller supplies one. Anything missing means
+    Phase-2 ROI uses REAL inputs only: a FINDING-level payout
+    estimate (fix #10 — the program's published maximum is NEVER an
+    ROI input; the Dec 2 ROI came from that substitution), a live gas
+    price (Alchemy), a live ETH price (CoinGecko), and a gas figure
+    only when the caller supplies one. Anything missing means
     roi_known=False — the pipeline continues with ROI unknown, it is
     never filled in with invented defaults (the old code defaulted
     gas_used=150000, gas 35.5 gwei, ETH $3,200, bounty $5,000).
@@ -183,7 +192,12 @@ async def run(comms, context: dict = None) -> dict:
     print(f"[{AGENT_NAME}] Phase 5: FINANCIAL VALIDATION started...")
 
     bounty = payload.get("bounty", {}) or {}
-    estimated_bounty = payload.get("estimated_bounty_usd", bounty.get("estimated_payout"))
+    # Fix #10: ROI needs a finding-level payout estimate, supplied
+    # explicitly as `estimated_bounty_usd`. The program maximum
+    # (`program_max_payout_usd`, `bounty_size_usd`) and the bounty's
+    # `estimated_payout` (None — no finding-level estimate exists)
+    # are NEVER read here.
+    estimated_bounty = payload.get("estimated_bounty_usd")
     gas_used = payload.get("gas_used")
     gas_price_gwei = payload.get("gas_price_gwei")
     eth_price_usd = payload.get("eth_price_usd")
@@ -211,7 +225,11 @@ async def run(comms, context: dict = None) -> dict:
             roi_note = f"Live ROI inputs unavailable: {e}"
             print(f"[{AGENT_NAME}] {roi_note}")
     else:
-        roi_note = "ROI unknown: gas usage not yet measured (no gas_used supplied)."
+        roi_note = (
+            "ROI unknown: no finding-level payout estimate exists "
+            "(the program maximum is never used as a payout estimate) "
+            "and/or gas usage not yet measured (no gas_used supplied)."
+        )
         print(f"[{AGENT_NAME}] {roi_note}")
 
     result = {
