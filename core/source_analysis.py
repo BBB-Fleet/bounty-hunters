@@ -223,14 +223,11 @@ def _find_function_lines(content: str, function_name: str) -> Optional[tuple]:
             start = i
             break
     if start is None:
-        # Fallback: any word-boundary occurrence (a call site, not a def).
-        if not re.search(r"\b" + re.escape(function_name) + r"\b", content):
-            return None
-        for i, line in enumerate(lines, 1):
-            if re.search(r"\b" + re.escape(function_name) + r"\b", line):
-                start = i
-                break
-    if start is None:
+        # Fix #11 (A-L8): NO word-occurrence fallback. A call site or a
+        # comment mentioning the name is not the function's definition,
+        # and grounding a finding on a non-definition line range is
+        # exactly how a "grounded" label was faked. No definition in
+        # this file -> not found.
         return None
     # Brace-count from the definition: the function ends on the line
     # where the depth opened by its signature returns to zero. `//`
@@ -262,12 +259,27 @@ def _find_function_lines(content: str, function_name: str) -> Optional[tuple]:
     return (start, end)
 
 
-def _validate_simulation_poc(poc: str) -> tuple:
+def _validate_simulation_poc(poc: str, target_function: str = "") -> tuple:
     """Static vetting of an LLM-written simulation PoC.
 
     Returns (ok, notes, cleaned_poc). The Watchdog sandbox and the
     Boss/math gates are the runtime backstop; this only rejects what is
     statically provably wrong or unsafe. The PoC is never executed here.
+
+    Fix #11 (A-H1/A-L8): the old vetting was substring-only — `"assert "
+    in poc` and `"wei" in poc` — so a tautology such as
+    `assert attacker_gain == vault_balance` plus
+    `print("attacker gained 1000000000000000000 wei")` passed: nothing
+    checked the asserted invariant had anything to do with the real
+    contract. Now the PoC is parsed with `ast` and must:
+    - contain a real `Assert` node whose test references a value the
+      PoC COMPUTED (assigned from a BinOp/Call/etc.) or computed inline
+      — a bare literal comparison is not an invariant check;
+    - print a computed integer wei value (a `print` call whose args
+      reference a computed variable and whose text mentions "wei") —
+      a string literal containing "wei" is not a logged amount;
+    - when a target function is known, define it or call it (the PoC
+      must reimplement the grounded function, not an unrelated script).
     """
     notes: List[str] = []
     if not isinstance(poc, str) or not poc.strip():
@@ -308,15 +320,152 @@ def _validate_simulation_poc(poc: str) -> tuple:
                 return False, [
                     f"simulation PoC touches banned module: {node.value.id}"
                 ], ""
-    if "assert " not in poc and "assertTrue(" not in poc:
-        return False, ["simulation PoC has no assert statements"], ""
-    if "wei" not in poc:
-        return False, ["simulation PoC logs no wei amounts"], ""
     lowered = poc.lower()
     for bad in SIM_BANNED_SUBSTRINGS:
         if bad in lowered:
             return False, [f"simulation PoC contains banned content: {bad}"], ""
+
+    # Values the PoC computed (assigned from a BinOp/Call/etc.), as
+    # opposed to bare literals pasted in by the LLM.
+    computed_names = set()
+    defined_functions = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef):
+            defined_functions.add(node.name)
+        elif isinstance(node, ast.Assign):
+            if isinstance(node.value, (ast.BinOp, ast.Call, ast.BoolOp,
+                                      ast.Compare, ast.IfExp, ast.Subscript)):
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        computed_names.add(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if isinstance(node.value, (ast.BinOp, ast.Call, ast.BoolOp,
+                                      ast.Compare, ast.IfExp, ast.Subscript)):
+                computed_names.add(node.target.id)
+
+    def _references_computed(test) -> bool:
+        for sub in ast.walk(test):
+            if isinstance(sub, ast.Call):
+                return True
+            if isinstance(sub, ast.Name) and sub.id in computed_names:
+                return True
+        return False
+
+    has_real_assert = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert) and _references_computed(node.test):
+            has_real_assert = True
+            break
+    if not has_real_assert:
+        return False, [
+            "simulation PoC has no assert on a computed value "
+            "(an assert on bare literals, or no assert at all, proves nothing)"
+        ], ""
+
+    # A print that logs a COMPUTED integer wei value: the printed text
+    # must mention "wei" and reference a computed variable.
+    has_computed_wei_print = False
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
+                and node.func.id == "print":
+            try:
+                segment = ast.get_source_segment(poc, node) or ""
+            except Exception:
+                segment = ""
+            if "wei" in segment and any(
+                name in computed_names for name in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", segment)
+            ):
+                has_computed_wei_print = True
+                break
+    if not has_computed_wei_print:
+        return False, [
+            "simulation PoC logs no computed wei amount "
+            "(a string literal containing 'wei' is not a logged amount)"
+        ], ""
+
+    # The PoC must reimplement the grounded target function (when one
+    # is known): define it, or call it.
+    if target_function:
+        calls_target = any(
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id == target_function
+            for node in ast.walk(tree)
+        )
+        if target_function not in defined_functions and not calls_target:
+            return False, [
+                f"simulation PoC neither defines nor calls the target "
+                f"function {target_function!r}"
+            ], ""
+
     return True, notes, poc
+
+
+def _strip_comments(content: str) -> str:
+    """Source with comments removed (fix #11 A-L8).
+
+    A claimed address (or function) that appears only in a comment is
+    not in the code. Strips // line comments and /* */ block comments
+    outside string literals (a small state machine, so a "//" inside
+    a URL string literal is not mistaken for a comment).
+    """
+    out = []
+    i = 0
+    n = len(content)
+    in_str = None
+    while i < n:
+        ch = content[i]
+        if in_str:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(content[i + 1])
+                i += 2
+                continue
+            if ch == in_str:
+                in_str = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_str = ch
+            out.append(ch)
+            i += 1
+            continue
+        if content.startswith("//", i):
+            while i < n and content[i] != "\n":
+                i += 1
+            continue
+        if content.startswith("/*", i):
+            end = content.find("*/", i + 2)
+            i = n if end == -1 else end + 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _expected_selector(signature: str) -> Optional[str]:
+    """The real 4-byte selector of a canonical function signature,
+    via Keccak-256 (fix #11 A-L8).
+
+    The old code accepted any well-formed selector. A wrong selector
+    used to "fail closed at runtime (empty eth_call)" — in practice
+    the PoCs logged a non-uint256 result as "no signal", so a wrong
+    selector silently degraded to a no-signal log line. Now the
+    selector is verified against the signature with a real Keccak
+    (agents.b2_3_bridge.pure_keccak256, verified against the empty
+    vector and the 4byte.directory selectors); when it cannot be
+    verified it is dropped. Returns "0x........" or None.
+    """
+    if not signature:
+        return None
+    try:
+        from agents.b2_3_bridge import pure_keccak256
+    except Exception:
+        return None
+    try:
+        return "0x" + pure_keccak256(signature.encode()).hex()[:8]
+    except Exception:
+        return None
 
 
 def _not_grounded(reason: str, notes: Optional[List[str]] = None) -> dict:
@@ -455,14 +604,54 @@ async def analyze_source(
         result["line_start"], result["line_end"] = real_start, real_end
     result["target_function"] = function_name
 
-    # --- function selector: format only (Keccak is not verifiable in
-    # stdlib); a wrong selector fails closed at runtime (empty eth_call).
+    # --- function selector: verified against the signature with a
+    # real Keccak-256 (fix #11 A-L8). The old code accepted any
+    # well-formed selector; a wrong selector used to "fail closed at
+    # runtime (empty eth_call)" — in practice the PoCs logged a
+    # non-uint256 result as "no signal", so a wrong selector silently
+    # degraded to a no-signal log line. Now the selector must match
+    # keccak256(canonical signature) or it is dropped, and dropped
+    # when there is no signature to verify against.
+    signature_raw = str(parsed.get("function_signature") or "").strip()
+    signature = re.sub(r"\s+", "", signature_raw)
     selector = str(parsed.get("function_selector") or "").strip()
-    result["function_selector"] = selector if SELECTOR_RE.match(selector) else ""
-    if selector and not result["function_selector"]:
-        notes.append("dropped malformed function selector")
+    result["function_selector"] = ""
+    if selector:
+        if not SELECTOR_RE.match(selector):
+            notes.append("dropped malformed function selector")
+        elif not signature:
+            notes.append(
+                "dropped function selector: no signature to verify it against"
+            )
+        else:
+            sig_match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\((.*)\)$", signature)
+            if not sig_match or sig_match.group(1) != function_name:
+                notes.append(
+                    "dropped function selector: signature does not match "
+                    f"the target function {function_name!r}"
+                )
+            else:
+                expected = _expected_selector(signature)
+                if expected is None:
+                    notes.append(
+                        "dropped function selector: keccak unavailable, "
+                        "cannot verify it"
+                    )
+                elif expected.lower() != selector.lower():
+                    notes.append(
+                        f"dropped function selector: {selector} does not "
+                        f"match signature {signature} (real selector "
+                        f"{expected})"
+                    )
+                else:
+                    result["function_selector"] = selector
 
     # --- target address: in-scope list, contract list, or source only ---
+    # Fix #11 (A-L8): the claimed address must appear in the
+    # COMMENT-STRIPPED code (or the in-scope / known lists). The old
+    # check searched the raw content, so an address mentioned only in
+    # a comment ("// target is 0x...") grounded a finding.
+    code_only = _strip_comments(content)
     in_scope = [a.lower() for a in (target.get("in_scope_addresses") or [])]
     known_addresses = [a.lower() for a in (target.get("contract_addresses") or [])]
     claimed = str(parsed.get("target_address") or "").strip()
@@ -472,7 +661,7 @@ async def analyze_source(
             notes.append("dropped malformed target address")
         elif claimed.lower() in in_scope or claimed.lower() in known_addresses:
             address = claimed
-        elif claimed.lower() in content.lower():
+        elif claimed.lower() in code_only.lower():
             address = claimed
         else:
             notes.append("dropped target address not found in scope or source")
@@ -498,7 +687,7 @@ async def analyze_source(
     sim_ok = False
     if not result["executable"]:
         ok, sim_notes, cleaned = _validate_simulation_poc(
-            parsed.get("simulation_poc") or ""
+            parsed.get("simulation_poc") or "", function_name
         )
         notes.extend(sim_notes)
         if ok:

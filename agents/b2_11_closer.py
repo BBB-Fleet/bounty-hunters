@@ -13,17 +13,33 @@ Closer checks it (top-level, either key name, or nested under `boss`),
 validates the state transition and the target scope, and the runner
 only stages when the Closer approves.
 
-Guideline check (fix #7): when the program publishes an in-scope asset
-list (target intake provides it), the target address must be on it.
-When the program publishes no asset list, the check is recorded as
-UNAVAILABLE — never faked as a pass — and the row is flagged for
-Blade / Fleet 1 to check the program guidelines manually.
+Guideline check (fix #7, hardened fix #11 A-M8): when the program
+publishes an in-scope asset list (target intake provides it), the target
+address must be on it. When the program publishes no asset list, the
+check is UNAVAILABLE — and UNAVAILABLE now DENIES (never stages
+PENDING): a package whose scope was never checked against the program's
+own list cannot be staged for Fleet 1 as if it were in scope.
 """
 
 import asyncio
 import json
+import re
 from datetime import datetime
 from core.bounty_shared_config import MASTER_BUG_BOUNTY_SOURCES
+
+try:
+    # The handoff gate's placeholder blocklist (fix #11 A-L13): the
+    # Closer is the final gatekeeper, so it enforces the same list.
+    from core.bounty_comms import _FAKE_HASHES
+except Exception:  # pragma: no cover - fallback if the import moves
+    _FAKE_HASHES = {
+        "",
+        "none",
+        "no-hash",
+        "unknown",
+        "unknown-bounty",
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    }
 
 AGENT_ID = 11
 AGENT_NAME = "B2 Closer"
@@ -49,15 +65,29 @@ def _extract_verified_hash(payload: dict):
     Canonical key is `verified_consensus_hash`; `verified_hash` is the
     alias the Boss also returns. The runner passes it top-level, but
     accept the nested `boss` dict too so a direct call still works.
+
+    Fix #11 (A-L13): any truthy string no longer passes. The value
+    must be exactly 64 hex chars and must not be a known placeholder
+    (including the SHA-256 of the empty string); anything else returns
+    None and the caller denies with "Missing verified consensus hash".
     """
+    candidates = []
     for key in ("verified_consensus_hash", "verified_hash"):
         if payload.get(key):
-            return payload[key]
+            candidates.append(payload[key])
     boss = payload.get("boss") or {}
     if isinstance(boss, dict):
         for key in ("verified_consensus_hash", "verified_hash"):
             if boss.get(key):
-                return boss[key]
+                candidates.append(boss[key])
+    for value in candidates:
+        if not isinstance(value, str):
+            continue
+        v = value.strip().lower()
+        if v in _FAKE_HASHES:
+            continue
+        if re.fullmatch(r"[0-9a-f]{64}", v):
+            return value
     return None
 
 def validate_target_scope(payload: dict) -> dict:
@@ -115,9 +145,9 @@ def check_program_guidelines(payload: dict) -> dict:
 
     - If target intake supplied an in-scope asset list, the target
       contract address must be on it, otherwise DENIED (out of scope).
-    - If the program publishes no asset list, the check is UNAVAILABLE:
-      recorded as such, never faked as a pass; the row is flagged for
-      manual guideline review by Blade / Fleet 1.
+    - If the program publishes no asset list, the check is UNAVAILABLE
+      and run() DENIES (fix #11 A-M8) — never faked as a pass, never
+      staged as PENDING on an unchecked guideline.
     """
     target = payload.get("target") or {}
     if not isinstance(target, dict):
@@ -175,6 +205,9 @@ async def run(comms, context: dict = None) -> dict:
 
     # Target must be real: a contract address, a Solana program ID, or
     # actually fetched source. A package with no target data is denied.
+    # Fix #11 (A-M8): a bare repo URL is NOT a target — the old code
+    # counted any repo URL string as having a target, unchecked against
+    # the program.
     target = payload.get("target") or {}
     if not isinstance(target, dict):
         target = {}
@@ -182,15 +215,21 @@ async def run(comms, context: dict = None) -> dict:
         target.get("contract_address")
         or target.get("program_id")
         or target.get("source_files")
-        or bounty.get("repo_url")
     )
     if not has_target:
         print(f"[{AGENT_NAME}] ❌ FATAL: No resolvable target data. Rejecting package.")
         return {"error": "No resolvable target data", "scope_valid": False}
 
     guideline = check_program_guidelines(payload)
-    if guideline["guideline_check"] == "FAILED":
-        print(f"[{AGENT_NAME}] ❌ FATAL: Program guideline check failed: {guideline['reason']}")
+    # Fix #11 (A-M8): UNAVAILABLE denies — it never stages PENDING.
+    # The common case (most programs publish no machine-readable asset
+    # list) used to be approved with the manual check as a note inside
+    # the payload. A package whose scope was never checked against the
+    # program's own list is denied here; Blade / Fleet 1 can still
+    # review the denial, but nothing stages as PENDING on an unchecked
+    # guideline.
+    if guideline["guideline_check"] in ("FAILED", "UNAVAILABLE"):
+        print(f"[{AGENT_NAME}] ❌ FATAL: Program guideline check {guideline['guideline_check']}: {guideline['reason']}")
         return {"error": guideline["reason"], "scope_valid": False, "guideline_check": guideline}
 
     # Finding-level severity/scope gate (fix #10): validate_target_scope
@@ -239,9 +278,13 @@ async def main():
     await comms.startup()
 
     valid_payload = {
+        # TEST ONLY demo payload (fix #11 A-L7): the hash below is a
+        # clearly fake test value ("11" * 32), NOT a real hash — and
+        # never the SHA-256 of the empty string, which _FAKE_HASHES
+        # blocklists. This demo is not a real finding.
         "bounty_id": "IMMUNEFI-2001",
         "state": "READY_FOR_REVIEW",
-        "verified_hash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        "verified_hash": "11" * 32,
     }
 
     res = await run(comms, valid_payload)

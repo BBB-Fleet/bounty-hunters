@@ -1,7 +1,11 @@
 """
-BBB Fleet 2: Bounty Hunters — 16-Cycle Bounty Pipeline Runner
+BBB Fleet 2: Bounty Hunters — Continuous-Loop Pipeline Runner
 =============================================================
-Orchestrates full Fleet 2 pipeline:
+Orchestrates full Fleet 2 pipeline (fix #11: the daily 17-cycle batch
+is replaced by a continuous loop — pull the next best fully-detailed
+live bounty, attempt it, retry up to 5 times on failure, then move
+on; one practice cycle per day at loop start; rows are written per
+attempt as it completes):
 
 Phase 0: Practice cycle (real Damn Vulnerable DeFi target, real specialist run)
 Phase 1: Scanner (Agent 1)
@@ -36,11 +40,11 @@ The fleet NEVER submits to any bounty platform; Blade submits by hand.
 import asyncio
 import json
 import os
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 # ─── Agent Imports (ALL 12 Agents) ──────────────────────────────────────
-from agents.b2_1_scanner import run as run_b2_scanner           # Agent 1:  Scanner
+from agents.b2_1_scanner import is_attemptable, run as run_b2_scanner  # Agent 1:  Scanner
 from agents.b2_2_accountant import run as run_b2_accountant, validate_evm_math  # Agent 2: Accountant
 from agents.b2_3_bridge import run as run_b2_bridge             # Agent 3:  Bridge Specialist
 from agents.b2_4_lender import run as run_b2_lender             # Agent 4:  Lender Specialist
@@ -66,7 +70,18 @@ from core.practice_arena_fleet2 import (
 
 TARGET_PLATFORM = os.getenv("TARGET_PLATFORM", "all").lower()
 TARGET_BOUNTY_URL = os.getenv("TARGET_BOUNTY_URL", "").strip()
-MAX_CYCLES = 16
+
+# Fix #11, item 13 (Blade, Dec 7 2026 21:45 CST): 5 tries per bounty,
+# then move on — NOT 3. Retries are tracked per bounty_id in the
+# ledger (attempt_count column) so the cap survives loop restarts.
+MAX_ATTEMPTS_PER_BOUNTY = 5
+# Distinct ledger reason when the LLM cap is exhausted (fix #11 §2):
+# a cap-hit day is visibly a cap-hit day, not "N bounties denied".
+LLM_CAP_EXHAUSTED = "LLM_CAP_EXHAUSTED"
+# Idle pacing for the continuous loop (seconds): between scrape pools,
+# and when a scrape finds nothing to attempt. The loop never spins.
+LOOP_POOL_PAUSE_SECONDS = 60
+LOOP_IDLE_SLEEP_SECONDS = 600
 
 # Agent id -> (name, run fn). Ids match SPECIALIST_MAPPING in config.
 SPECIALIST_BY_ID = {
@@ -107,20 +122,36 @@ def _manual_bounty_from_url(url: str) -> dict:
     path_parts = [p for p in parsed.path.split("/") if p]
     slug = path_parts[-1] if path_parts else "manual"
 
+    # Fix #11, B-LOW-4: manual hunts are restricted to the 12 listed
+    # platforms — and, among them, only the live ones with fetchable
+    # program pages. Cantina is NOT on the 12-site list; HackerOne is
+    # a deliberately skipped source (JS + GraphQL, needs a token).
+    # Anything else is rejected with a log line, never staged as a
+    # denial for a spent cycle.
+    if "hackerone.com" in host:
+        print(f"[PIPELINE] Manual hunt rejected: HackerOne is a skipped "
+              f"source (not fetchable without a token): {url}")
+        raise ValueError(f"manual hunt: HackerOne URLs are not accepted: {url}")
+    if "cantina.xyz" in host:
+        print(f"[PIPELINE] Manual hunt rejected: Cantina is not one of "
+              f"the 12 listed bounty sources: {url}")
+        raise ValueError(f"manual hunt: Cantina URLs are not accepted: {url}")
     if "immunefi.com" in host:
         platform, bounty_id = "immunefi", f"immunefi:{slug}"
-    elif "hackerone.com" in host:
-        platform, bounty_id = "hackerone", f"hackerone:{slug}"
     elif "bugcrowd.com" in host:
         platform, bounty_id = "bugcrowd", f"bugcrowd:{slug}"
     elif "code4rena.com" in host:
         platform, bounty_id = "code4rena", f"code4rena:{slug}"
     elif "sherlock.xyz" in host:
         platform, bounty_id = "sherlock", f"sherlock:{slug}"
-    elif "cantina.xyz" in host:
-        platform, bounty_id = "cantina", f"cantina:{slug}"
+    elif "disclose.io" in host:
+        platform, bounty_id = "disclose", f"disclose:{slug}"
+    elif "bountiesalert.com" in host:
+        platform, bounty_id = "bountiesalert", f"bountiesalert:{slug}"
     else:
-        platform, bounty_id = "manual", f"manual:{slug}"
+        print(f"[PIPELINE] Manual hunt rejected: {host or url} is not one "
+              f"of the 12 listed bounty sources: {url}")
+        raise ValueError(f"manual hunt: host is not a listed bounty source: {url}")
 
     return {
         "bounty_id": bounty_id,
@@ -136,7 +167,10 @@ def _manual_bounty_from_url(url: str) -> dict:
         "program_severity": "UNKNOWN",
         "program_max_payout_usd": None,
         "estimated_payout": None,
-        "vulnerability_type": "smart_contract_audit",
+        # Fix #11, B-LOW-5: the type is "unknown" until intake /
+        # source analysis sets it from the program — a bare URL
+        # carries no type information.
+        "vulnerability_type": "unknown",
         "raw": {"manual_url": url},
     }
 
@@ -215,9 +249,20 @@ def normalize_scanner_output(scanner_result) -> list[dict]:
             "repo_url": b.get("repo_url") or b.get("target_repo") or "",
             "severity": "UNKNOWN",
             "program_severity": b.get("program_severity") or b.get("raw_severity") or "UNKNOWN",
-            "program_max_payout_usd": b.get("program_max_payout_usd", b.get("bounty_size_usd")),
+            # Fix #11, B-LOW-8: the old `bounty_size_usd` compat
+            # alias is deleted; the program maximum is read from
+            # `program_max_payout_usd` only.
+            "program_max_payout_usd": b.get("program_max_payout_usd"),
             "estimated_payout": None,
-            "vulnerability_type": b.get("vulnerability_type") or "smart_contract_audit",
+            # Fix #11, B-LOW-5/6: "unknown" until intake / source
+            # analysis sets the type from the program.
+            "vulnerability_type": b.get("vulnerability_type") or "unknown",
+            # Measured detail signals for the attemptability gate
+            # (fix #11, item 12) — carried through from the scanner.
+            "has_repo": bool(b.get("repo_url") or b.get("has_repo")),
+            "has_scope": bool(b.get("has_scope")),
+            "has_onchain_target": bool(b.get("has_onchain_target")),
+            "detail_completeness": b.get("detail_completeness", 0.0),
             "raw": b,
         }
         normalized.append(norm)
@@ -227,9 +272,22 @@ def normalize_scanner_output(scanner_result) -> list[dict]:
 
 # ─── Helper: Stage an auditable denial ──────────────────────────────────
 
+def _is_cap_exhaustion(text: str) -> bool:
+    """True when `text` describes an LLM rate-limit / cap failure
+    (fix #11 §2). `query_llm` returns None after 3 exhausted 429s and
+    `analyze_source` records that as llm_error="query_llm returned
+    None" with a "rate limit exhausted" note; a raised 429 surfaces
+    as "429" / "rate limit" in the error text. Anything else (a
+    transport error, an unparseable reply) is an ordinary failure,
+    not a cap — it is denied and retried, never treated as the cap.
+    """
+    t = (text or "").lower()
+    return "429" in t or "rate limit" in t or "rate_limit" in t
+
+
 async def _stage_denied(comms: BountyComms, bounty: dict, target: dict, reason: str,
                         poc_code: str = "", cycle_index: int = 0,
-                        analysis: dict = None) -> None:
+                        analysis: dict = None, attempt_count: int = 1) -> None:
     """Stages a FLEET2_DENIED row for a bounty that failed a gate (fix #5/#6).
 
     Denials are auditable but never reach Fleet 1: the bridge only pulls
@@ -238,12 +296,15 @@ async def _stage_denied(comms: BountyComms, bounty: dict, target: dict, reason: 
     proof). A Neon failure here must not mask the original denial.
     When a source analysis ran, it is attached to the payload (fix #9)
     so the denial shows what the LLM actually found, grounded or not.
+    One row is written per attempt, as the attempt completes (fix #11,
+    item 13) — the review_id carries the attempt number so retries of
+    one bounty are distinct rows, not a re-stage of the first.
     """
     bounty_id = bounty.get("bounty_id") or "UNKNOWN"
-    print(f"[PIPELINE] 🚫 Denied {bounty_id}: {reason}")
+    print(f"[PIPELINE] 🚫 Denied {bounty_id} (attempt {attempt_count}): {reason}")
     try:
         await comms.save_to_handoff({
-            "review_id": f"REV-{bounty_id}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}",
+            "review_id": f"REV-{bounty_id}-try{attempt_count}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}",
             "bounty_platform": bounty.get("bounty_platform"),
             "bounty_id": bounty_id,
             "bounty_title": bounty.get("bounty_title"),
@@ -253,10 +314,13 @@ async def _stage_denied(comms: BountyComms, bounty: dict, target: dict, reason: 
             # no finding-level severity and no estimated payout. The
             # program maximum is kept under its honest name.
             "severity": "UNKNOWN",
-            "program_max_payout_usd": bounty.get("program_max_payout_usd", bounty.get("bounty_size_usd")),
-            "vulnerability_type": bounty.get("vulnerability_type", "smart_contract_audit"),
+            "program_max_payout_usd": bounty.get("program_max_payout_usd"),
+            "vulnerability_type": bounty.get("vulnerability_type") or "unknown",
             "estimated_payout": None,
-            "consensus_trials": 3,
+            # Fix #11, B-LOW-2: a denial ran ZERO consensus trials —
+            # never 3.
+            "consensus_trials": 0,
+            "attempt_count": attempt_count,
             "poc_code": poc_code,
             "formatted_submission": None,
             "pipeline_standards": "BBB Fleet 2 Standard",
@@ -271,6 +335,7 @@ async def _stage_denied(comms: BountyComms, bounty: dict, target: dict, reason: 
                 "bounty": bounty,
                 "target": target,
                 "cycle": cycle_index,
+                "attempt_count": attempt_count,
                 "denial_reason": reason,
                 "denied_at": datetime.now(timezone.utc).isoformat(),
                 "analysis": analysis,
@@ -278,6 +343,8 @@ async def _stage_denied(comms: BountyComms, bounty: dict, target: dict, reason: 
         })
     except Exception as e:
         print(f"[PIPELINE] ⚠️ Could not stage denial row for {bounty_id}: {e}")
+    return {"outcome": "denied", "reason": reason, "bounty_id": bounty_id,
+            "attempt_count": attempt_count}
 
 
 def _analysis_draft(analysis: dict, bounty: dict, target: dict) -> str:
@@ -309,16 +376,16 @@ def _analysis_draft(analysis: dict, bounty: dict, target: dict) -> str:
     )
 
 
-# ─── Practice Cycle (Cycle 0) ───────────────────────────────────────────
+# ─── Daily Practice Cycle ───────────────────────────────────────────────
 
 async def run_practice_cycle(comms: BountyComms) -> None:
-    """Cycle 0: audit today's Damn Vulnerable DeFi practice target.
+    """Daily practice cycle: audit today's Damn Vulnerable DeFi practice target.
 
     Findings come from a REAL specialist run against the real practice
     repo (fix #6) — never from canned text. A practice failure is
     logged and the real run continues; practice never blocks bounties.
     """
-    print("\n[PIPELINE] ===== Practice Cycle (Cycle 0) =====")
+    print("\n[PIPELINE] ===== Daily Practice Cycle =====")
     try:
         target_repo = get_daily_practice_target()
         bounty = {
@@ -366,22 +433,30 @@ async def run_practice_cycle(comms: BountyComms) -> None:
             agent_vulnerabilities_found=findings,
         )
         print(f"[PIPELINE] Practice cycle done: evaluated={result.get('evaluated')}, "
-              f"proof={str(result.get('proof_hash', ''))[:16]}...")
+              f"status={result.get('status')}, "
+              f"pdf_file_hash={str(result.get('pdf_file_hash') or 'none')[:16]}...")
     except Exception as e:
         print(f"[PIPELINE] ⚠️ Practice cycle failed (continuing to real bounties): {e}")
 
 
 # ─── Main Pipeline for a Single Bounty ──────────────────────────────────
 
-async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: int) -> None:
+async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: int = 0,
+                              attempt_count: int = 1) -> dict:
     """
-    Runs full Fleet 2 pipeline for a single bounty:
+    Runs full Fleet 2 pipeline for a single bounty (one attempt):
     Target intake -> Source analysis (fix #9) -> Accountant ->
     Specialist (or grounded simulation PoC) -> Watchdog (x3) -> EVM math
     -> Evidence -> Boss -> Broadcaster -> Closer -> Neon handoff (+ notify)
 
-    Any gate failure stages a FLEET2_DENIED row and returns; only a
-    bounty that passes every gate is staged PENDING_FLEET1_REVIEW.
+    Returns {"outcome": "approved" | "denied" | "cap_exhausted",
+    "reason": ..., "bounty_id": ..., "attempt_count": ...}. Any gate
+    failure stages a FLEET2_DENIED row for THIS attempt, as the attempt
+    completes (fix #11, item 13) — rows are never bulk-inserted at run
+    end; only a bounty that passes every gate is staged
+    PENDING_FLEET1_REVIEW. A rate-limit-exhausted LLM (Groq 429s)
+    returns "cap_exhausted" with reason LLM_CAP_EXHAUSTED so the loop
+    stops attempting and sleeps until the next UTC day.
     """
     bounty_id = bounty.get("bounty_id")
     bounty_title = bounty.get("bounty_title")
@@ -393,12 +468,11 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     # source code (fix #6). Unresolvable targets are denied, not guessed at.
     target = resolve_target(bounty)
     if not target.get("resolvable"):
-        await _stage_denied(
+        return await _stage_denied(
             comms, bounty, target,
             f"Unresolvable target: {'; '.join(target.get('notes', [])) or 'no address, program ID, or source'}",
-            cycle_index=cycle_index,
+            cycle_index=cycle_index, attempt_count=attempt_count,
         )
-        return
     # Intake may have filled in the repo URL (e.g. Immunefi githubUrl).
     if target.get("repo_url"):
         bounty["repo_url"] = target["repo_url"]
@@ -428,16 +502,29 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     # - no source fetched: the analysis is a no-op and the existing
     #   template path runs (address-only targets).
     analysis = await analyze_source(target, bounty)
+    # Fix #11 §2: a rate-limit-exhausted LLM is a cap, not an ordinary
+    # denial. Stage the attempt with the DISTINCT reason and tell the
+    # loop to stop attempting until the next UTC day — never retry
+    # past the cap, never work around it.
+    if analysis.get("llm_error") and _is_cap_exhaustion(
+            f"{analysis.get('llm_error', '')} "
+            f"{' '.join(analysis.get('validation_notes') or [])}"):
+        await _stage_denied(
+            comms, bounty, target,
+            f"{LLM_CAP_EXHAUSTED}: LLM rate limit exhausted during source analysis",
+            cycle_index=cycle_index, attempt_count=attempt_count, analysis=analysis,
+        )
+        return {"outcome": "cap_exhausted", "reason": LLM_CAP_EXHAUSTED,
+                "bounty_id": bounty_id, "attempt_count": attempt_count}
     simulation_poc = ""
     if target.get("source_files"):
         if not analysis.get("grounded"):
-            await _stage_denied(
+            return await _stage_denied(
                 comms, bounty, target,
                 f"Source analysis unusable: "
                 f"{'; '.join(analysis.get('validation_notes', [])) or 'no grounded finding'}",
-                cycle_index=cycle_index, analysis=analysis,
+                cycle_index=cycle_index, attempt_count=attempt_count, analysis=analysis,
             )
-            return
         if analysis.get("simulation_poc"):
             simulation_poc = analysis["simulation_poc"]
         elif analysis.get("executable"):
@@ -448,13 +535,12 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             target["analysis"] = analysis
             intel["analysis"] = analysis
         else:
-            await _stage_denied(
+            return await _stage_denied(
                 comms, bounty, target,
                 "Grounded finding but no executable PoC: "
                 f"{'; '.join(analysis.get('validation_notes', [])) or 'no on-chain target and no valid simulation'}",
-                cycle_index=cycle_index, analysis=analysis,
+                cycle_index=cycle_index, attempt_count=attempt_count, analysis=analysis,
             )
-            return
 
     # Phase 2: Accountant (risk / payout normalization)
     accountant_payload = {
@@ -500,12 +586,11 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         # Phase 4: Watchdog sandbox execution of PoC (3 trials, fix #6)
         poc_code = specialist_res.get("poc_code") or specialist_res.get("poc") or ""
         if specialist_res.get("error") or not poc_code or not poc_code.strip():
-            await _stage_denied(
+            return await _stage_denied(
                 comms, bounty, target,
                 f"Specialist produced no usable PoC: {specialist_res.get('error') or 'empty PoC'}",
-                poc_code=poc_code, cycle_index=cycle_index,
+                poc_code=poc_code, cycle_index=cycle_index, attempt_count=attempt_count,
             )
-            return
     watchdog_payload = {
         "bounty": bounty,
         "target": target,
@@ -517,12 +602,11 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     }
     watchdog_res = await run_b2_watchdog(comms, watchdog_payload)
     if watchdog_res.get("error"):
-        await _stage_denied(
+        return await _stage_denied(
             comms, bounty, target,
             f"Watchdog failed: {watchdog_res.get('error')}",
-            poc_code=poc_code, cycle_index=cycle_index,
+            poc_code=poc_code, cycle_index=cycle_index, attempt_count=attempt_count,
         )
-        return
 
     triple_run_results = watchdog_res.get("triple_run_results") or []
     execution_log = "\n".join(
@@ -533,12 +617,11 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     # gates on this; a log with no verifiable amounts fails closed.
     math_verified, math_reason = validate_evm_math(execution_log)
     if not math_verified:
-        await _stage_denied(
+        return await _stage_denied(
             comms, bounty, target,
             f"EVM math not verified on trial logs: {math_reason}",
-            poc_code=poc_code, cycle_index=cycle_index,
+            poc_code=poc_code, cycle_index=cycle_index, attempt_count=attempt_count,
         )
-        return
 
     # Phase 5: Evidence bundling (persistent key; fails closed without one)
     evidence_payload = {
@@ -554,12 +637,11 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     }
     evidence_res = await run_b2_evidence(comms, evidence_payload)
     if evidence_res.get("error"):
-        await _stage_denied(
+        return await _stage_denied(
             comms, bounty, target,
             f"Evidence failed: {evidence_res.get('error')}",
-            poc_code=poc_code, cycle_index=cycle_index,
+            poc_code=poc_code, cycle_index=cycle_index, attempt_count=attempt_count,
         )
-        return
 
     # Phase 6: Boss consensus (real 3-trial results, no fabricated runs)
     boss_payload = {
@@ -576,12 +658,31 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     }
     boss_res = await run_b2_boss(comms, boss_payload)
     if boss_res.get("error") or not boss_res.get("consensus_passed"):
-        await _stage_denied(
+        if _is_cap_exhaustion(str(boss_res.get("error") or "")):
+            await _stage_denied(
+                comms, bounty, target,
+                f"{LLM_CAP_EXHAUSTED}: LLM rate limit exhausted in Boss consensus",
+                poc_code=poc_code, cycle_index=cycle_index, attempt_count=attempt_count,
+            )
+            return {"outcome": "cap_exhausted", "reason": LLM_CAP_EXHAUSTED,
+                    "bounty_id": bounty_id, "attempt_count": attempt_count}
+        return await _stage_denied(
             comms, bounty, target,
             f"Boss denied: {boss_res.get('error') or 'consensus not passed'}",
-            poc_code=poc_code, cycle_index=cycle_index,
+            poc_code=poc_code, cycle_index=cycle_index, attempt_count=attempt_count,
         )
-        return
+
+    # Fix #11, item 10: NEVER substitute the Evidence hash for the
+    # Boss verified hash. If the Boss passed without one, the cycle is
+    # denied — there is no verified finding to stage.
+    boss_hash = boss_res.get("verified_consensus_hash")
+    if not boss_hash:
+        return await _stage_denied(
+            comms, bounty, target,
+            "Boss approved without a verified consensus hash — refusing "
+            "to substitute the Evidence hash",
+            poc_code=poc_code, cycle_index=cycle_index, attempt_count=attempt_count,
+        )
 
     # Phase 6.5: Finding-level severity (fix #10 / F2-H1). The Boss
     # passed on real trials, but no severity or payout has been
@@ -593,7 +694,11 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     finding = assess_finding_severity(
         analysis,
         trials_passed=boss_res.get("trials_passed", 0),
-        trials_total=boss_res.get("consensus_trials", 3),
+        # Real trial total from the Boss; 0 when unreported (never a
+        # default of 3). NOTE: finding_severity.py itself still does
+        # `int(trials_total or 3)` — Agent A owns that file; flagging
+        # it here rather than editing outside my scope.
+        trials_total=boss_res.get("consensus_trials", boss_res.get("trials_passed", 0)),
         math_verified=math_verified,
         executable_onchain=bool(not simulation_poc and (analysis or {}).get("executable")),
         simulation_only=bool(simulation_poc),
@@ -615,7 +720,7 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         # Program ceiling under its honest name; the finding-level
         # estimate is None (fix #10) — the Broadcaster renders it as
         # not established and never substitutes the program max.
-        "program_max_payout_usd": bounty.get("program_max_payout_usd", bounty.get("bounty_size_usd")),
+        "program_max_payout_usd": bounty.get("program_max_payout_usd"),
         "estimated_payout": None,
         "repo_url": bounty.get("repo_url"),
         "draft": specialist_res.get("draft") or boss_res.get("vulnerability_draft"),
@@ -624,24 +729,30 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "boss": boss_res,
         "sandbox_build_hash": watchdog_res.get("sandbox_build_hash"),
         "sandbox_destruction_hash": watchdog_res.get("sandbox_destruction_hash"),
-        "verified_hash": boss_res.get("verified_consensus_hash") or evidence_res.get("sha256_hash"),
+        # Fix #11, item 10: the Boss hash only — the Evidence bundle
+        # hash is never a substitute (boss_hash was checked above).
+        "verified_hash": boss_hash,
+        # Fix #11 (item 9, merge phase): pass the specialist result
+        # through so _remediation_text() can read a nested
+        # remediation/remediation_text/mitigation key. No specialist
+        # currently emits one, so the section renders as omitted until
+        # one does — the wiring is live, the content is not invented.
+        "specialist": specialist_res,
     }
     try:
         broadcaster_res = await run_b2_broadcaster(comms, broadcaster_payload)
     except Exception as e:
-        await _stage_denied(
+        return await _stage_denied(
             comms, bounty, target,
             f"Broadcaster refused the package: {e}",
-            poc_code=poc_code, cycle_index=cycle_index,
+            poc_code=poc_code, cycle_index=cycle_index, attempt_count=attempt_count,
         )
-        return
     if broadcaster_res.get("error"):
-        await _stage_denied(
+        return await _stage_denied(
             comms, bounty, target,
             f"Broadcaster failed: {broadcaster_res.get('error')}",
-            poc_code=poc_code, cycle_index=cycle_index,
+            poc_code=poc_code, cycle_index=cycle_index, attempt_count=attempt_count,
         )
-        return
 
     # Phase 8: Closer (final status + program-guideline check, fix #7).
     # The runner must NOT stage when the closer errors (fix #5).
@@ -660,12 +771,11 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     }
     closer_res = await run_b2_closer(comms, closer_payload)
     if closer_res.get("error") or closer_res.get("status") != "PENDING_FLEET1_REVIEW":
-        await _stage_denied(
+        return await _stage_denied(
             comms, bounty, target,
             f"Closer refused: {closer_res.get('error') or closer_res.get('status') or 'no PENDING status'}",
-            poc_code=poc_code, cycle_index=cycle_index,
+            poc_code=poc_code, cycle_index=cycle_index, attempt_count=attempt_count,
         )
-        return
 
     # Neon DB Handoff — all gates passed. save_to_handoff re-checks the
     # hash fail-closed; a refusal here raises and is logged, not staged.
@@ -684,20 +794,23 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "severity": bounty.get("severity", "UNKNOWN"),
         "finding_severity": bounty.get("finding_severity"),
         "finding_severity_basis": bounty.get("finding_severity_basis"),
-        "program_max_payout_usd": bounty.get("program_max_payout_usd", bounty.get("bounty_size_usd")),
-        "vulnerability_type": bounty.get("vulnerability_type", "smart_contract_audit"),
+        "program_max_payout_usd": bounty.get("program_max_payout_usd"),
+        "vulnerability_type": bounty.get("vulnerability_type") or "unknown",
         "estimated_payout": None,
-        "consensus_trials": boss_res.get("consensus_trials", 3),
+        # Real trial count from the Boss, never a default of 3.
+        "consensus_trials": boss_res.get("consensus_trials", boss_res.get("trials_passed", 0)),
+        "attempt_count": attempt_count,
         "poc_code": poc_code,
         "formatted_submission": broadcaster_res.get("formatted_submission"),
         "pipeline_standards": "BBB Fleet 2 Standard",
         "evidence_chain_hash": evidence_res.get("sha256_hash"),
         "sandbox_build_hash": watchdog_res.get("sandbox_build_hash"),
         "sandbox_destruction_hash": watchdog_res.get("sandbox_destruction_hash"),
-        "verified_hash": boss_res.get("verified_consensus_hash"),
-        "verified_consensus_hash": boss_res.get("verified_consensus_hash"),
-        "proof_hash": boss_res.get("verified_consensus_hash"),
-        "sha256_hash": evidence_res.get("sha256_hash"),
+        # Fix #11, item 10: Boss hash only. The Evidence sha is NOT
+        # passed here — comms no longer accepts it as a verified hash.
+        "verified_hash": boss_hash,
+        "verified_consensus_hash": boss_hash,
+        "proof_hash": boss_hash,
         "status": closer_res.get("status", "PENDING_FLEET1_REVIEW"),
         "submission_payload": {
             "bounty": bounty,
@@ -734,60 +847,191 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     except Exception as e:
         print(f"[PIPELINE] ⚠️ Notification failed for {review_id} (row is still staged): {e}")
 
+    return {"outcome": "approved", "reason": "all gates passed",
+            "bounty_id": bounty_id, "attempt_count": attempt_count}
 
-# ─── Top-Level Runner: 16 Cycles ────────────────────────────────────────
 
-async def run_bounty_cycles():
-    """
-    Runs up to MAX_CYCLES bounty processing cycles.
-    Design (fix #8): the scanner runs ONCE; cycle i processes
-    bounties[i-1] — one bounty per cycle, 16 cycles per daily run.
-    A practice cycle runs first (Cycle 0). Manual-hunt mode
-    (TARGET_BOUNTY_URL) processes exactly that one program.
-    """
-    comms = BountyComms(agent_id=99, agent_name="Fleet2 Pipeline")
-    await comms.startup()
+# ─── Continuous loop (fix #11, item 13) ──────────────────────────────────
 
+def _utc_today():
+    """Today's UTC date (seam for the practice-once-per-day rollover)."""
+    return datetime.now(timezone.utc).date()
+
+
+async def _seconds_until_next_utc_day(now: datetime = None) -> float:
+    """Seconds from `now` (UTC) until the next UTC midnight — the Groq
+    daily-cap reset point. A cap-hit loop sleeps this long, then resumes."""
+    now = now or datetime.now(timezone.utc)
+    tomorrow = (now + timedelta(days=1)).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    return max(0.0, (tomorrow - now).total_seconds())
+
+
+async def _ledger_attempt_count(comms, bounty_id: str) -> int:
+    """Attempts already recorded for a bounty (ledger = source of
+    truth across restarts). Comms objects without the method (older
+    fakes) report 0 — the loop still enforces the cap in-memory."""
+    fn = getattr(comms, "get_attempt_count", None)
+    if fn is None:
+        return 0
     try:
-        # Cycle 0: practice (guarded — never blocks the real run).
-        await run_practice_cycle(comms)
+        return int(await fn(bounty_id) or 0)
+    except Exception as e:
+        print(f"[PIPELINE] ⚠️ Ledger attempt lookup failed for {bounty_id}: {e}")
+        return 0
 
-        # Phase 1: Scanner — once per run, not once per cycle.
-        if TARGET_BOUNTY_URL:
-            print(f"[PIPELINE] Manual hunt mode: {TARGET_BOUNTY_URL}")
-            bounties = [_manual_bounty_from_url(TARGET_BOUNTY_URL)]
-        else:
-            scanner_payload = {
-                "target_platform": TARGET_PLATFORM,
-            }
-            scanner_res = await run_b2_scanner(comms, scanner_payload)
-            bounties = normalize_scanner_output(scanner_res)
 
-        if not bounties:
-            print("[PIPELINE] No bounties discovered.")
-            _append_step_summary("Fleet 2: no bounties discovered this run.")
-            return
-
-        print(f"[PIPELINE] {len(bounties)} bounties queued; running up to {MAX_CYCLES} cycles, one bounty each.")
-
-        for cycle in range(1, MAX_CYCLES + 1):
-            if cycle - 1 >= len(bounties):
-                print(f"[PIPELINE] No bounty queued for cycle {cycle}; ending run.")
-                break
-            print(f"\n[PIPELINE] ===== Cycle {cycle}/{MAX_CYCLES} =====")
-            bounty = bounties[cycle - 1]
+async def _attempt_with_retries(comms, bounty: dict, attempts: dict,
+                                process_fn) -> dict:
+    """Attempt one bounty up to MAX_ATTEMPTS_PER_BOUNTY times in total
+    (ledger count + in-memory count), then move on. Returns the last
+    attempt's outcome dict. A cap_exhausted outcome stops retrying
+    immediately — the caller stops the whole loop, it is not retried.
+    """
+    bounty_id = bounty.get("bounty_id") or "UNKNOWN"
+    prior = await _ledger_attempt_count(comms, bounty_id)
+    attempts[bounty_id] = max(attempts.get(bounty_id, 0), prior)
+    last = {"outcome": "denied", "reason": "no attempt ran",
+            "bounty_id": bounty_id, "attempt_count": attempts[bounty_id]}
+    while attempts[bounty_id] < MAX_ATTEMPTS_PER_BOUNTY:
+        attempts[bounty_id] += 1
+        n = attempts[bounty_id]
+        print(f"[PIPELINE] Attempt {n}/{MAX_ATTEMPTS_PER_BOUNTY} for {bounty_id}")
+        try:
+            last = await process_fn(comms, bounty, n, attempt_count=n)
+        except Exception as e:
+            print(f"[PIPELINE] Error processing bounty {bounty_id} "
+                  f"(attempt {n}): {e}")
+            last = {"outcome": "error", "reason": str(e),
+                    "bounty_id": bounty_id, "attempt_count": n}
             try:
-                await process_single_bounty(comms, bounty, cycle)
-            except Exception as e:
-                print(f"[PIPELINE] Error processing bounty {bounty.get('bounty_id')}: {e}")
+                await _stage_denied(
+                    comms, bounty, {},
+                    f"Pipeline error on attempt {n}: {e}",
+                    cycle_index=n, attempt_count=n,
+                )
+            except Exception:
+                pass
+        if last is None:
+            last = {"outcome": "denied", "reason": "no outcome returned",
+                    "bounty_id": bounty_id, "attempt_count": n}
+        if last.get("outcome") in ("approved", "cap_exhausted"):
+            return last
+    print(f"[PIPELINE] {bounty_id}: {MAX_ATTEMPTS_PER_BOUNTY} attempts used — moving on.")
+    return last
 
-        _append_step_summary(
-            f"Fleet 2 run complete: {min(len(bounties), MAX_CYCLES)} cycle(s) processed."
-        )
 
+async def run_bounty_loop(comms=None, scanner_fn=None, process_fn=None,
+                          sleep_fn=None, max_pools=None):
+    """Continuous Fleet 2 loop (fix #11, item 13 — replaces the daily
+    17-cycle batch). Runs forever (the GitHub workflow is long-running):
+
+    - one practice cycle per day, at loop start and again on UTC day
+      rollover if the loop runs past midnight;
+    - scrape a ranked pool, attempt each fully-detailed bounty in
+      order (thin listings are logged as skipped, never staged);
+    - each bounty gets up to 5 attempts total (ledger-tracked), then
+      the loop moves on; rows are written per attempt as it completes;
+    - on LLM cap exhaustion the loop stages the attempt with reason
+      LLM_CAP_EXHAUSTED and sleeps until the next UTC day — no
+      retries past the cap, no evasion, no endpoint switching;
+    - manual-hunt mode (TARGET_BOUNTY_URL) attempts exactly that one
+      program (up to 5 times) and then exits; single-platform mode
+      (TARGET_PLATFORM) still bypasses selection in the scanner.
+
+    `max_pools` is test-only: stop after that many scrape pools.
+    `sleep_fn` defaults to asyncio.sleep (tests inject a no-op).
+    """
+    scanner_fn = scanner_fn or run_b2_scanner
+    process_fn = process_fn or process_single_bounty
+    sleep_fn = sleep_fn or asyncio.sleep
+    own_comms = comms is None
+    if own_comms:
+        comms = BountyComms(agent_id=99, agent_name="Fleet2 Pipeline")
+        await comms.startup()
+
+    attempts: dict = {}
+    last_practice_date = None
+    pools_done = 0
+    try:
+        while True:
+            today = _utc_today()
+            if last_practice_date != today:
+                # One practice cycle per day, at loop start and on
+                # UTC day rollover. Guarded — never blocks bounties.
+                await run_practice_cycle(comms)
+                last_practice_date = _utc_today()
+
+            if TARGET_BOUNTY_URL:
+                print(f"[PIPELINE] Manual hunt mode: {TARGET_BOUNTY_URL}")
+                try:
+                    bounty = _manual_bounty_from_url(TARGET_BOUNTY_URL)
+                except ValueError as e:
+                    print(f"[PIPELINE] Manual hunt rejected: {e}")
+                    return
+                await _attempt_with_retries(comms, bounty, attempts, process_fn)
+                return
+
+            scanner_res = await scanner_fn(comms, {"target_platform": TARGET_PLATFORM})
+            bounties = normalize_scanner_output(scanner_res)
+            pools_done += 1
+
+            if not bounties:
+                print("[PIPELINE] No bounties discovered; idling before re-scanning.")
+                _append_step_summary("Fleet 2: no bounties discovered; idling.")
+                if max_pools is not None and pools_done >= max_pools:
+                    return
+                await sleep_fn(LOOP_IDLE_SLEEP_SECONDS)
+                continue
+
+            cap_hit = False
+            attempted_any = False
+            for bounty in bounties:
+                if not is_attemptable(bounty):
+                    # Thin listing: logged as skipped, never staged
+                    # as a denial for a spent cycle (fix #11, item 12).
+                    print(f"[PIPELINE] Skipping thin listing "
+                          f"{bounty.get('bounty_id')} (repo/target or payout "
+                          f"missing; completeness "
+                          f"{bounty.get('detail_completeness', 0.0):.2f}) — not attempted.")
+                    continue
+                attempted_any = True
+                result = await _attempt_with_retries(comms, bounty, attempts, process_fn)
+                if result.get("outcome") == "cap_exhausted":
+                    cap_hit = True
+                    break
+
+            # Cap exhaustion is checked BEFORE the test-only max_pools
+            # exit: a cap-hit loop must sleep until the next UTC day
+            # even when max_pools is set, or the cap sleep is untestable
+            # and — worse — a future caller could skip it.
+            if cap_hit:
+                wait = await _seconds_until_next_utc_day()
+                print(f"[PIPELINE] {LLM_CAP_EXHAUSTED}: stopping new attempts; "
+                      f"sleeping {wait / 3600:.1f}h until the next UTC day.")
+                _append_step_summary(
+                    f"Fleet 2: {LLM_CAP_EXHAUSTED} — sleeping until the next UTC day.")
+                await sleep_fn(wait)
+                continue
+            if max_pools is not None and pools_done >= max_pools:
+                return
+            if not attempted_any:
+                await sleep_fn(LOOP_IDLE_SLEEP_SECONDS)
+            else:
+                await sleep_fn(LOOP_POOL_PAUSE_SECONDS)
     finally:
-        await comms.shutdown("Fleet 2 pipeline complete", "", "")
+        if own_comms:
+            await comms.shutdown("Fleet 2 pipeline complete", "", "")
+
+
+# Backwards-compatible name: the old daily-batch entrypoint now runs
+# the continuous loop.
+async def run_bounty_cycles(*args, **kwargs):
+    """Alias for run_bounty_loop (the 17-cycle batch is gone)."""
+    return await run_bounty_loop(*args, **kwargs)
 
 
 if __name__ == "__main__":
-    asyncio.run(run_bounty_cycles())
+    # Same entrypoint as before: `python run_bounty_16_cycles.py`
+    # now starts the continuous loop.
+    asyncio.run(run_bounty_loop())

@@ -45,7 +45,7 @@ from urllib.parse import urljoin
 
 import aiohttp
 
-from core.bounty_shared_config import MASTER_BUG_BOUNTY_SOURCES, TOTAL_DAILY_RUNS
+from core.bounty_shared_config import MASTER_BUG_BOUNTY_SOURCES
 
 AGENT_ID = 1
 AGENT_NAME = "B2 Scanner"
@@ -53,6 +53,11 @@ AGENT_NAME = "B2 Scanner"
 REQUEST_TIMEOUT = 25  # seconds, every request
 MAX_PAGES_PER_SOURCE = 3
 MAX_RAW_PER_SOURCE = 150
+# Pool cap for one scan: how many ranked bounties a single scrape
+# returns to the continuous loop. This is NOT a daily cap — the loop
+# re-scrapes when the pool is exhausted and attempts as many bounties
+# as it finds. (Fix #11: the old TOTAL_DAILY_RUNS = 17 batch cap is gone.)
+MAX_SCAN_RESULTS = 100
 USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0 Safari/537.36"
@@ -62,12 +67,16 @@ USER_AGENT = (
 # do not redefine them here — an earlier local copy drifted out of sync
 # with the config (extra fields, never referenced).
 
-# Tier display names / AI-friendliness, keyed by the config tier key.
+# Tier display names, keyed by the config tier key. (Fix #11, B-LOW-7:
+# the old per-tier "AI-friendliness" constants (0.6–0.9) were invented
+# guesses that steered cycle selection with no measurement behind
+# them. They are deleted; ranking now uses measured detail
+# completeness instead — see compute_priority_score.)
 _TIER_META = {
-    "TIER_1_FULLY_OPEN": ("Tier 1", 0.9),
-    "TIER_2_PUBLIC_LISTS": ("Tier 2", 0.6),
-    "TIER_3_BROADCAST_FEEDS": ("Tier 3", 0.8),
-    "TIER_4_WEB3_PLATFORMS": ("Tier 4", 0.9),
+    "TIER_1_FULLY_OPEN": "Tier 1",
+    "TIER_2_PUBLIC_LISTS": "Tier 2",
+    "TIER_3_BROADCAST_FEEDS": "Tier 3",
+    "TIER_4_WEB3_PLATFORMS": "Tier 4",
 }
 
 # Sherlock contest statuses that mean "open for findings". Anything else
@@ -79,17 +88,52 @@ def _log(msg: str) -> None:
     print(f"[{AGENT_NAME}] {msg}", flush=True)
 
 
-def compute_priority_score(reward_value: float, program_severity: str, ai_friendliness: float) -> float:
+def detail_completeness(has_repo: bool, has_scope: bool,
+                        has_onchain_target: bool, has_payout: bool) -> float:
+    """Measured detail completeness, 0.0–1.0 (fix #11, item 12).
+
+    The four inputs are facts observed from the source's own listing:
+    a repo is published, in-scope assets/scope are published, a real
+    on-chain target (contract address / program ID) is published, a
+    payout is published. Nothing here is guessed or invented.
+    """
+    signals = (bool(has_repo), bool(has_scope),
+               bool(has_onchain_target), bool(has_payout))
+    return sum(1 for s in signals if s) / 4.0
+
+
+def is_attemptable(bounty: dict) -> bool:
+    """True when a normalized bounty is detailed enough to attempt
+    (fix #11, item 12). An attempt needs something real to audit — a
+    published repo or a real on-chain target — and a published payout
+    (a listing with no payout and no repo/target is a thin listing:
+    it may be logged as skipped, never staged as a denial for a spent
+    cycle). Scope alone, or payout alone, is not enough.
+    """
+    has_target = bool(bounty.get("repo_url")) or bool(bounty.get("has_onchain_target"))
+    has_payout = bool(bounty.get("program_max_payout_usd"))
+    return has_target and has_payout
+
+
+def compute_priority_score(reward_value: float, program_severity: str,
+                           completeness: float = 0.0) -> float:
     # `program_severity` ranks PROGRAMS for discovery only. It is the
     # program's published-max tier, never a finding's severity — no
     # finding exists at scan time (fix #10 / F2-H1).
+    # Ranking (fix #11, item 12): measured detail completeness
+    # dominates. A fully-detailed bounty outranks a thin high-payout
+    # one: completeness spans 0–4,000 points while the log-scaled
+    # payout term spans 0–~3,000 ($1M -> ~3,000) and the tier term
+    # 500–1,500. Within equal completeness, payout tier still decides.
+    # The old per-tier "AI-friendliness" term (B-LOW-7) is deleted.
     severity_weights = {"CRITICAL": 1.5, "HIGH": 1.2, "MEDIUM": 1.0, "LOW": 0.5}
     weight = severity_weights.get(program_severity.upper(), 1.0)
     # Log scale for reward: a linear term let one $1M Immunefi program
     # (~501,590) starve every other source out of the top-N. log10
-    # compresses the range ($1M -> ~3,000; $10k -> ~2,000; $0 -> 0) so
-    # severity and AI-friendliness still decide between similar payouts.
-    return (math.log10(max(float(reward_value or 0.0), 0.0) + 1) * 500) + (weight * 1000) + (ai_friendliness * 100)
+    # compresses the range ($1M -> ~3,000; $10k -> ~2,000; $0 -> 0).
+    return ((math.log10(max(float(reward_value or 0.0), 0.0) + 1) * 500)
+            + (weight * 1000)
+            + (max(0.0, min(1.0, float(completeness or 0.0))) * 4000))
 
 
 def _parse_money(text) -> float:
@@ -178,22 +222,28 @@ async def _get_text(session: aiohttp.ClientSession, url: str):
 
 
 def _iter_sources():
-    """Yield (platform_key, api_url, tier_name, ai_friendliness, skip_reason) from config."""
+    """Yield (platform_key, api_url, tier_name, skip_reason) from config."""
     for tier_key, entries in MASTER_BUG_BOUNTY_SOURCES.items():
-        tier_name, ai_score = _TIER_META.get(tier_key, ("Tier 1", 0.8))
+        tier_name = _TIER_META.get(tier_key, "Tier 1")
         for entry in entries:
             yield (
                 entry["key"],
                 entry.get("api_url", ""),
                 tier_name,
-                ai_score,
                 entry.get("skip_reason", ""),
             )
 
 
 def _raw(program_name, platform_url, reward, vulnerability_type, repo_url,
-          tier_name, ai_friendliness, bounty_id):
-    """One raw program dict, in the shape normalize_bounty() expects."""
+          tier_name, bounty_id, has_scope=False, has_onchain_target=False):
+    """One raw program dict, in the shape normalize_bounty() expects.
+
+    `has_scope` / `has_onchain_target` are measured facts from the
+    listing itself (fix #11, item 12): the source published in-scope
+    assets, / a real on-chain target address or program ID. Only the
+    Immunefi fetcher sets them today; every other source leaves them
+    False rather than guessing.
+    """
     return {
         "program_name": program_name,
         "platform_url": platform_url,
@@ -204,7 +254,8 @@ def _raw(program_name, platform_url, reward, vulnerability_type, repo_url,
         "vulnerability_type": vulnerability_type,
         "repo_url": repo_url or "",
         "tier_name": tier_name,
-        "ai_friendliness": ai_friendliness,
+        "has_scope": bool(has_scope),
+        "has_onchain_target": bool(has_onchain_target),
         "bounty_id": bounty_id,
     }
 
@@ -213,7 +264,7 @@ def _raw(program_name, platform_url, reward, vulnerability_type, repo_url,
 # Skipped sources — log the reason, return []. Never fabricate a program.
 # ---------------------------------------------------------------------------
 
-async def _skip_source(session, api_url, tier_name, ai_friendliness, reason, platform_key):
+async def _skip_source(session, api_url, tier_name, reason, platform_key):
     _log(f"SKIPPED {platform_key}: {reason}")
     return []
 
@@ -222,7 +273,7 @@ async def _skip_source(session, api_url, tier_name, ai_friendliness, reason, pla
 # Tier 1 — disclose.io (public program list JSON)
 # ---------------------------------------------------------------------------
 
-async def _fetch_disclose(session, api_url, tier_name, ai_friendliness, reason, platform_key):
+async def _fetch_disclose(session, api_url, tier_name, reason, platform_key):
     data = await _get_json(session, api_url)
     if not isinstance(data, list):
         _log("disclose.io: unexpected payload (not a list); returning []")
@@ -243,10 +294,9 @@ async def _fetch_disclose(session, api_url, tier_name, ai_friendliness, reason, 
             program_name=name,
             platform_url=item.get("policy_url") or "",
             reward=0.0,  # disclose.io list carries no reward amounts
-            vulnerability_type="web_vulnerability",
+            vulnerability_type="unknown",
             repo_url="",
             tier_name=tier_name,
-            ai_friendliness=ai_friendliness,
             bounty_id=f"disclose:{_slugify(name)}",
         ))
         if len(programs) >= MAX_RAW_PER_SOURCE:
@@ -269,7 +319,7 @@ _BA_CARD_RE = re.compile(
 )
 
 
-async def _fetch_bountiesalert(session, api_url, tier_name, ai_friendliness, reason, platform_key):
+async def _fetch_bountiesalert(session, api_url, tier_name, reason, platform_key):
     programs = []
     for page in range(1, MAX_PAGES_PER_SOURCE + 1):
         html = await _get_text(session, f"{api_url}?page={page}")
@@ -291,10 +341,9 @@ async def _fetch_bountiesalert(session, api_url, tier_name, ai_friendliness, rea
                 program_name=m.group("name").strip(),
                 platform_url=f"https://bountiesalert.com/program/{m.group('slug')}",
                 reward=_parse_money(m.group("max")),
-                vulnerability_type="web_vulnerability",
+                vulnerability_type="unknown",
                 repo_url="",
                 tier_name=tier_name,
-                ai_friendliness=ai_friendliness,
                 bounty_id=f"bountiesalert:{m.group('slug')}",
             ))
         if not found:
@@ -310,7 +359,7 @@ async def _fetch_bountiesalert(session, api_url, tier_name, ai_friendliness, rea
 # Tier 2 — Bugcrowd (public JSON engagement listings, paginated)
 # ---------------------------------------------------------------------------
 
-async def _fetch_bugcrowd(session, api_url, tier_name, ai_friendliness, reason, platform_key):
+async def _fetch_bugcrowd(session, api_url, tier_name, reason, platform_key):
     programs = []
     now = datetime.now(timezone.utc)
     for page in range(1, MAX_PAGES_PER_SOURCE + 1):
@@ -336,10 +385,9 @@ async def _fetch_bugcrowd(session, api_url, tier_name, ai_friendliness, reason, 
                 program_name=item.get("name") or slug,
                 platform_url=brief,
                 reward=max_reward,
-                vulnerability_type="web_vulnerability",
+                vulnerability_type="unknown",
                 repo_url="",
                 tier_name=tier_name,
-                ai_friendliness=ai_friendliness,
                 bounty_id=f"bugcrowd:{slug}",
             ))
         if len(programs) >= MAX_RAW_PER_SOURCE:
@@ -352,7 +400,7 @@ async def _fetch_bugcrowd(session, api_url, tier_name, ai_friendliness, reason, 
 # Tier 4 — Immunefi (public bounties API)
 # ---------------------------------------------------------------------------
 
-async def _fetch_immunefi(session, api_url, tier_name, ai_friendliness, reason, platform_key):
+async def _fetch_immunefi(session, api_url, tier_name, reason, platform_key):
     data = await _get_json(session, api_url)
     if not isinstance(data, list):
         _log("immunefi: unexpected payload (not a list); returning []")
@@ -368,6 +416,12 @@ async def _fetch_immunefi(session, api_url, tier_name, ai_friendliness, reason, 
         if end is not None and end < now:
             continue
         slug = item.get("slug") or _slugify(item.get("project", ""))
+        has_onchain_target = False
+        for asset in item.get("assets") or []:
+            if isinstance(asset, dict) and (asset.get("type") == "smart_contract"
+                                            or _extract_addresses(asset.get("url") or "")):
+                has_onchain_target = True
+                break
         repo_url = ""
         if item.get("githubUrl"):
             repo_url = _github_repo_url(item["githubUrl"])
@@ -387,8 +441,9 @@ async def _fetch_immunefi(session, api_url, tier_name, ai_friendliness, reason, 
             vulnerability_type="smart_contract_audit",
             repo_url=repo_url,
             tier_name=tier_name,
-            ai_friendliness=ai_friendliness,
             bounty_id=f"immunefi:{slug}",
+            has_scope=bool(item.get("assets")),
+            has_onchain_target=has_onchain_target,
         ))
         if len(programs) >= MAX_RAW_PER_SOURCE:
             break
@@ -410,7 +465,7 @@ _C4_TILE_RE = re.compile(
 _C4_REPO_RE = re.compile(r"https://github\.com/code-423n4/([A-Za-z0-9_.\-]+)")
 
 
-async def _fetch_code4rena(session, api_url, tier_name, ai_friendliness, reason, platform_key):
+async def _fetch_code4rena(session, api_url, tier_name, reason, platform_key):
     html = await _get_text(session, api_url)
     if html is None:
         return []
@@ -440,7 +495,6 @@ async def _fetch_code4rena(session, api_url, tier_name, ai_friendliness, reason,
             vulnerability_type="smart_contract_audit",
             repo_url=repo_url,
             tier_name=tier_name,
-            ai_friendliness=ai_friendliness,
             bounty_id=f"code4rena:{slug}",
         ))
     _log(f"code4rena: {len(programs)} live contests")
@@ -451,7 +505,7 @@ async def _fetch_code4rena(session, api_url, tier_name, ai_friendliness, reason,
 # Tier 4 — Sherlock (public contest API, paginated; detail for repo)
 # ---------------------------------------------------------------------------
 
-async def _fetch_sherlock(session, api_url, tier_name, ai_friendliness, reason, platform_key):
+async def _fetch_sherlock(session, api_url, tier_name, reason, platform_key):
     programs = []
     now = datetime.now(timezone.utc)
     seen_statuses = {}
@@ -487,7 +541,6 @@ async def _fetch_sherlock(session, api_url, tier_name, ai_friendliness, reason, 
                 vulnerability_type="smart_contract_audit",
                 repo_url=repo_url,
                 tier_name=tier_name,
-                ai_friendliness=ai_friendliness,
                 bounty_id=f"sherlock:{slug}",
             ))
         if not data.get("has_next"):
@@ -516,8 +569,14 @@ _FETCHERS = {
 }
 
 
-async def _fetch_one_source(session, platform_key, api_url, tier_name, ai_friendliness, skip_reason):
-    """Fetch one source's raw programs; any failure returns [] (fail closed)."""
+async def _fetch_one_source(session, platform_key, api_url, tier_name, skip_reason):
+    """Fetch one source's raw programs; any failure returns [] (fail closed).
+
+    Non-200 responses and timeouts are already handled inside
+    _get_json/_get_text (log + None): a dead source — e.g.
+    BountiesAlert returning 502 — is skipped, never fabricated, and
+    never crashes the loop (fix #11).
+    """
     # skip_reason is the single source of truth: a skipped source never
     # reaches its fetcher, even if _FETCHERS still lists it.
     if skip_reason:
@@ -528,7 +587,7 @@ async def _fetch_one_source(session, platform_key, api_url, tier_name, ai_friend
         _log(f"no fetcher for platform '{platform_key}'; skipping")
         return []
     try:
-        return await fetcher(session, api_url, tier_name, ai_friendliness, skip_reason, platform_key)
+        return await fetcher(session, api_url, tier_name, skip_reason, platform_key)
     except Exception as e:
         _log(f"{platform_key}: fetcher crashed ({type(e).__name__}: {e}); returning []")
         return []
@@ -545,12 +604,19 @@ def normalize_bounty(raw, platform_key, url):
     program_severity = (
         raw.get("program_severity") or _severity_for_reward(reward_value)
     ).upper()
-    ai_friendliness = float(raw.get("ai_friendliness", 0.8))
     tier_name = raw.get("tier_name", "Tier 1")
     bounty_id = raw.get("bounty_id") or f"{platform_key}:{_slugify(program_name)}"
     title = f"{program_name} Bug Bounty Program"
     now = datetime.now(timezone.utc)
-    priority = compute_priority_score(reward_value, program_severity, ai_friendliness)
+    # Measured detail completeness (fix #11, item 12): repo, scope,
+    # real on-chain target, payout — each observed from the listing.
+    has_repo = bool(raw.get("repo_url"))
+    has_scope = bool(raw.get("has_scope"))
+    has_onchain_target = bool(raw.get("has_onchain_target"))
+    has_payout = reward_value > 0
+    completeness = detail_completeness(has_repo, has_scope,
+                                       has_onchain_target, has_payout)
+    priority = compute_priority_score(reward_value, program_severity, completeness)
     return {
         # Short hash of the program identity, not a truncated slug:
         # same-prefix names (uniswap-v3 / uniswap-v4) collided in the
@@ -564,22 +630,31 @@ def normalize_bounty(raw, platform_key, url):
         "platform_url": platform_url,
         "bounty_url": platform_url,
         "source_tier": tier_name,
-        "bounty_type": raw.get("vulnerability_type", "web_vulnerability"),
-        "vulnerability_type": raw.get("vulnerability_type", "web_vulnerability"),
+        # B-LOW-6 (fix #11): the type is "unknown" until intake /
+        # source analysis sets it from the program — never hardcoded
+        # by source. A web listing is not a smart-contract audit.
+        "bounty_type": raw.get("vulnerability_type") or "unknown",
+        "vulnerability_type": raw.get("vulnerability_type") or "unknown",
         "repo_url": raw.get("repo_url", "") or "",
         "commit_hash": "",
         # The program's published maximum bounty (fix #10). This is a
         # program ceiling, NOT a finding estimate: `estimated_payout`
         # is None until a finding-level estimate exists (none does —
         # no pipeline step quantifies what a finding is worth).
-        # `bounty_size_usd` is kept as a compat alias for the same
-        # program-max value; readers must not treat it as a payout.
-        "bounty_size_usd": reward_value,
+        # (Fix #11, B-LOW-8: the old `bounty_size_usd` compat alias
+        # for this same value is deleted; readers use
+        # `program_max_payout_usd` only.)
         "program_max_payout_usd": reward_value,
         "estimated_payout": None,
         "program_severity": program_severity,
         "severity": "UNKNOWN",
-        "ai_friendliness": ai_friendliness,
+        # Measured detail signals (fix #11, item 12) — see
+        # detail_completeness() / is_attemptable().
+        "has_repo": has_repo,
+        "has_scope": has_scope,
+        "has_onchain_target": has_onchain_target,
+        "has_payout": has_payout,
+        "detail_completeness": completeness,
         "discovered_at": now.isoformat(),
         "state": "DISCOVERED",
         "priority_score": priority,
@@ -593,31 +668,39 @@ async def scrape_platform(platform_key, url):
     target a specific page); otherwise the config's api_url is used.
     Skipped sources always return [] regardless of url.
     """
-    sources = {key: (api_url, tier, ai, reason)
-               for key, api_url, tier, ai, reason in _iter_sources()}
+    sources = {key: (api_url, tier, reason)
+               for key, api_url, tier, reason in _iter_sources()}
     if platform_key not in sources:
         _log(f"scrape_platform: unknown platform '{platform_key}'")
         return []
-    api_url, tier_name, ai_friendliness, skip_reason = sources[platform_key]
+    api_url, tier_name, skip_reason = sources[platform_key]
     fetch_url = url or api_url
     async with aiohttp.ClientSession(headers={"User-Agent": USER_AGENT},
                             trust_env=True) as session:  # trust_env: honor env proxy vars on proxied runtimes
         return await _fetch_one_source(session, platform_key, fetch_url,
-                                       tier_name, ai_friendliness, skip_reason)
+                                       tier_name, skip_reason)
 
 
 async def scrape_master_sources():
-    """Fetch every master source, normalize, dedupe, return the top TOTAL_DAILY_RUNS by priority_score."""
+    """Fetch every master source, normalize, dedupe, return the global
+    top-MAX_SCAN_RESULTS by priority_score (fix #11, B-HIGH-1).
+
+    The old per-platform round-robin quota is DELETED: it guaranteed
+    ~3 slots to each live source regardless of merit, forcing cycles
+    onto thin listings with no repo/scope/payout while fully-detailed
+    programs sat below the cut. Selection is now the global top-N by
+    the completeness ranking — all results may come from one platform.
+    """
     async with aiohttp.ClientSession(headers={"User-Agent": USER_AGENT},
                             trust_env=True) as session:  # trust_env: honor env proxy vars on proxied runtimes
         tasks = [
-            _fetch_one_source(session, key, api_url, tier, ai, reason)
-            for key, api_url, tier, ai, reason in _iter_sources()
+            _fetch_one_source(session, key, api_url, tier, reason)
+            for key, api_url, tier, reason in _iter_sources()
         ]
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
     raw_programs = []
-    for (key, _api, _tier, _ai, _reason), result in zip(_iter_sources(), results):
+    for (key, _api, _tier, _reason), result in zip(_iter_sources(), results):
         if isinstance(result, Exception):
             _log(f"{key}: fetcher raised {type(result).__name__}; treated as []")
             continue
@@ -638,33 +721,10 @@ async def scrape_master_sources():
         normalized.append(bounty)
 
     normalized.sort(key=lambda b: b["priority_score"], reverse=True)
-    # Per-platform quota (round-robin): the log-scaled score alone does
-    # NOT fix the starvation — Immunefi has 17+ programs at $1M+, each
-    # scoring ~4,590+, so a global sort still fills every slot with
-    # Immunefi and the other scrapers stay dead weight. Taking the best
-    # remaining program from each platform in turn guarantees every
-    # live source is represented in the top-N.
-    by_platform = {}
-    for b in normalized:
-        by_platform.setdefault(b["platform"], []).append(b)
-    top = []
-    while len(top) < TOTAL_DAILY_RUNS:
-        progressed = False
-        for platform in sorted(
-            by_platform,
-            key=lambda p: by_platform[p][0]["priority_score"] if by_platform[p] else -1.0,
-            reverse=True,
-        ):
-            if len(top) >= TOTAL_DAILY_RUNS:
-                break
-            if by_platform[platform]:
-                top.append(by_platform[platform].pop(0))
-                progressed = True
-        if not progressed:
-            break
+    top = normalized[:MAX_SCAN_RESULTS]
     _log(
         f"scrape_master_sources: {len(normalized)} unique open bounties; "
-        f"returning top {TOTAL_DAILY_RUNS} {dict(Counter(b['platform'] for b in top))}"
+        f"returning top {len(top)} {dict(Counter(b['platform'] for b in top))}"
     )
     return top
 
@@ -695,7 +755,7 @@ async def run(comms=None, context=None):
                 seen.add(b["bounty_id"])
                 deduped.append(b)
             deduped.sort(key=lambda b: b["priority_score"], reverse=True)
-            bounties = deduped[:TOTAL_DAILY_RUNS]
+            bounties = deduped[:MAX_SCAN_RESULTS]
         else:
             _log(f"unknown target_platform '{target}'; scanning all sources")
             bounties = await scrape_master_sources()

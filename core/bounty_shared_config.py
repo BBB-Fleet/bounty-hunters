@@ -377,11 +377,11 @@ FLEET2_PRACTICE_CATALOG: List[Dict[str, str]] = [
 ]
 
 # === Fleet 2: Run Schedule ===
-# 17 runs x 84 min = 1,428 min, inside a 1,440-minute day. (85 min/run
-# drifted to 1,445 min, spilling the 17th run into the next day.)
-TOTAL_DAILY_RUNS: int = 17
-REAL_BOUNTY_RUNS_PER_DAY: int = TOTAL_DAILY_RUNS
-CYCLE_INTERVAL_MINUTES: int = 84
+# (Fix #11: the daily-batch schedule is gone. The old 17-cycle
+# daily-batch caps forced one batch a day; the fleet now runs a
+# continuous loop — as many bounties as found and attempted, one
+# practice cycle per day at loop start, up to 5 tries per bounty.
+# See run_bounty_16_cycles.py run_bounty_loop().)
 
 
 # === Optional: Config object for centralized access ===
@@ -428,9 +428,6 @@ class FleetConfig:
     practice_catalog: Tuple[Dict[str, str], ...] = field(
         default_factory=lambda: tuple(FLEET2_PRACTICE_CATALOG)
     )
-    total_daily_runs: int = TOTAL_DAILY_RUNS
-    real_bounty_runs_per_day: int = REAL_BOUNTY_RUNS_PER_DAY
-    cycle_interval_minutes: int = CYCLE_INTERVAL_MINUTES
 
 
 FLEET_CONFIG = FleetConfig()

@@ -137,7 +137,8 @@ class AgentComms:
                 vulnerability_type TEXT,
                 estimated_payout DECIMAL(12,2) DEFAULT 0.00,
                 program_max_payout_usd DECIMAL(12,2),
-                consensus_trials INT DEFAULT 3,
+                consensus_trials INT DEFAULT 0,
+                attempt_count INT DEFAULT 0,
                 poc_code TEXT,
                 formatted_submission TEXT,
                 pipeline_standards TEXT,
@@ -146,7 +147,7 @@ class AgentComms:
                 sandbox_destruction_hash TEXT,
                 verified_hash TEXT,
                 proof_hash TEXT,
-                status TEXT DEFAULT 'PENDING_FLEET1_REVIEW',
+                status TEXT DEFAULT 'FLEET2_DENIED',
                 fleet1_review_notes TEXT,
                 payload JSONB,
                 created_at TIMESTAMP DEFAULT NOW(),
@@ -161,6 +162,13 @@ class AgentComms:
         await self._pg_execute("""
             ALTER TABLE bbb_bounty_master_ledger
             ADD COLUMN IF NOT EXISTS program_max_payout_usd DECIMAL(12,2);
+        """)
+        # Fix #11, item 13: per-bounty attempt ledger for the
+        # continuous loop (5 tries per bounty, then move on). The
+        # ALTER is for ledgers created before this column existed.
+        await self._pg_execute("""
+            ALTER TABLE bbb_bounty_master_ledger
+            ADD COLUMN IF NOT EXISTS attempt_count INT DEFAULT 0;
         """)
         await self._pg_execute("""
             CREATE TABLE IF NOT EXISTS bbb_daily_summaries (
@@ -235,28 +243,35 @@ class AgentComms:
         # never the program maximum. The program maximum travels in
         # `program_max_payout_usd` and is stored in its own column.
         payout_val = float(submission.get('estimated_payout') or 0.0)
-        program_max_raw = submission.get('program_max_payout_usd',
-                                         submission.get('bounty_size_usd'))
+        # Fix #11, B-LOW-8: the old `bounty_size_usd` compat alias
+        # is deleted; the program maximum is read from
+        # `program_max_payout_usd` only.
+        program_max_raw = submission.get('program_max_payout_usd')
         program_max_val = (float(program_max_raw)
                            if program_max_raw is not None else None)
-        consensus_val = int(submission.get('consensus_trials') or 3)
+        # Fix #11, B-LOW-1/2: no trial count is claimed unless
+        # trials actually ran — a missing count is 0, never 3.
+        consensus_val = int(submission.get('consensus_trials') or 0)
+        # Fix #11, item 13: which attempt of this bounty this row is
+        # (1-based). Missing means first attempt.
+        attempt_val = int(submission.get('attempt_count') or 1)
         rec_type = submission.get('record_type', 'REAL_RUN')
         status_val = submission.get('status', 'PENDING_FLEET1_REVIEW')
 
-        # Canonical hash keys (fix #5): evidence returns sha256_hash,
-        # boss returns verified_consensus_hash / verified_hash. Accept
-        # all of them; never invent a hash when none is present.
+        # Canonical hash keys (fix #5): the Boss returns
+        # verified_consensus_hash / verified_hash. Fix #11, item 10:
+        # ONLY a Boss-derived hash counts as verified/proof here. The
+        # Evidence bundle's sha256_hash / evidence_chain_hash is stored
+        # in its own column and must never stand in as the verified
+        # hash — the old chain let it do exactly that.
         proof_hash_val = (
             submission.get('proof_hash')
-            or submission.get('sha256_hash')
-            or submission.get('evidence_chain_hash')
             or submission.get('verified_consensus_hash')
             or submission.get('verified_hash')
         )
         verified_hash_val = (
             submission.get('verified_hash')
             or submission.get('verified_consensus_hash')
-            or proof_hash_val
         )
 
         if status_val == 'PENDING_FLEET1_REVIEW' and not (
@@ -273,16 +288,16 @@ class AgentComms:
                 review_id, source_fleet, record_type, bounty_platform, bounty_id, bounty_title,
                 platform_url, repo_url, severity, vulnerability_type, estimated_payout,
                 program_max_payout_usd,
-                consensus_trials, poc_code, formatted_submission, pipeline_standards,
+                consensus_trials, attempt_count, poc_code, formatted_submission, pipeline_standards,
                 evidence_chain_hash, sandbox_build_hash, sandbox_destruction_hash,
                 verified_hash, proof_hash, status, payload, created_at
             ) VALUES (
                 $1, 'fleet2', $2, $3, $4, $5,
                 $6, $7, $8, $9, $10,
                 $11,
-                $12, $13, $14,
-                $15, $16, $17,
-                $18, $19, $20, $21, $22, NOW()
+                $12, $13, $14, $15,
+                $16, $17, $18,
+                $19, $20, $21, $22, $23, NOW()
             )
             ON CONFLICT (review_id) DO UPDATE SET
                 payload = EXCLUDED.payload,
@@ -290,21 +305,26 @@ class AgentComms:
                 proof_hash = EXCLUDED.proof_hash,
                 program_max_payout_usd = EXCLUDED.program_max_payout_usd,
                 estimated_payout = EXCLUDED.estimated_payout,
+                attempt_count = EXCLUDED.attempt_count,
                 -- Never overwrite a Fleet 1-side decision (fix #7): a
                 -- re-stage must not reset APPROVED/REJECTED/HOLD back
-                -- to PENDING.
+                -- to PENDING — and must not resurrect a FLEET2_DENIED
+                -- row as PENDING either (fix #11).
                 status = CASE
                     WHEN bbb_bounty_master_ledger.status IN ('FLEET1_APPROVED', 'FLEET1_REJECTED', 'FLEET1_REVIEW_HOLD')
                     THEN bbb_bounty_master_ledger.status
-                    ELSE 'PENDING_FLEET1_REVIEW'
+                    ELSE EXCLUDED.status
                 END,
-                created_at = NOW()
+                -- Fix #11, B-LOW-10: a re-stage must NOT rewrite
+                -- created_at (it means "first staged"); reviewed_at
+                -- records the re-stage time.
+                reviewed_at = NOW()
         """, rev_id, rec_type, submission.get('bounty_platform'), submission.get('bounty_id'),
              submission.get('bounty_title'), submission.get('bounty_url') or submission.get('platform_url'),
              submission.get('repo_url'), submission.get('severity', 'UNKNOWN'),
-             submission.get('vulnerability_type', 'smart_contract_audit'), payout_val,
+             submission.get('vulnerability_type', 'unknown'), payout_val,
              program_max_val,
-             consensus_val, submission.get('poc_code'), submission.get('formatted_submission'),
+             consensus_val, attempt_val, submission.get('poc_code'), submission.get('formatted_submission'),
              submission.get('pipeline_standards'), submission.get('evidence_chain_hash'),
              submission.get('sandbox_build_hash'), submission.get('sandbox_destruction_hash'),
              verified_hash_val, proof_hash_val,
@@ -344,92 +364,28 @@ class AgentComms:
         print(f"[{self.agent_name}] 🔔 Notification queued for {review_id}: {message}")
         return {"review_id": review_id, "message": message, "channel": "neon"}
 
-    async def save_bounty_lifecycle(
-        self, bounty_id: str, bounty_title: str, platform: str, payout_usd: float,
-        bounty_type: str, assigned_specialists: str, consensus_trials: int,
-        strategies_used: str, status: str, deciding_agent_id: int, submission_payload: any,
-        platform_url: str = None, repo_url: str = None, severity: str = None,
-        evidence_chain_hash: str = None, pipeline_standards: str = None, poc_code: str = None,
-        sandbox_build_hash: str = None, sandbox_destruction_hash: str = None,
-        verified_hash: str = None, proof_hash: str = None, review_id: str = None
-    ):
-        """Logs full bounty lifecycle state transitions to Neon DB.
+    async def get_attempt_count(self, bounty_id: str) -> int:
+        """Highest attempt_count recorded for `bounty_id` (fix #11, item 13).
 
-        Fail-closed (fix #6): the old defaults fabricated proof —
-        "LIFECYCLE-VERIFIED-PROOF", "BUILD-VERIFIED", "DESTROY-VERIFIED"
-        and "# Lifecycle PoC verified" were written whenever the real
-        values were missing. Now missing hashes stay NULL, and a row
-        staged as PENDING_FLEET1_REVIEW without a real hash is refused.
-        FLEET2_DENIED rows need no hash (they are auditable denials).
+        The continuous loop reads this before attempting a bounty so
+        the 5-try cap survives loop restarts: a bounty attempted 5
+        times in a previous process is never retried again. Returns 0
+        when no rows exist or the lookup fails (fail-open to 0 only
+        for the count itself — a lookup failure is logged, and the
+        loop still enforces the cap from its in-memory count).
         """
-        rev_id = review_id or f"REV-LIFECYCLE-{bounty_id}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
-        if rev_id.startswith("SUB-"):
-            rev_id = rev_id.replace("SUB-", "REV-")
-
-        # 1. Resolve hashes from the canonical keys; never invent one.
-        proof_hash_val = (
-            proof_hash
-            or evidence_chain_hash
-            or verified_hash
-        )
-        verified_hash_val = verified_hash or proof_hash_val
-
-        if status == 'PENDING_FLEET1_REVIEW' and not (
-            _is_real_hash(proof_hash_val) or _is_real_hash(verified_hash_val)
-        ):
-            raise ValueError(
-                f"Refusing lifecycle log for {rev_id}: PENDING_FLEET1_REVIEW requires a real "
-                f"verified/proof hash; got proof_hash={proof_hash_val!r}, "
-                f"verified_hash={verified_hash_val!r}."
+        if not bounty_id:
+            return 0
+        try:
+            row = await self._pg_fetchrow(
+                "SELECT COALESCE(MAX(attempt_count), 0) AS n "
+                "FROM bbb_bounty_master_ledger WHERE bounty_id = $1",
+                bounty_id,
             )
-
-        # 2. Ensure payload is valid JSON for JSONB column
-        if isinstance(submission_payload, (dict, list)):
-            payload_json = json.dumps(submission_payload)
-        elif isinstance(submission_payload, str) and submission_payload.strip().startswith(("{", "[")):
-            payload_json = submission_payload
-        else:
-            payload_json = json.dumps({"raw_data": str(submission_payload)})
-
-        review_notes = f"Deciding Agent: {deciding_agent_id} | Specialists: {assigned_specialists} | Strategy: {strategies_used}"
-
-        # 3. Execute Insert with full hash matrix
-        await self._pg_execute("""
-            INSERT INTO bbb_bounty_master_ledger (
-                review_id, source_fleet, record_type, bounty_platform, bounty_id, bounty_title,
-                platform_url, repo_url, severity, vulnerability_type, estimated_payout,
-                consensus_trials, poc_code, pipeline_standards,
-                evidence_chain_hash, sandbox_build_hash, sandbox_destruction_hash,
-                verified_hash, proof_hash, status, fleet1_review_notes, payload, created_at
-            ) VALUES (
-                $1, 'fleet2', 'LIFECYCLE_LOG', $2, $3, $4,
-                $5, $6, $7, $8, $9,
-                $10, $11, $12,
-                $13, $14, $15,
-                $16, $17, $18, $19, $20, NOW()
-            )
-            ON CONFLICT (review_id) DO UPDATE SET
-                -- Never overwrite a Fleet 1-side decision (fix #7).
-                status = CASE
-                    WHEN bbb_bounty_master_ledger.status IN ('FLEET1_APPROVED', 'FLEET1_REJECTED', 'FLEET1_REVIEW_HOLD')
-                    THEN bbb_bounty_master_ledger.status
-                    ELSE EXCLUDED.status
-                END,
-                poc_code = EXCLUDED.poc_code,
-                evidence_chain_hash = EXCLUDED.evidence_chain_hash,
-                verified_hash = EXCLUDED.verified_hash,
-                proof_hash = EXCLUDED.proof_hash,
-                payload = EXCLUDED.payload,
-                fleet1_review_notes = EXCLUDED.fleet1_review_notes,
-                reviewed_at = NOW()
-        """,
-            rev_id, platform, bounty_id, bounty_title,
-            platform_url, repo_url, severity or 'UNKNOWN', bounty_type, float(payout_usd or 0.0),
-            int(consensus_trials or 3), poc_code, pipeline_standards or "BBB Fleet 2 Lifecycle Standard",
-            evidence_chain_hash or proof_hash_val, sandbox_build_hash, sandbox_destruction_hash,
-            verified_hash_val, proof_hash_val, status, review_notes, payload_json
-        )
-
-        print(f"[{self.agent_name}] 📝 Logged Lifecycle {rev_id} with Proof Hash: {(proof_hash_val or verified_hash_val or 'none')[:16]}...")
+            return int(row["n"]) if row is not None else 0
+        except Exception as e:
+            print(f"[{self.agent_name}] ⚠️ get_attempt_count failed for "
+                  f"{bounty_id}: {e}")
+            return 0
 
 BountyComms = AgentComms

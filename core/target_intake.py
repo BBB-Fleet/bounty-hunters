@@ -424,10 +424,28 @@ def resolve_target(bounty: dict) -> dict:
                         repo_url = mapped
                         repo_source = "curated_mapping"
                         source_files, repo_commit = alt_files, alt_commit
+        in_scope_lower = {a.lower() for a in in_scope_addresses}
+        _noted_out_of_scope = set()
         for f in source_files:
+            # Fix #11, B-MED-2: an address found anywhere in fetched
+            # source is NOT adopted as a target unless the program
+            # itself publishes it in scope. A token address, WETH, a
+            # test address, or an address in a comment must never
+            # become `contract_addresses[0]` / `contract_address` and
+            # have a PoC "verified" against an unrelated contract.
+            # The bounty stays resolvable via its fetched source; it
+            # simply has no adopted on-chain target.
             for addr in _extract_addresses(f.get("content", "")):
-                if addr not in contract_addresses:
-                    contract_addresses.append(addr)
+                if addr.lower() in in_scope_lower:
+                    if addr not in contract_addresses:
+                        contract_addresses.append(addr)
+                elif addr.lower() not in _noted_out_of_scope:
+                    _noted_out_of_scope.add(addr.lower())
+                    notes.append(
+                        f"address {addr} appears in fetched source "
+                        f"but is not in the program's published "
+                        f"in-scope addresses; not adopted as a target"
+                    )
     else:
         notes.append("bounty carries no repo_url; no source fetched")
 

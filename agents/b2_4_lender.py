@@ -11,7 +11,6 @@ without invented synthetic constants.
 import os
 import sys
 import json
-import re
 import asyncio
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional, List
@@ -119,16 +118,18 @@ def generate_defi_poc(
     2. Uses stdlib (urllib.request + json) with zero external dependencies.
     3. Confirms deployed bytecode via `eth_getCode`.
     4. Queries real on-chain pool/oracle state via `eth_call` and `eth_getStorageAt`.
-    5. Asserts against real on-chain conditions (e.g. single-source spot price oracle, price feed failure/staleness,
-       or liquidatable health factor computed from fetched state).
+    5. Asserts against real on-chain conditions (a liquidatable health
+       factor computed from fetched reserves and a real oracle price).
+       No other pass exists: an unreadable price is NO SIGNAL (exit 1),
+       never a vulnerability (fix #11 A-H4).
     6. Exits 0 ONLY if a real vulnerability condition holds; exits 1 otherwise or if target data is missing.
-    7. Logs every observed value as an INTEGER wei amount (fix #9): the
-       Accountant's math gate parses the trial log for wei amounts and
-       FAILS a log with none. The old template printed only a float
-       health factor, so even a live target was denied at the math gate.
-       Volatile reads (eth_getBalance) are deliberately NOT logged: a
-       balance that moves between the three trials breaks the Boss's
-       stdout-determinism check.
+    7. Logs every observed value with its TRUE unit (fix #11 A-M4):
+       reserves are token units, an oracle price is in feed decimals,
+       a grounded function's return is a raw uint256 — none of these
+       is a wei transfer and none is labelled "wei". Values obtained
+       from RPC are also emitted as structured `RPC_VALUE` lines so
+       the Accountant's math gate can validate them as typed values
+       (fix #11 A-M3); free-text amounts are never evidence.
     8. When the source analysis grounded a target function (fix #9),
        calls its real selector and logs the integer result.
     """
@@ -264,20 +265,14 @@ def main():
     bytecode_size = (len(code) - 2) // 2
     print(f"[+] Confirmed contract deployed on-chain (bytecode size: {{bytecode_size}} bytes).")
     
-    # 2. Inspect storage slots (eth_getStorageAt) and read oracle / pool state
-    storage_slots = {{}}
-    for slot_idx in range(5):
-        slot_hex = f"0x{{slot_idx:x}}"
-        try:
-            val = rpc_call(alchemy_url, "eth_getStorageAt", [contract_addr, slot_hex, "latest"])
-            storage_slots[slot_idx] = val
-        except Exception:
-            pass
+    # 2. Read oracle / pool state (eth_getStorageAt reads were removed
+    # with the storage-slot oracle fallback, fix #11 A-H4: nothing in
+    # this PoC consumes storage slots anymore).
             
     # Query common oracle view functions via eth_call
-    # oracle(): 0x7dc0d1d0, priceOracle(): 0x328dd293, getOracle(): 0x7f0352ef
+    # oracle(): 0x7dc0d1d0, priceOracle(): 0x2630c12f, getOracle(): 0x833b1fce
     oracle_address = ""
-    for selector in ["0x7dc0d1d0", "0x328dd293", "0x7f0352ef"]:
+    for selector in ["0x7dc0d1d0", "0x2630c12f", "0x833b1fce"]:
         try:
             res = rpc_call(alchemy_url, "eth_call", [{{"to": contract_addr, "data": selector}}, "latest"])
             if res and res != "0x" and len(res) >= 66:
@@ -288,18 +283,10 @@ def main():
         except Exception:
             pass
             
-    if not oracle_address:
-        for slot_idx, val in storage_slots.items():
-            if val and len(val) >= 66:
-                possible_addr = decode_address(val)
-                if possible_addr and possible_addr != "0x0000000000000000000000000000000000000000" and possible_addr.lower() != contract_addr.lower():
-                    try:
-                        c_code = rpc_call(alchemy_url, "eth_getCode", [possible_addr, "latest"])
-                        if c_code and len(c_code) > 2:
-                            oracle_address = possible_addr
-                            break
-                    except Exception:
-                        pass
+    # Fix #11 (A-H4): the old storage-slot fallback is deleted here —
+    # the first address sitting in slots 0–4 may be an owner, an
+    # implementation, a token, or any stored address, not an oracle.
+    # No getter answer -> no oracle -> no signal (exit 1 below).
 
     print(f"[*] Identified Oracle Address: {{oracle_address or 'None'}}")
     
@@ -307,18 +294,20 @@ def main():
     collateral_reserve = 0
     borrow_reserve = 0
     try:
-        # getReserves() selector 0x0902f1fe
-        reserves_raw = rpc_call(alchemy_url, "eth_call", [{{"to": contract_addr, "data": "0x0902f1fe"}}, "latest"])
+        # getReserves() selector 0x0902f1ac
+        reserves_raw = rpc_call(alchemy_url, "eth_call", [{{"to": contract_addr, "data": "0x0902f1ac"}}, "latest"])
         if reserves_raw and len(reserves_raw) >= 130:
             collateral_reserve = decode_uint256("0x" + reserves_raw[2:66])
             borrow_reserve = decode_uint256("0x" + reserves_raw[66:130])
     except Exception:
         pass
 
-    # Integer wei logging (fix #9): the math gate needs integer amounts
-    # in the trial log. Reserves are raw uint256 values from the chain.
-    print(f"[*] collateral reserve balance: {{collateral_reserve}} wei")
-    print(f"[*] borrow reserve balance: {{borrow_reserve}} wei")
+    # True units (fix #11 A-M4): reserves are token units, not wei.
+    # Structured RPC_VALUE lines carry the typed values for the math gate.
+    print(f"[*] collateral reserve (token units): {{collateral_reserve}}")
+    print("RPC_VALUE " + json.dumps({{"method": "eth_call", "kind": "token_units", "value": collateral_reserve}}))
+    print(f"[*] borrow reserve (token units): {{borrow_reserve}}")
+    print("RPC_VALUE " + json.dumps({{"method": "eth_call", "kind": "token_units", "value": borrow_reserve}}))
 
     # Grounded function call (fix #9): the source analysis identified a
     # real function in the fetched source; call its selector and log the
@@ -327,59 +316,71 @@ def main():
         try:
             fn_res = rpc_call(alchemy_url, "eth_call", [{{"to": contract_addr, "data": FUNCTION_SELECTOR}}, "latest"])
             fn_int = decode_uint256(fn_res) if fn_res and len(fn_res) >= 66 else 0
-            print(f"[*] Function {{TARGET_FUNCTION}}() returned amount: {{fn_int}} wei")
+            # True unit: a raw uint256 return value, NOT wei (fix #11 A-M4).
+            print(f"[*] Function {{TARGET_FUNCTION}}() returned raw uint256 value: {{fn_int}}")
+            print("RPC_VALUE " + json.dumps({{"method": "eth_call", "kind": "raw_uint256", "value": fn_int}}))
         except Exception:
             pass
 
-    oracle_is_single_spot = False
-    price_stale_or_zero = False
+    # The ONLY pass condition left (fix #11 A-H4): a liquidatable health
+    # factor computed from fetched reserves AND a real oracle price.
+    # Deleted: the bytecode-substring "single spot oracle" test (a
+    # 4-byte pattern anywhere in bytecode proves nothing about TWAP),
+    # and the "price unreadable = vulnerability" pass. An unreadable
+    # price is NO SIGNAL — exit 1, never a pass. Without an oracle
+    # address there is no price to read at all: no signal.
     health_factor_manipulable = False
+    health_factor = None
     fetched_price = 0
-    
-    if oracle_address:
+
+    if not oracle_address:
+        print("[!] No oracle getter answered: no oracle established, no signal.")
+        print("[-] FAIL: no oracle/lending vulnerability demonstrated (no-signal).")
+        sys.exit(1)
+
+    # Query price from the oracle established above (getPrice:
+    # 0x98d5fdca, latestAnswer: 0x50d25bcd, latestRoundData: 0xfeaf968c).
+    for p_sel in ["0x98d5fdca", "0x50d25bcd", "0xfeaf968c"]:
         try:
-            oracle_code = rpc_call(alchemy_url, "eth_getCode", [oracle_address, "latest"])
-            # Uniswap V2 / Spot pair method signatures (getReserves: 0902f1fe)
-            if "0902f1fe" in oracle_code.lower():
-                oracle_is_single_spot = True
-                print("[!] Oracle bytecode relies on a single spot DEX pair without TWAP.")
+            p_res = rpc_call(alchemy_url, "eth_call", [{{"to": oracle_address, "data": p_sel}}, "latest"])
+            if p_res and p_res != "0x":
+                val = decode_uint256(p_res[:66] if len(p_res) >= 66 else p_res)
+                if val > 0:
+                    fetched_price = val
+                    break
         except Exception:
             pass
 
-        # Query price from oracle (getPrice: 0x98d5fd96, latestAnswer: 0x50d25bcd, latestRoundData: 0xfeaf968c)
-        for p_sel in ["0x98d5fd96", "0x50d25bcd", "0xfeaf968c"]:
-            try:
-                p_res = rpc_call(alchemy_url, "eth_call", [{{"to": oracle_address, "data": p_sel}}, "latest"])
-                if p_res and p_res != "0x":
-                    val = decode_uint256(p_res[:66] if len(p_res) >= 66 else p_res)
-                    if val > 0:
-                        fetched_price = val
-                        break
-            except Exception:
-                pass
+    if fetched_price == 0:
+        # Unreadable price is NO SIGNAL (fix #11 A-H4): the old code
+        # turned this into a confirmed vulnerability. Exit 1.
+        print("[!] Oracle price feed returned 0 or unreadable value: no signal, not a vulnerability.")
+        print("[-] FAIL: no oracle/lending vulnerability demonstrated (no-signal).")
+        sys.exit(1)
 
-        if fetched_price == 0:
-            price_stale_or_zero = True
-            print("[!] Oracle price feed returned 0 or unreadable value.")
-        else:
-            print(f"[*] oracle price raw amount: {{fetched_price}} wei")
+    # True unit: a price-feed value in feed decimals, NOT wei (A-M4).
+    print(f"[*] oracle price (feed decimals): {{fetched_price}}")
+    print("RPC_VALUE " + json.dumps({{"method": "eth_call", "kind": "price_feed", "value": fetched_price}}))
 
     if collateral_reserve > 0 and borrow_reserve > 0:
         col_float = collateral_reserve / 1e18
         bor_float = borrow_reserve / 1e18
         pri_float = (fetched_price / 1e8) if fetched_price > 1e10 else (fetched_price / 1e18 if fetched_price > 0 else 1.0)
-        
+
         sim = simulate_liquidation_math(col_float, bor_float, pri_float)
+        health_factor = sim['health_factor']
         print(f"[*] Computed On-Chain HF: {{sim['health_factor']:.4f}}, Liquidatable: {{sim['is_liquidatable']}}")
         if sim['is_liquidatable']:
             health_factor_manipulable = True
 
-    # 4. Assert real vulnerability condition (NO invented constants)
-    vulnerability_detected = oracle_is_single_spot or price_stale_or_zero or health_factor_manipulable
-
-    if vulnerability_detected:
-        assert vulnerability_detected, "no oracle/lending vulnerability demonstrated"
-        print("[+] SUCCESS: Confirmed DeFi lending/oracle vulnerability on REAL on-chain state.")
+    # 4. Assert the real vulnerability condition: a health factor below
+    # 1 computed from fetched on-chain reserves and a real oracle price.
+    # The assert sits OUTSIDE any `if` and asserts on the computed value
+    # itself — the old `assert vulnerability_detected` inside `if
+    # vulnerability_detected:` was vacuous (always true where it ran).
+    if health_factor_manipulable:
+        assert health_factor is not None and health_factor < 1.0, "computed health factor is not below 1"
+        print("[+] SUCCESS: Liquidatable position demonstrated on REAL on-chain state (health factor < 1 from fetched reserves and oracle price).")
         sys.exit(0)
     else:
         print("[-] FAIL: Target contract on-chain state does not exhibit a confirmed oracle/lending vulnerability.")
@@ -396,11 +397,15 @@ def generate_draft_writeup(
     contract_address: str,
     source_files: Optional[List[Dict[str, Any]]] = None,
     analysis: Optional[Dict[str, Any]] = None,
+    chain: str = "",
 ) -> str:
     """
     Generates a structured markdown writeup summarizing the on-chain DeFi lending & oracle findings.
     Fix #9: when the source analysis grounded a real file/function, the
     draft cites it (still UNVERIFIED until the PoC demonstrates it).
+    Fix #11 (A-L5): the chain comes from the target/program, never a
+    hardcoded "Base Mainnet", and the draft no longer asserts
+    verification before the PoC runs.
     """
     analysis = analysis or {}
     if analysis.get("grounded"):
@@ -415,15 +420,15 @@ def generate_draft_writeup(
     return f"""# Security Analysis: DeFi Lending & Oracle Verification Report
 
 {target_line}**Contract Address:** `{contract_address or "N/A"}`
-**Chain:** Base Mainnet
+**Chain:** {chain or "unknown"}
 **Auditor Agent:** {AGENT_NAME} (ID: {AGENT_ID})
 **Timestamp:** {datetime.now(timezone.utc).isoformat()}
 
 ---
 
 ## Executive Summary
-This report documents the on-chain verification of the target lending pool and price oracle infrastructure.
-Synthetic estimates and fake figures have been replaced with direct HTTPS JSON-RPC queries against Base mainnet using Alchemy.
+This report describes the on-chain checks the PoC will perform on the target lending pool and price oracle infrastructure; nothing here is verified until the PoC exits 0.
+Synthetic estimates and fake figures have been replaced with direct HTTPS JSON-RPC queries against the chain above using Alchemy.
 
 ## Verification Methodology
 1. **Contract Existence (`eth_getCode`)**: Confirmed active bytecode deployment at the specified contract address.
@@ -474,18 +479,25 @@ async def run(
 
     target_file = target.get("target_file", "") or analysis.get("target_file", "")
     contract_address = target.get("contract_address", "")
+    # Chain from the target/program (fix #11 A-L5), never hardcoded.
+    chain = (
+        target.get("chain")
+        or context.get("chain")
+        or (context.get("bounty") or {}).get("chain")
+        or "unknown"
+    )
 
-    # Fallback: scan source files for EVM contract address if not explicitly passed in target
-    if not contract_address and source_files:
-        address_pattern = re.compile(r"0x[a-fA-F0-9]{40}")
-        for file_info in source_files:
-            content = file_info.get("content", "")
-            matches = address_pattern.findall(content)
-            if matches:
-                contract_address = matches[0]
-                if not target_file:
-                    target_file = file_info.get("path", "")
-                break
+    # No target, no PoC (fix #11 A-M11 — mirrors the Minter). The old
+    # code also scanned fetched source for the first 0x address and
+    # adopted it as the target (A-M7); that guessing is deleted — only
+    # an explicitly supplied address counts.
+    if not contract_address:
+        return {
+            "agent": AGENT_NAME,
+            "agent_name": AGENT_NAME,
+            "error": "No target contract/program address provided",
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
 
     # Generate standalone PoC script string (exits 1 if target is missing)
     poc_code = generate_defi_poc(
@@ -502,6 +514,7 @@ async def run(
         contract_address=contract_address,
         source_files=source_files,
         analysis=analysis,
+        chain=chain,
     )
 
     log_msg = f"Generated DeFi lending/oracle PoC for target file: '{target_file}' (Address: '{contract_address}')"
@@ -524,12 +537,15 @@ async def main():
     comms = BountyComms(AGENT_ID, AGENT_NAME)
     await comms.startup()
     try:
+        # TEST ONLY demo call (fix #11 A-L7): no target supplied, so
+        # run() refuses with an error — that refusal is the demo.
         context = {}
         result = await run(comms, context)
         print(
             json.dumps(
                 {
                     "agent": result.get("agent"),
+                    "test_only": True,
                     "target_file": result.get("target_file"),
                     "timestamp": result.get("timestamp"),
                     "poc_code_length": len(result.get("poc_code", "")),

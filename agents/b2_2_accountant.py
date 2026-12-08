@@ -12,6 +12,19 @@ one amount to be present, rejects non-integer / imprecise amounts,
 verifies ETH<->wei conversions are exact at 18 decimals, and checks
 conservation (attacker gain == vault loss) when both are logged.
 An empty log or a log with no amounts FAILS — there is nothing to verify.
+
+Fix #11 (A-M3): the gate validates ONLY values obtained from RPC
+responses or from a simulation's own computation, carried as structured,
+typed JSON lines — `RPC_VALUE {"method": ..., "kind": "wei"|..., "value": <int>}`
+emitted by the on-chain PoCs next to the RPC call that produced the value,
+and `SIM_VALUE {"kind": "wei", "value": <int>, "computed_from": ...}` emitted
+by simulation PoCs for values computed from the source's constants.
+Free-text stdout is NEVER a validated amount: a log line such as
+`print('attacker gained 1000000000000000000 wei')` proves nothing about
+any chain or computation, so it is ignored entirely — a log with no
+typed lines FAILS. The old keyword/number regex scanned free text and
+even paired a keyword on one line with a number on a later line; both
+holes are closed here.
 """
 
 import asyncio
@@ -19,7 +32,7 @@ import json
 import re
 import urllib.request
 from datetime import datetime
-from decimal import Decimal, getcontext, InvalidOperation
+from decimal import Decimal, getcontext
 
 # Set global precision for EVM math
 getcontext().prec = 28
@@ -27,89 +40,101 @@ getcontext().prec = 28
 AGENT_ID = 2
 AGENT_NAME = "B2 Accountant"
 
-WEI_PER_ETH = Decimal("1000000000000000000")
-
-# Lines in a trial stdout that carry a wei amount, e.g.
-#   "Amount: 1500000000000000000 wei"
-#   "attacker balance increased by 2500000000000000000 wei"
-#   "Balance: 1000000000000000000"
-_AMOUNT_RE = re.compile(
-    r"(?i)\b(?:amount|balance|wei|gained|lost|drained|increased|decreased)\b[^0-9\-]*?(-?[\d,]+(?:\.\d+)?)\s*(wei)?\b"
-)
-# "1.5 ETH (1500000000000000000 wei)" — ETH and wei stated together.
-_ETH_WEI_RE = re.compile(
-    r"(-?[\d,]+(?:\.\d+)?)\s*ETH\s*\(\s*(-?[\d,]+)\s*wei\s*\)"
-)
-_GAIN_RE = re.compile(
-    r"(?i)\battacker\b[^0-9\-]*?(?:gained|increased|profit)[^0-9\-]*?(-?[\d,]+)\s*wei\b"
-)
-_LOSS_RE = re.compile(
-    r"(?i)\b(?:vault|pool|contract)\b[^0-9\-]*?(?:lost|decreased|drained)[^0-9\-]*?(-?[\d,]+)\s*wei\b"
-)
+# Structured, typed value lines in a trial stdout. A PoC emits one of
+# these next to the RPC call / computation that produced the value, e.g.
+#   RPC_VALUE {"method": "eth_getBalance", "kind": "wei", "value": 1500000000000000000}
+#   SIM_VALUE {"kind": "wei", "value": 200000000000000000000, "computed_from": "withdraw(vault_balance, deposit)", "role": "attacker_gain"}
+# Only these lines are validated amounts (fix #11 A-M3). Free-text
+# stdout is never an amount, however keyword-shaped it looks.
+_RPC_VALUE_RE = re.compile(r"^\s*RPC_VALUE\s+(\{.*\})\s*$")
+_SIM_VALUE_RE = re.compile(r"^\s*SIM_VALUE\s+(\{.*\})\s*$")
+# Integer units a typed line may carry. "wei" is an EVM transfer unit;
+# "lamports" is Solana's; "token_units" / "price_feed" / "raw_uint256"
+# are raw on-chain uint256 reads labelled with their true unit (fix #11
+# A-M4 — never relabelled "wei").
+_TYPED_KINDS = {"wei", "lamports", "token_units", "price_feed", "raw_uint256"}
 
 
-def _parse_int_amount(raw: str):
-    """Strict integer parse: '1,500' -> 1500; '1.5' / '1e18' -> None."""
-    cleaned = raw.replace(",", "").strip()
-    if not re.fullmatch(r"-?\d+", cleaned):
-        return None
-    return int(cleaned)
+def _parse_typed_value(line: str):
+    """Parse one RPC_VALUE / SIM_VALUE line.
+
+    Returns (kind, value, role, error). `error` is a fail-closed reason
+    when the line claims to be typed but is malformed or mistyped; a
+    non-typed line returns (None, None, None, None).
+    """
+    m = _RPC_VALUE_RE.match(line) or _SIM_VALUE_RE.match(line)
+    if not m:
+        return None, None, None, None
+    try:
+        data = json.loads(m.group(1))
+    except (json.JSONDecodeError, ValueError):
+        return None, None, None, "Malformed structured value line in execution log."
+    if not isinstance(data, dict):
+        return None, None, None, "Malformed structured value line in execution log."
+    kind = data.get("kind")
+    if kind not in _TYPED_KINDS:
+        return None, None, None, f"Unknown typed value kind in execution log: {kind!r}."
+    value = data.get("value")
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None, None, None, (
+            f"Non-integer typed value in execution log: {value!r} (precision loss)."
+        )
+    if value < 0:
+        return None, None, None, f"Negative typed value in execution log: {value}."
+    return kind, value, data.get("role"), None
 
 
 def validate_evm_math(execution_log: str) -> tuple:
     """
-    Parses the sandbox execution log for token transfers and ensures
-    no precision loss or rounding errors occurred in the exploit path.
+    Validates the sandbox execution log's amounts — but ONLY amounts
+    carried on structured, typed lines (RPC_VALUE / SIM_VALUE, fix #11
+    A-M3). Free-text stdout is ignored entirely: it is never evidence
+    of a transfer or a computation, however keyword-shaped it looks.
+
     Returns (True, reason) or (False, reason). Fail-closed: an empty
-    log, or a log with no wei amounts at all, FAILS.
+    log, or a log with no typed values at all, FAILS. A typed line
+    with a non-integer or negative value FAILS. Conservation
+    (attacker gain == vault loss) is checked when both roles are
+    logged as typed wei values.
     """
     if not execution_log or not execution_log.strip():
         return False, "Execution log is empty; no EVM amounts to validate."
 
-    # 1. Every amount the log claims must be an exact integer (wei).
     amounts = []
-    for m in _AMOUNT_RE.finditer(execution_log):
-        raw = m.group(1)
-        value = _parse_int_amount(raw)
-        if value is None:
-            return False, f"Non-integer wei amount in execution log: {raw!r} (precision loss)."
-        if value < 0:
-            return False, f"Negative wei amount in execution log: {value}."
+    wei_amounts = []
+    gain = None
+    loss = None
+    for line in execution_log.splitlines():
+        kind, value, role, error = _parse_typed_value(line)
+        if error:
+            return False, error
+        if kind is None:
+            continue  # free text: never a validated amount
         amounts.append(value)
+        if kind == "wei":
+            wei_amounts.append(value)
+            if role == "attacker_gain":
+                gain = value
+            elif role == "vault_loss":
+                loss = value
     if not amounts:
-        return False, "Execution log contains no wei amounts to validate."
+        return False, (
+            "Execution log contains no structured RPC/simulation values "
+            "to validate; free-text amounts are not evidence."
+        )
 
-    # 2. ETH <-> wei conversions stated in the log must be exact at 18 decimals.
-    for m in _ETH_WEI_RE.finditer(execution_log):
-        try:
-            eth_value = Decimal(m.group(1).replace(",", ""))
-            wei_value = int(m.group(2).replace(",", ""))
-        except (InvalidOperation, ValueError):
-            return False, "Unparseable ETH/wei pair in execution log."
-        if eth_value * WEI_PER_ETH != Decimal(wei_value):
-            return False, (
-                f"ETH/wei mismatch in execution log: {m.group(1)} ETH != "
-                f"{wei_value} wei at 18 decimals."
-            )
+    # Conservation: attacker gain must equal vault loss when both logged
+    # as typed wei values with those roles.
+    if gain is not None and loss is not None and gain != loss:
+        return False, (
+            f"Conservation failure: attacker gained {gain} wei but "
+            f"vault lost {loss} wei."
+        )
 
-    # 3. Conservation: attacker gain must equal vault loss when both logged.
-    gain_m = _GAIN_RE.search(execution_log)
-    loss_m = _LOSS_RE.search(execution_log)
-    if gain_m and loss_m:
-        gain = _parse_int_amount(gain_m.group(1))
-        loss = _parse_int_amount(loss_m.group(1))
-        if gain is None or loss is None:
-            return False, "Unparseable gain/loss amounts in execution log."
-        if gain != loss:
-            return False, (
-                f"Conservation failure: attacker gained {gain} wei but "
-                f"vault lost {loss} wei."
-            )
-
-    return True, f"EVM math validated on {len(amounts)} logged wei amount(s)."
+    return True, f"EVM math validated on {len(amounts)} structured value(s)."
 
 
-def calculate_roi(gas_used: int, gas_price_gwei: Decimal, eth_price_usd: Decimal, estimated_bounty_usd: Decimal) -> dict:
+def calculate_roi(gas_used: int, gas_price_gwei: Decimal, eth_price_usd: Decimal, estimated_bounty_usd: Decimal, *, finding_level: bool = False) -> dict:
     """
     Calculates the exact cost of executing the PoC on-chain vs the expected bounty payout.
 
@@ -119,7 +144,19 @@ def calculate_roi(gas_used: int, gas_price_gwei: Decimal, eth_price_usd: Decimal
     input here — the Dec 2 ROI figures came from exactly that
     substitution. No finding-level estimate exists in this pipeline,
     so in production this is never called with a real estimate.
+
+    Fix #11 (A-L12): the guard lives in this function, not only at the
+    call site — `finding_level=True` must be passed explicitly by a
+    caller that has established the estimate is finding-level. Any
+    other caller (including one passing the program maximum) raises
+    ValueError instead of producing ROI figures.
     """
+    if finding_level is not True:
+        raise ValueError(
+            "calculate_roi requires finding_level=True: estimated_bounty_usd "
+            "must be a finding-level payout estimate, never the program's "
+            "published maximum."
+        )
     gwei_in_eth = Decimal("1000000000")
 
     # Cost = (Gas Used * Gas Price) / 10^9 * ETH Price
@@ -216,6 +253,9 @@ async def run(comms, context: dict = None) -> dict:
                 Decimal(str(gas_price_gwei)),
                 Decimal(str(eth_price_usd)),
                 Decimal(str(estimated_bounty)),
+                finding_level=True,  # run() only ever reads an explicit
+                # finding-level `estimated_bounty_usd` (fix #10); the
+                # program maximum is never read here.
             )
             roi_known = True
             if not roi_data["profitable"]:
@@ -254,12 +294,15 @@ async def main():
     comms = BountyComms(AGENT_ID, AGENT_NAME)
     await comms.startup()
 
+    # TEST ONLY demo payload (fix #11 A-L7): not a real finding, no
+    # invented bounty figure — ROI stays unknown without a finding-level
+    # estimate, which this demo does not supply.
     mock_payload = {
-        "execution_log": "Transferred 1000000000000000000 wei.",
-        "gas_used": 300000,
-        "gas_price_gwei": 45.0,
-        "eth_price_usd": 3200.0,
-        "estimated_bounty_usd": 15000.0
+        "execution_log": "TEST ONLY — not a real finding.",
+        "gas_used": None,
+        "gas_price_gwei": None,
+        "eth_price_usd": None,
+        "estimated_bounty_usd": None,
     }
 
     res = await run(comms, mock_payload)

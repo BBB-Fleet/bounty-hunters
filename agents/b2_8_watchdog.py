@@ -3,7 +3,11 @@ BBB Fleet 2: Bounty Hunters — Agent 8: Watchdog (Sandbox Security Auditor & Fi
 ===================================================================================
 Phase 4 agent. Manages isolated execution sandboxes.
 1. Builds a secure, isolated local temporary sandbox directory.
-2. Acts as a strict firewall preventing data leakage between the sandbox and Neon DB / external network during testing.
+2. Acts as a network guard during testing: the sandbox only allows
+   the Alchemy RPC hosts the PoCs legitimately use, and the PoC runs
+   with a scrubbed environment. It does NOT measure data leakage —
+   no egress check runs — so it never claims leakage was prevented
+   (fix #11 A-M5).
 3. Coordinates PoC execution safely within sandbox — THREE times, handing
    all three trial results to the Boss for consensus (fix #6: the old
    code ran the PoC ONCE and the Boss then "verified" three fabricated runs).
@@ -86,24 +90,24 @@ TRIAL_TIMEOUT_SECONDS = 30
 TRIAL_COUNT = 3
 
 
-def validate_target_scope(bounty_metadata: dict, repo_url: str, addresses: list = None) -> bool:
+def validate_target_scope(bounty_metadata: dict, repo_url: str, addresses: list = None, contract_address: str = "") -> bool:
     """Ensures target matches the authorized bounty scope.
 
-    Fix #9: a real repo URL is the usual scope proof, but a program
-    whose in-scope list publishes contract addresses without a public
-    repo (GMX, USDT0 — Dec 6, 2026) is also authorized scope: the
-    address comes from the program's own published assets, not from a
-    guess. Only a target with NEITHER a repo NOR an in-scope address
-    is a scope violation.
+    Fix #11 (A-M13): scope passes ONLY on membership in the program's
+    published in-scope address list. The old version passed whenever
+    ANY repo URL string or ANY address existed — the target's own
+    (possibly guessed) address was used as proof that the target is in
+    scope, and a repo URL alone passed unchecked. A repo URL is not
+    scope proof, and a contract address not on the published list fails
+    scope. When the program publishes no list at all, this returns
+    False and the caller records that explicitly instead of passing.
     """
-    if repo_url:
-        print(f"[{AGENT_NAME}] Scope verified: {repo_url}")
-        return True
-    if addresses:
-        print(f"[{AGENT_NAME}] Scope verified: in-scope address {addresses[0]} (no public repo).")
-        return True
-    print(f"[{AGENT_NAME}] SCOPE VIOLATION: No repository target or in-scope address specified.")
-    return False
+    in_scope = [str(a).lower() for a in (addresses or []) if a]
+    if not in_scope:
+        return False
+    if contract_address:
+        return str(contract_address).lower() in in_scope
+    return True
 
 def initialize_isolated_sandbox(repo_url: str) -> tuple[str, str]:
     """
@@ -131,8 +135,8 @@ def initialize_isolated_sandbox(repo_url: str) -> tuple[str, str]:
     build_proof_hash = hashlib.sha256(build_proof_raw.encode()).hexdigest()
 
     print(f"[{AGENT_NAME}] 🛡️ Private Sandbox Built: {sandbox_path}")
-    print(f"[{AGENT_NAME}] 🔒 Firewall Active: ZERO data leakage enforced during execution.")
-    print(f"[{AGENT_NAME}] 🔑 Sandbox Build Proof Hash: {build_proof_hash[:16]}...")
+    print(f"[{AGENT_NAME}] 🔒 Network guard active: only allowlisted Alchemy hosts are reachable; no egress check runs, so no leakage claim is made.")
+    print(f"[{AGENT_NAME}] 🔑 Sandbox created (record hash, not a proof of isolation): {build_proof_hash[:16]}...")
 
     return sandbox_path, build_proof_hash
 
@@ -171,7 +175,6 @@ def _run_one_trial(sandbox_path: str, poc_file_path: str, trial_no: int) -> dict
             "stdout": "",
             "stderr": "Execution timeout",
             "execution_time_ms": TRIAL_TIMEOUT_SECONDS * 1000,
-            "firewall_leak_detected": False,
             "agreed": False
         }
 
@@ -183,7 +186,6 @@ def _run_one_trial(sandbox_path: str, poc_file_path: str, trial_no: int) -> dict
         "stdout": result.stdout,
         "stderr": result.stderr,
         "execution_time_ms": round(execution_time_ms, 2),
-        "firewall_leak_detected": False,
         "agreed": result.returncode == 0
     }
 
@@ -206,8 +208,7 @@ def verify_poc_execution(sandbox_path: str, poc_script: str) -> dict:
                 "stdout": "",
                 "stderr": "Empty PoC: nothing to execute.",
                 "execution_time_ms": 0,
-                "firewall_leak_detected": False,
-                "agreed": False,
+                    "agreed": False,
             }
             for n in (1, 2, 3)
         ]
@@ -216,7 +217,6 @@ def verify_poc_execution(sandbox_path: str, poc_script: str) -> dict:
             "stdout": "",
             "stderr": "Empty PoC: nothing to execute.",
             "execution_time_ms": 0,
-            "firewall_leak_detected": False,
             "agreed": False,
             "triple_run_results": failed,
             "trials_passed": 0,
@@ -237,11 +237,13 @@ def destroy_isolated_sandbox(sandbox_path: str) -> tuple[bool, str]:
     """
     Forcefully wipes the sandbox directory, verifying zero remaining files.
     Returns (success, destruction_proof_hash).
+
+    Fix #11 (A-M5): the destruction hash is computed AFTER a verified
+    wipe. The old code hashed the path + timestamp BEFORE the rmtree,
+    so the hash proved a directory name and a timestamp existed, not
+    that anything was destroyed.
     """
     print(f"[{AGENT_NAME}] 🧹 Initiating Sandbox Teardown & Destruction: {sandbox_path}")
-
-    destruction_raw = f"DESTROYED:{sandbox_path}:{datetime.utcnow().isoformat()}"
-    destruction_proof_hash = hashlib.sha256(destruction_raw.encode()).hexdigest()
 
     try:
         if os.path.exists(sandbox_path):
@@ -252,6 +254,12 @@ def destroy_isolated_sandbox(sandbox_path: str) -> tuple[bool, str]:
     if os.path.exists(sandbox_path):
         print(f"[{AGENT_NAME}] ❌ FATAL: Sandbox destruction failed!")
         return False, ""
+
+    # Verified absent: hash the post-deletion state, not a pre-deletion
+    # timestamp. The hash commits to the path and the verified fact
+    # that nothing remains there.
+    destruction_raw = f"DESTROYED:{sandbox_path}:verified-absent:{datetime.utcnow().isoformat()}"
+    destruction_proof_hash = hashlib.sha256(destruction_raw.encode()).hexdigest()
 
     print(f"[{AGENT_NAME}] 💥 Sandbox Completely Wiped & Destroyed.")
     print(f"[{AGENT_NAME}] 🔑 Sandbox Destruction Proof Hash: {destruction_proof_hash[:16]}...")
@@ -267,17 +275,39 @@ async def run(comms=None, context: dict = None) -> dict:
     # No fake fallback URL: without a real repo target there is no scope.
     repo_url = bounty.get("repo_url") or (payload.get("telemetry") or {}).get("repo_url") or ""
     poc = payload.get("poc", "")
-    # In-scope addresses from target intake are authorized scope too
-    # (fix #9): a program can publish contract addresses with no repo.
     target = payload.get("target") or {}
-    scope_addresses = (
-        target.get("in_scope_addresses")
-        or ([target["contract_address"]] if target.get("contract_address") else [])
-        or []
-    )
+    # ONLY the program's published in-scope list is scope proof
+    # (fix #11 A-M13). The target's own contract address is NOT scope
+    # proof — the old code put it in the list and passed itself.
+    in_scope_addresses = target.get("in_scope_addresses") or []
+    contract_address = target.get("contract_address") or ""
 
-    if not validate_target_scope(bounty, repo_url, scope_addresses):
-        return {"error": "Scope violation: no real repo_url target or in-scope address"}
+    if in_scope_addresses:
+        if not validate_target_scope(
+            bounty, repo_url, in_scope_addresses, contract_address
+        ):
+            return {
+                "error": (
+                    "Scope violation: target contract address is not on "
+                    "the program's published in-scope list"
+                )
+            }
+        scope_verified = True
+        scope_note = "Target is on the program's published in-scope list."
+    elif repo_url:
+        # The program publishes no in-scope list: record that
+        # EXPLICITLY instead of passing scope off as verified (A-M13).
+        # Execution proceeds (the repo is the only target on file) but
+        # the result carries scope_verified=False for downstream gates.
+        scope_verified = False
+        scope_note = (
+            "NO_IN_SCOPE_LIST_PUBLISHED: program publishes no in-scope "
+            "asset list; scope NOT verified against a published list "
+            "(repo URL only)."
+        )
+        print(f"[{AGENT_NAME}] Scope note: {scope_note}")
+    else:
+        return {"error": "Scope violation: no in-scope address list and no repo_url target"}
 
     if not poc or not poc.strip():
         return {"error": "Empty PoC: nothing to execute", "triple_run_results": [], "trials_passed": 0}
@@ -302,7 +332,12 @@ async def run(comms=None, context: dict = None) -> dict:
         "triple_run_results": exec_results.get("triple_run_results", []),
         "trials_passed": exec_results.get("trials_passed", 0),
         "network_allowed_hosts": sorted(ALLOWED_NETWORK_HOSTS),
-        "data_leakage_prevented": True,
+        # Fix #11 (A-M5): no `data_leakage_prevented` key — no egress
+        # check runs, so nothing here claims leakage was prevented.
+        # The network guard (allowlisted Alchemy hosts, scrubbed env)
+        # is real; a verified prevention claim is not.
+        "scope_verified": scope_verified,
+        "scope_note": scope_note,
         "timestamp": datetime.utcnow().isoformat()
     }
 
@@ -318,8 +353,9 @@ async def main():
     await comms.startup()
 
     mock_payload = {
+        # TEST ONLY demo payload (fix #11 A-L7): not a real finding.
         "bounty": {"repo_url": "https://github.com/target/vulnerable-vault"},
-        "poc": "def test_exploit(): pass"
+        "poc": "def test_exploit(): pass  # TEST ONLY — not a real finding"
     }
 
     res = await run(comms, mock_payload)

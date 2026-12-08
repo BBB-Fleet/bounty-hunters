@@ -61,7 +61,7 @@ def _cap(severity: str, cap: str) -> str:
     return severity
 
 
-def assess_finding_severity(analysis, *, trials_passed=0, trials_total=3,
+def assess_finding_severity(analysis, *, trials_passed=0, trials_total=0,
                              math_verified=False, executable_onchain=False,
                              simulation_only=False) -> dict:
     """Assess a finding-level severity from the finding's own evidence.
@@ -70,6 +70,11 @@ def assess_finding_severity(analysis, *, trials_passed=0, trials_total=3,
              "finding_severity_known": bool}. `severity` is None when no
     finding-level severity was established; callers render that as
     UNKNOWN — never as the program's severity tier.
+
+    Fix #11: trials_total defaults to 0 (fail-closed — no trial count
+    is ever assumed; the old default of 3 plus `or 3` let a caller
+    that passed 0, or omitted the count, be treated as if 3 trials
+    had run). Callers must pass the Boss's real consensus_trials.
     """
     analysis = analysis or {}
     if not analysis.get("grounded"):
@@ -84,9 +89,9 @@ def assess_finding_severity(analysis, *, trials_passed=0, trials_total=3,
         }
     try:
         passed = int(trials_passed or 0)
-        total = int(trials_total or 3)
+        total = int(trials_total or 0)
     except (TypeError, ValueError):
-        passed, total = 0, 3
+        passed, total = 0, 0
     if total <= 0 or passed < total:
         return {
             "severity": None,
@@ -123,9 +128,11 @@ def assess_finding_severity(analysis, *, trials_passed=0, trials_total=3,
             "severity": severity,
             "finding_severity_known": True,
             "basis": (
-                f"Simulation-only finding (class {vuln_class}): invariant "
-                "break demonstrated by source simulation, not an on-chain "
-                "call — capped at MEDIUM. No quantified impact exists."
+                f"Simulation-only finding (class {vuln_class}, the LLM's "
+                "vulnerability-class label, not independently verified): "
+                "invariant break demonstrated by source simulation, not "
+                "an on-chain call — capped at MEDIUM. No quantified "
+                "impact exists."
             ),
         }
     severity = _cap(severity, _FINDING_SEVERITY_CAP)
@@ -133,10 +140,11 @@ def assess_finding_severity(analysis, *, trials_passed=0, trials_total=3,
         "severity": severity,
         "finding_severity_known": True,
         "basis": (
-            f"Grounded in fetched source (class {vuln_class}), executable "
-            f"on-chain, {passed}/{total} trials passed, EVM math verified. "
-            "Capped at HIGH: no quantified impact exists to support "
-            "CRITICAL."
+            f"Grounded in fetched source (class {vuln_class}, the LLM's "
+            f"vulnerability-class label, not independently verified), "
+            f"executable on-chain, {passed}/{total} trials passed, EVM "
+            "math verified. Capped at HIGH: no quantified impact exists "
+            "to support CRITICAL."
         ),
     }
 

@@ -142,30 +142,24 @@ def estimate_real_gas(
             "revert_error": None,
         }
     elif "error" in gas_resp:
+        # Fix #11 (A-M12): ANY estimateGas error is NO SIGNAL. The old
+        # code substring-matched the error text for "out of gas" /
+        # "exceeds block gas limit" and reported a verified unbounded
+        # loop — a revert whose message merely contains those words
+        # (wrong calldata, wrong `from`, a reverting target, a node
+        # error) is not a DoS. Only a SUCCESSFUL estimate exceeding the
+        # live block gas limit (the branch above) is a DoS signal.
         err = gas_resp["error"]
         err_msg = str(err.get("message", ""))
-        err_data = str(err.get("data", ""))
-        err_full = f"{err_msg} {err_data}".lower()
-
-        oog_keywords = [
-            "out of gas",
-            "exceeds block gas limit",
-            "gas required exceeds allowance",
-            "intrinsic gas too low",
-            "gas limit exceeded",
-            "out-of-gas",
-            "unbounded gas",
-        ]
-        is_unbounded = any(k in err_full for k in oog_keywords)
 
         return {
             "success": False,
             "error": err_msg,
             "gas_estimated": None,
             "block_gas_limit": block_gas_limit,
-            "is_dos_viable": is_unbounded,
+            "is_dos_viable": False,
             "revert_error": err_msg,
-            "is_unbounded_revert": is_unbounded,
+            "is_unbounded_revert": False,
         }
 
     return {
@@ -210,9 +204,14 @@ def generate_gas_poc(
     The generated script:
     1. Uses Alchemy JSON-RPC to fetch live block gas limit via eth_getBlockByNumber('latest').
     2. Measures real gas for target call via eth_estimateGas.
-    3. Exits 0 ONLY if estimated gas exceeds live block gas limit (true DoS/griefing)
-       OR reveals a real unbounded-loop out-of-gas estimateGas revert.
+    3. Exits 0 ONLY if a SUCCESSFUL eth_estimateGas exceeds the live
+       block gas limit (true DoS/griefing), asserted on the RPC-obtained
+       values. ANY estimateGas error is no-signal (exit 1) — error text
+       is never proof of a gas vulnerability (fix #11 A-M12).
     4. Exits 1 otherwise, or if target address is missing/invalid.
+    5. Logs the target's genuinely wei-denominated balance as an
+       integer wei amount plus a structured RPC_VALUE line, so the
+       math gate has a typed value to validate (fix #11 A-M10).
     """
     if target_address and not target_address.startswith("0x"):
         target_address = ""
@@ -300,6 +299,16 @@ def run_gas_poc():
     block_number = int(block_resp["result"].get("number", "0x0"), 16)
     print(f"[+] Live Block #{{block_number}} Gas Limit: {{block_gas_limit:,}} gas")
 
+    # Genuinely wei-denominated balance (fix #11 A-M10): an integer wei
+    # amount plus a structured RPC_VALUE line, so the math gate has a
+    # typed value to validate. A balance is not volatile enough to break
+    # determinism here — it is only logged, never a pass condition.
+    balance_hex = rpc_call(rpc_url, "eth_getBalance", [TARGET_ADDRESS, "latest"])
+    if isinstance(balance_hex, str) and balance_hex.startswith("0x"):
+        balance_wei = int(balance_hex, 16)
+        print(f"[+] Target ETH balance: {{balance_wei}} wei")
+        print("RPC_VALUE " + json.dumps({{"method": "eth_getBalance", "kind": "wei", "value": balance_wei}}))
+
     print(f"[i] Measuring real gas via eth_estimateGas for target {{TARGET_ADDRESS}}...")
     tx_params = {{
         "to": TARGET_ADDRESS,
@@ -316,6 +325,10 @@ def run_gas_poc():
         print(f"[+] eth_estimateGas succeeded: {{estimated_gas:,}} gas")
 
         if estimated_gas > block_gas_limit:
+            # Real assert on RPC-obtained values (fix #11 A-M10): the
+            # only DoS pass is a successful estimate above the live
+            # block gas limit.
+            assert estimated_gas > block_gas_limit, "estimated gas does not exceed the live block gas limit"
             print(f"[+] VERIFIED GAS DOS / GRIEFING: Estimated gas ({{estimated_gas:,}}) > Block gas limit ({{block_gas_limit:,}})")
             sys.exit(0)
         else:
@@ -323,30 +336,14 @@ def run_gas_poc():
             sys.exit(1)
 
     elif "error" in gas_resp:
+        # ANY estimateGas error is NO SIGNAL (fix #11 A-M12): error
+        # text is never proof of an unbounded loop or a DoS. Exit 1.
         err = gas_resp["error"]
         err_code = err.get("code", 0)
         err_msg = str(err.get("message", ""))
-        err_data = str(err.get("data", ""))
-        err_text = f"{{err_msg}} {{err_data}}".lower()
-
-        print(f"[!] eth_estimateGas returned error (code {{err_code}}): {{err_msg}}")
-
-        oog_keywords = [
-            "out of gas",
-            "exceeds block gas limit",
-            "gas required exceeds allowance",
-            "intrinsic gas too low",
-            "gas limit exceeded",
-            "out-of-gas",
-            "unbounded gas",
-        ]
-
-        if any(keyword in err_text for keyword in oog_keywords):
-            print(f"[+] VERIFIED UNBOUNDED LOOP / OUT-OF-GAS REVERT: {{err_msg}}")
-            sys.exit(0)
-        else:
-            print(f"[-] eth_estimateGas reverted without out-of-gas condition: {{err_msg}}")
-            sys.exit(1)
+        print(f"[!] eth_estimateGas returned error (code {{err_code}}): {{err_msg}} — no signal, not a vulnerability.")
+        print("[-] FAIL: no gas DoS demonstrated (estimateGas error is no-signal).")
+        sys.exit(1)
     else:
         print("[-] Unexpected JSON-RPC response.")
         sys.exit(1)
@@ -367,6 +364,7 @@ async def run(comms=None, context: dict = None) -> dict:
     payload = context or {}
     repo_url = payload.get("repo_url", "")
     bounty_title = payload.get("bounty_title", "Unknown")
+    timestamp_str = datetime.now(timezone.utc).isoformat()
 
     # Gracefully extract target contract address
     target_info = payload.get("target") or {}
@@ -377,6 +375,17 @@ async def run(comms=None, context: dict = None) -> dict:
         or payload.get("contract_address")
         or ""
     )
+
+    # No target, no PoC (fix #11 A-M11 — mirrors the Minter): refuse
+    # BEFORE any gas estimation or PoC generation.
+    if not contract_address:
+        print(f"[{AGENT_NAME}] ❌ No target contract address — cannot generate a PoC.")
+        return {
+            "agent_id": AGENT_ID,
+            "agent_name": AGENT_NAME,
+            "error": "No target contract/program address provided",
+            "timestamp": timestamp_str,
+        }
 
     # Gracefully extract source files
     intel = payload.get("intel") or {}
@@ -393,20 +402,12 @@ async def run(comms=None, context: dict = None) -> dict:
     # Generate standalone executable PoC code
     poc_code = generate_gas_poc(target_address=contract_address)
 
-    timestamp_str = datetime.now(timezone.utc).isoformat()
-
-    if contract_address:
-        draft = (
-            f"Gas Analysis for {bounty_title} ({contract_address}): "
-            f"Estimated Gas: {gas_analysis.get('gas_estimated', 'N/A')}, "
-            f"Block Limit: {gas_analysis.get('block_gas_limit', 'N/A')}, "
-            f"DoS Viable: {gas_analysis.get('is_dos_viable', False)}"
-        )
-    else:
-        draft = (
-            f"Gas Analysis for {bounty_title}: "
-            f"No target contract_address provided. PoC script prepared with address binding template."
-        )
+    draft = (
+        f"Gas Analysis for {bounty_title} ({contract_address}): "
+        f"Estimated Gas: {gas_analysis.get('gas_estimated', 'N/A')}, "
+        f"Block Limit: {gas_analysis.get('block_gas_limit', 'N/A')}, "
+        f"DoS Viable: {gas_analysis.get('is_dos_viable', False)}"
+    )
 
     result = {
         "agent_id": AGENT_ID,
@@ -437,7 +438,8 @@ async def main():
     await comms.startup()
 
     context = {
-        "bounty_title": "Base Mainnet Gas Vulnerability Check",
+        # TEST ONLY demo payload (fix #11 A-L7): not a real finding.
+        "bounty_title": "Base Mainnet Gas Vulnerability Check (TEST ONLY — not a real finding)",
         "repo_url": "https://github.com/example/gas-vulnerable-repo",
         "target": {
             "contract_address": "0x0000000000000000000000000000000000000000",

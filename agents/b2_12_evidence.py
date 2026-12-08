@@ -115,6 +115,30 @@ async def run(comms, context: dict = None) -> dict:
         return {"error": "Evidence requires a real sandbox_id from the Watchdog", "phase": "evidence_collection"}
     if not poc_code or not poc_code.strip():
         return {"error": "Evidence requires the executed PoC code", "phase": "evidence_collection"}
+    # Fix #11 (A-M9): a sealed bundle must record WHICH code was
+    # audited and WHAT executed. For a repo target an empty commit
+    # fails closed — a signature over an empty target_commit looks
+    # like a complete chain of custody with no code in it. For an
+    # address-only target (no repo was resolved) the absence is
+    # recorded explicitly instead of sealed as an empty string.
+    repo_url = (
+        payload.get("repo_url")
+        or bounty.get("repo_url")
+        or (payload.get("target") or {}).get("repo_url")
+        or ""
+    )
+    if repo_url and not target_commit:
+        return {
+            "error": "Evidence requires a real target_commit for a repo target",
+            "phase": "evidence_collection",
+        }
+    if not target_commit:
+        target_commit = "ADDRESS-ONLY — no repo resolved"
+    if not execution_log or not str(execution_log).strip():
+        return {
+            "error": "Evidence requires a non-empty execution_log",
+            "phase": "evidence_collection",
+        }
 
     try:
         evidence_bundle = create_evidence_bundle(
@@ -148,6 +172,8 @@ async def main():
     from core.bounty_comms import BountyComms
     comms = BountyComms(AGENT_ID, AGENT_NAME)
     await comms.startup()
+    # TEST ONLY demo payload (fix #11 A-L7): not a real finding. It is
+    # refused (no sandbox_id) — that refusal is the demo.
     res = await run(comms, {"bounty_id": "TEST-01", "poc_code": "test()", "execution_log": "pass"})
     print(res)
     await comms.shutdown("Evidence collection complete", "", "")

@@ -32,17 +32,28 @@ def _generate_executable_python_poc(target_address: str, title: str, repo_url: s
     1. Reads ALCHEMY_API_KEY (with fallbacks _1, _2, _3)
     2. Calls eth_getCode to verify contract deployment (exit 1 if missing or '0x')
     3. Performs on-chain reads (eth_call / eth_getStorageAt) to verify target state
-    4. Logs every observed value as an INTEGER wei amount (fix #9): the
-       Accountant's math gate parses the trial log for wei amounts and
-       FAILS a log with none — the old template printed only hex values
-       and a byte length, so even a perfectly deployed target was denied
-       at the math gate (Spark, Dec 6, 2026). Volatile reads (eth_getBalance)
-       are deliberately NOT logged: a balance that moves between the three
-       trials breaks the Boss's stdout-determinism check.
+    4. Logs every observed on-chain value with its TRUE unit (fix #11
+       A-M4): a storage-slot word is a raw uint256, totalSupply is in
+       token units, a grounded function's return is a raw uint256.
+       None of these is a wei transfer and none is labelled "wei".
+       Values obtained from RPC are also emitted as structured
+       `RPC_VALUE {"method": ..., "kind": ..., "value": <int>}` lines
+       so the Accountant's math gate can validate them as typed
+       values (fix #11 A-M3); free-text amounts are never evidence.
+       Volatile reads (eth_getBalance) are deliberately NOT logged: a
+       balance that moves between the three trials breaks the Boss's
+       stdout-determinism check.
     5. When the source analysis grounded a target function (fix #9), calls
        its real selector and logs the integer result.
-    6. Exits 0 ONLY when on-chain state confirms the vulnerability signal
-       (uninitialized owner), asserted, not merely printed.
+    6. Exits 0 ONLY on a demonstrated unauthorized state change.
+       Read-only on-chain reads (storage slots, owner(), totalSupply)
+       can only OBSERVE state: a zero storage slot or a zero owner()
+       is exactly the state of a contract whose ownership was
+       RENOUNCED (a deliberate hardening step), not a vulnerability,
+       so there is no read-only pass condition left in this PoC
+       (fix #11 A-H2 — the uninitialized-owner pass is deleted).
+       This PoC therefore reports its observations and exits 1 unless
+       a future version demonstrates an unauthorized state change.
     """
     script = f'''#!/usr/bin/env python3
 """
@@ -142,7 +153,9 @@ def verify():
     print(f"[*] Storage slot 0: {{slot0}}")
     slot0_int = _as_uint256(slot0)
     if slot0_int is not None:
-        print(f"[*] Storage slot 0 value: {{slot0_int}} wei")
+        # True unit: a raw storage word, NOT a wei amount (fix #11 A-M4).
+        print(f"[*] Storage slot 0 word (raw uint256): {{slot0_int}}")
+        print("RPC_VALUE " + json.dumps({{"method": "eth_getStorageAt", "kind": "raw_uint256", "value": slot0_int}}))
     print(f"[*] owner() call result: {{owner_res}}")
 
     # Grounded function call (fix #9): the source analysis identified a
@@ -152,13 +165,15 @@ def verify():
         fn_res = rpc_call(url, "eth_call", [{{"to": TARGET_ADDRESS, "data": FUNCTION_SELECTOR}}, "latest"])
         fn_int = _as_uint256(fn_res)
         if fn_int is not None:
-            print(f"[*] Function {{TARGET_FUNCTION}}() returned: {{fn_int}} wei")
+            # True unit: a raw uint256 return value, NOT wei (fix #11 A-M4).
+            print(f"[*] Function {{TARGET_FUNCTION}}() returned raw uint256 value: {{fn_int}}")
+            print("RPC_VALUE " + json.dumps({{"method": "eth_call", "kind": "raw_uint256", "value": fn_int}}))
         else:
             print(f"[*] Function {{TARGET_FUNCTION}}() returned no uint256 value: {{fn_res}}")
 
     if "4337" in title_lower or "paymaster" in title_lower:
-        # getDeposit() selector 0xd8619370 — observed, not a pass condition.
-        res = rpc_call(url, "eth_call", [{{"to": TARGET_ADDRESS, "data": "0xd8619370"}}, "latest"])
+        # getDeposit() selector 0xc399ec88 — observed, not a pass condition.
+        res = rpc_call(url, "eth_call", [{{"to": TARGET_ADDRESS, "data": "0xc399ec88"}}, "latest"])
         print(f"[*] Paymaster getDeposit response: {{res}}")
 
     elif "permit2" in title_lower or "router" in title_lower or "allowance" in title_lower:
@@ -170,29 +185,20 @@ def verify():
         print(f"[*] totalSupply() call result: {{total_supply_res}}")
         supply_int = _as_uint256(total_supply_res)
         if supply_int is not None:
-            print(f"[*] totalSupply: {{supply_int}} wei")
+            # True unit: token units, NOT wei (fix #11 A-M4).
+            print(f"[*] totalSupply (token units): {{supply_int}}")
+            print("RPC_VALUE " + json.dumps({{"method": "eth_call", "kind": "token_units", "value": supply_int}}))
 
-    # The PoC exits 0 ONLY on one concrete, demonstrable signal:
-    # an uninitialized owner — storage slot 0 all zeros AND owner()
-    # returning the zero address. Anything else is "no exploit
-    # demonstrated" and exits 1. This is a screening signal, not proof
-    # of exploitability; a pass still needs Fleet 1 + Blade review.
-    zero_slot = "0x" + "0" * 64
-    owner_is_zero = bool(
-        owner_res and owner_res != "0x"
-        and owner_res.lower().endswith("0" * 40)
-    )
-    verified = (slot0 == zero_slot and owner_is_zero)
-    if verified:
-        assert owner_is_zero and slot0 == zero_slot, "no uninitialized-owner signal"
-        print(f"[+] Uninitialized owner confirmed for {{TARGET_ADDRESS}} (slot 0 zero, owner() is zero address).")
-
-    if verified:
-        print(f"[SUCCESS] Target {{TARGET_ADDRESS}} verified on-chain against Alchemy RPC.")
-        sys.exit(0)
-    else:
-        print(f"[!] Failure: Target on-chain state verification failed.")
-        sys.exit(1)
+    # No read-only pass condition exists (fix #11 A-H2): a zero storage
+    # slot, or owner() returning the zero address, is exactly the state
+    # of a contract whose ownership was RENOUNCED — a deliberate
+    # hardening step — or of any contract whose first state variable
+    # happens to be zero. It is an observation, not a vulnerability,
+    # and it must never exit 0. A pass requires a demonstrated
+    # unauthorized state change, which read-only RPC calls cannot show.
+    # This PoC therefore reports what it observed and exits 1.
+    print(f"[!] Failure: no unauthorized state change demonstrated for {{TARGET_ADDRESS}} (read-only observations only).")
+    sys.exit(1)
 
 if __name__ == "__main__":
     verify()
@@ -257,21 +263,45 @@ def generate_dynamic_poc_and_draft(target_title: str, repo_url: str, contract_ad
             if path.endswith(".sol") and ("contracts/" in path or path.startswith("src/")):
                 target_file = path
                 break
-    if not target_file:
-        target_file = suspected
+    # Fix #11 (A-L4): the keyword guess (`suspected`) NEVER becomes the
+    # structured target_file — it stays prose only. An unconfirmed
+    # target file is "" (unknown), never a guessed path presented as
+    # the vulnerable file. The draft below carries the guess as a
+    # labelled hypothesis, not as a fact.
 
     hypothesis_text = analysis.get("hypothesis") or (
         "The class above is a keyword-based hypothesis from the program title. "
         "It is NOT evidence of a vulnerability. The executable PoC verifies on-chain "
-        "state via Alchemy and passes ONLY on a concrete signal (uninitialized owner); "
-        "anything else exits 1 and this finding is denied before Fleet 1."
+        "state via Alchemy with read-only calls only: it observes state and "
+        "exits 1 unless an unauthorized state change is demonstrated. "
+        "A zero storage slot or a zero owner() is NOT a vulnerability "
+        "(renounced ownership); anything else exits 1 and this finding "
+        "is denied before Fleet 1."
     )
+    foundry_test = ""
+    if target_addr:
+        foundry_test = (
+            f"contract TargetVerificationTest is Test {{\n"
+            f"    address public target = {target_addr};\n"
+            f"    function test_target_state() public {{\n"
+            f"        assertTrue(target.code.length > 0, \"Target contract must be deployed on-chain\");\n"
+            f"    }}\n"
+            f"}}\n"
+        )
+    else:
+        # No zero-address stand-in (fix #11 A-L4): without a real
+        # target address there is no reference test to write.
+        foundry_test = (
+            "// No target address provided — reference test omitted "
+            "(the zero address is never used as a stand-in target).\n"
+        )
     draft = (
         f"TARGET ANALYSIS — UNVERIFIED HYPOTHESIS (not a confirmed finding).\n"
         f"Target: {target_title}\n"
         f"Target contract: {target_addr or 'NOT PROVIDED — no PoC demonstration possible without a real address'}\n"
         f"Repository: {repo_url or 'not provided'}\n"
-        f"Suspected file: {target_file}\n"
+        f"Suspected file: {target_file or 'unknown — no file confirmed from fetched source'}\n"
+        f"Keyword hypothesis (NOT confirmed from source): {suspected}\n"
         f"Hypothesized class: {vuln_class}\n\n"
         f"{hypothesis_text}\n\n"
         f"--- FOUNDRY REFERENCE TEST (DOCUMENTATION ONLY — not executed) ---\n"
@@ -279,12 +309,7 @@ def generate_dynamic_poc_and_draft(target_title: str, repo_url: str, contract_ad
         f"// SPDX-License-Identifier: MIT\n"
         f"pragma solidity ^0.8.20;\n"
         f"import \"forge-std/Test.sol\";\n\n"
-        f"contract TargetVerificationTest is Test {{\n"
-        f"    address public target = {target_addr or '0x0000000000000000000000000000000000000000'};\n"
-        f"    function test_target_state() public {{\n"
-        f"        assertTrue(target.code.length > 0, \"Target contract must be deployed on-chain\");\n"
-        f"    }}\n"
-        f"}}\n"
+        f"{foundry_test}"
         f"```"
     )
 
@@ -335,7 +360,7 @@ async def run(comms=None, context: dict = None) -> dict:
             "agent_name": AGENT_NAME,
             "agent": AGENT_NAME,
             "phase": "specialist_triage",
-            "error": "No target contract address provided; cannot generate PoC.",
+            "error": "No target contract/program address provided",
             "timestamp": datetime.utcnow().isoformat(),
         }
 
@@ -378,8 +403,9 @@ async def main():
         print(f"[{AGENT_NAME}] BountyComms initialization skipped/failed: {e}")
         comms = None
 
+    # TEST ONLY demo payload (fix #11 A-L7): not a real finding.
     mock_payload = {
-        "bounty_title": "[Sherlock] ERC-4337 Paymaster Signature Bypass",
+        "bounty_title": "[Sherlock] ERC-4337 Paymaster Signature Bypass (TEST ONLY — not a real finding)",
         "repo_url": "https://github.com/sherlock-audit/2026-08-paymaster-contest",
         "target": {
             "contract_address": "0x4730870191295c52c78a06e98b7f80509424c16a"

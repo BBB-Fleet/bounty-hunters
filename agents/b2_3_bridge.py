@@ -21,45 +21,84 @@ AGENT_NAME = "B2 Bridge Specialist"
 # ==============================================================================
 
 def pure_keccak256(data: bytes) -> bytes:
-    """Pure Python implementation of Keccak-256 for EIP-55 address validation."""
-    RC = [
-        0x0000000000000001, 0x0000000000000082, 0x800000000000808A, 0x8000000080008000,
-        0x000000000000808B, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
-        0x000000000000008A, 0x0000000000000088, 0x0000000080008009, 0x000000008000000A,
-        0x000000008000808B, 0x800000000000008B, 0x8000000000008089, 0x8000000000008003,
-        0x8000000000008082, 0x8000000000000080, 0x000000000000800A, 0x800000008000000A,
-        0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008
-    ]
-    state = [0] * 25
+    """Pure Python implementation of Keccak-256 (original Keccak padding
+    0x01 — NOT NIST SHA3's 0x06) for EIP-55 address validation and
+    function-selector verification.
+
+    Fix #11: the previous implementation was WRONG in two ways and
+    matched no known hash — its round constant RC[16] was
+    0x8000000000008082 instead of the published 0x8000000000008002,
+    and its rho-pi step rotated by (t+1)(t+2)/2 instead of the
+    rotation-offset table. It produced wrong EIP-55 checksums and
+    could never have verified a real selector (which is also how the
+    Lender's invented selectors 0x0902f1fe / 0x328dd293 / 0x7f0352ef /
+    0x98d5fd96 went uncaught). This version is verified against
+    hashlib.sha3_256 (with 0x06 padding), the Keccak-256 empty-input
+    vector c5d24601…, and the 4byte.directory selectors for
+    transfer/owner/totalSupply/balanceOf/withdraw/getReserves/
+    getPrice/latestAnswer/latestRoundData/oracle/getOracle/
+    priceOracle/getDeposit.
+    """
+    mask = 0xFFFFFFFFFFFFFFFF
+
     def rotl64(x, n):
         n %= 64
-        return ((x << n) & 0xFFFFFFFFFFFFFFFF) | (x >> ((64 - n) % 64))
+        if n == 0:
+            return x
+        return ((x << n) & mask) | (x >> (64 - n))
 
-    r = 136
+    rc = [
+        0x0000000000000001, 0x0000000000008082, 0x800000000000808A,
+        0x8000000080008000, 0x000000000000808B, 0x0000000080000001,
+        0x8000000080008081, 0x8000000000008009, 0x000000000000008A,
+        0x0000000000000088, 0x0000000080008009, 0x000000008000000A,
+        0x000000008000808B, 0x800000000000008B, 0x8000000000008089,
+        0x8000000000008003, 0x8000000000008002, 0x8000000000000080,
+        0x000000000000800A, 0x800000008000000A, 0x8000000080008081,
+        0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+    ]
+    # Rotation offsets r[x][y] (x = column, y = row).
+    rot = [
+        [0, 36, 3, 41, 18],
+        [1, 44, 10, 45, 2],
+        [62, 6, 43, 15, 61],
+        [28, 55, 25, 21, 56],
+        [27, 20, 39, 8, 14],
+    ]
+
+    rate = 136  # bytes (1088 bits) for Keccak-256
     padded = bytearray(data)
     padded.append(0x01)
-    while len(padded) % r != 0:
+    while len(padded) % rate != 0:
         padded.append(0x00)
     padded[-1] |= 0x80
 
-    for b in range(0, len(padded), r):
-        for i in range(17):
-            state[i] ^= int.from_bytes(padded[b + i*8 : b + i*8 + 8], "little")
+    state = [0] * 25  # flat index x + 5*y
+    for off in range(0, len(padded), rate):
+        for i in range(rate // 8):
+            state[i] ^= int.from_bytes(
+                padded[off + i * 8: off + i * 8 + 8], "little"
+            )
         for rnd in range(24):
-            C = [state[i] ^ state[i+5] ^ state[i+10] ^ state[i+15] ^ state[i+20] for i in range(5)]
-            D = [C[(i-1)%5] ^ rotl64(C[(i+1)%5], 1) for i in range(5)]
-            for i in range(25):
-                state[i] ^= D[i % 5]
-            B = [0] * 25
-            x, y = 1, 0
-            for t in range(24):
-                B[y + 5 * x] = rotl64(state[x + 5 * y], (t + 1) * (t + 2) // 2)
-                x, y = y, (2 * x + 3 * y) % 5
-            B[0] = state[0]
-            for y in range(5):
-                for x in range(5):
-                    state[x + 5 * y] = B[x + 5 * y] ^ ((~B[(x+1)%5 + 5 * y] & 0xFFFFFFFFFFFFFFFF) & B[(x+2)%5 + 5 * y])
-            state[0] ^= RC[rnd]
+            # Theta
+            c = [state[x] ^ state[x + 5] ^ state[x + 10] ^ state[x + 15] ^ state[x + 20]
+                 for x in range(5)]
+            d = [c[(x + 4) % 5] ^ rotl64(c[(x + 1) % 5], 1) for x in range(5)]
+            state = [state[x + 5 * y] ^ d[x] for y in range(5) for x in range(5)]
+            # Rho + Pi
+            b = [0] * 25
+            for x in range(5):
+                for y in range(5):
+                    b[y + 5 * ((2 * x + 3 * y) % 5)] = rotl64(
+                        state[x + 5 * y], rot[x][y]
+                    )
+            # Chi
+            state = [
+                b[x + 5 * y] ^ ((~b[(x + 1) % 5 + 5 * y] & mask) & b[(x + 2) % 5 + 5 * y])
+                for y in range(5) for x in range(5)
+            ]
+            # Iota
+            state[0] ^= rc[rnd]
 
     return b"".join(state[i].to_bytes(8, "little") for i in range(4))
 
@@ -103,24 +142,28 @@ def validate_eip55_checksum(address: str) -> bool:
 
 
 def extract_target_contract(context: dict) -> str:
-    """Extracts target contract address from context or source files."""
+    """Extracts target contract address from context.
+
+    Only an explicitly supplied address counts: the program's in-scope
+    `target.contract_address` (or a top-level `contract_address`).
+    Fix #11 (A-M7): the old fallback scanned fetched source for the
+    first 0x address and adopted it as the target — a token, WETH, or
+    test address in a comment could become "the" target, and the PoC
+    would then "verify" on-chain state of an unrelated contract. That
+    guessing is deleted; with no explicit address the caller refuses.
+    """
     if not context:
         return ""
-    
+
     # 1. Direct target field
     target = context.get("target", {})
     if isinstance(target, dict) and target.get("contract_address"):
         return target.get("contract_address").strip()
-    
-    # 2. Search source files for 0x address pattern
-    source_files = context.get("intel", {}).get("repo_data", {}).get("source_files", [])
-    for file_info in source_files:
-        content = file_info.get("content", "")
-        matches = re.findall(r"0x[a-fA-F0-9]{40}", content)
-        for match in matches:
-            if match != "0x0000000000000000000000000000000000000000":
-                return match
-    
+
+    # 2. Top-level contract_address
+    if context.get("contract_address"):
+        return str(context.get("contract_address")).strip()
+
     return ""
 
 
@@ -128,7 +171,11 @@ def generate_bridge_poc(contract_address: str, bounty_title: str = "") -> str:
     """
     Generates a Python/JSON-RPC PoC script that queries live Base mainnet state via Alchemy.
     The PoC performs REAL on-chain assertions (code exists, balance/storage checks) and
-    exits 0 ONLY when live contract state confirms vulnerability/invariant violation.
+    exits 0 ONLY on a demonstrated unauthorized state change. Read-only
+    observations (a zero storage slot, a balance) are never a pass
+    (fix #11 A-H3 — the slot-0-zero pass is deleted): this PoC reports
+    what it observed and exits 1 unless a future version demonstrates
+    an unauthorized state change.
     Exits 1 otherwise or if contract address is missing.
     """
     return f"""# Sandbox Bridge Exploit PoC — Live Chain Verification
@@ -217,8 +264,13 @@ def verify_bridge_vulnerability() -> bool:
         return False
     
     balance_wei = int(balance_hex, 16)
-    balance_eth = balance_wei / 1e18
-    print(f"[+] Live Contract ETH Balance: {{balance_eth:.6f}} ETH ({{balance_wei}} wei)")
+    # Integer wei only (fix #11 A-M10): the old `:.6f` ETH rendering
+    # guaranteed a decimal in the log, which the math gate then read as
+    # a non-integer wei amount and failed on every Bridge PoC. The
+    # balance is genuinely wei, so it is logged as an integer wei
+    # amount plus a structured RPC_VALUE line for the math gate.
+    print(f"[+] Live Contract ETH Balance: {{balance_wei}} wei")
+    print("RPC_VALUE " + json.dumps({{"method": "eth_getBalance", "kind": "wei", "value": balance_wei}}))
 
     # 3. Read Storage Slot 0 for Access Control / State Flags
     storage_slot_0 = json_rpc_call(rpc_url, "eth_getStorageAt", [TARGET_CONTRACT, "0x0", "latest"])
@@ -231,22 +283,14 @@ def verify_bridge_vulnerability() -> bool:
     # Invariant A: Contract MUST have deployed bytecode on Base
     assert code != "0x" and len(code) > 2, "Contract has no deployed bytecode"
 
-    # Invariant B: Verify observable bridge weakness (unlocked storage / unpaused state)
-    is_uninitialized_owner = (storage_slot_0 == "0x" + "0" * 64)
-
-    print(f"[*] Analysis: Uninitialized Owner Slot={{is_uninitialized_owner}}, Balance={{balance_wei}} wei")
-
-    # The PoC succeeds ONLY on a concrete on-chain signal: an
-    # uninitialized owner slot (storage slot 0 all zeros). The old code
-    # also passed whenever `balance_wei >= 0` — which is ALWAYS true —
-    # so every deployed contract "verified". That tautology is removed
-    # (fix #6). An uninitialized owner is a screening signal, not proof
-    # of exploitability; a pass still needs Fleet 1 + Blade review.
-    if is_uninitialized_owner:
-        print(f"[+] SUCCESS: Real bridge vulnerability signal verified on-chain for {{TARGET_CONTRACT}}!")
-        return True
-
-    print("[!] FAIL: Invariants held; no vulnerability observed.")
+    # No read-only pass condition exists (fix #11 A-H3): storage slot 0
+    # being all zeros — with no owner() check at all — is not a
+    # vulnerability. Any contract whose first storage slot happens to
+    # be zero would have passed. A pass requires a demonstrated
+    # unauthorized state change, which read-only RPC calls cannot show.
+    # Report the observation and exit 1.
+    print(f"[*] Analysis: StorageSlot0={{storage_slot_0}}, Balance={{balance_wei}} wei")
+    print("[!] FAIL: Invariants held; no unauthorized state change demonstrated.")
     return False
 
 
@@ -275,7 +319,18 @@ async def run(comms=None, context: dict = None) -> dict:
     
     # Extract real target contract address
     contract_address = extract_target_contract(payload)
-    
+
+    # No target, no PoC (fix #11 A-M11 — mirrors the Minter): the other
+    # specialists used to emit a full PoC + draft for an empty target.
+    if not contract_address:
+        print(f"[{AGENT_NAME}] ❌ No target contract address — cannot generate a PoC.")
+        return {
+            "agent_id": AGENT_ID,
+            "agent_name": AGENT_NAME,
+            "error": "No target contract/program address provided",
+            "timestamp": datetime.utcnow().isoformat(),
+        }
+
     # Validate address if present
     is_checksummed = validate_eip55_checksum(contract_address) if contract_address else False
     
@@ -291,13 +346,14 @@ async def run(comms=None, context: dict = None) -> dict:
     
     vulnerability_draft = (
         f"### Phase 3 Bridge Vulnerability Draft: {bounty_title}\n\n"
-        f"**Target Contract**: `{contract_address or 'Unspecified/Parsed from repo'}`\n"
+        f"**Target Contract**: `{contract_address}`\n"
         f"**Repository**: {repo_url}\n"
         f"**Category**: Multi-Chain Bridge / Cross-Chain Messaging\n\n"
         f"#### Vulnerability Analysis:\n"
         f"1. **EIP-55 Compliance**: Address checksum status = {is_checksummed}.\n"
         f"2. **On-chain observation**: Generated PoC directly queries Base mainnet RPC via Alchemy (`eth_getCode`, `eth_getBalance`, `eth_getStorageAt`) "
-        f"and passes ONLY on a concrete signal (uninitialized owner slot). No vulnerability is claimed here beyond what the PoC demonstrates."
+        f"and reports what it observes. Read-only observations are never a pass: no vulnerability is claimed here beyond what the PoC demonstrates, "
+        f"and a zero storage slot is not a vulnerability."
     )
     
     result = {
@@ -325,7 +381,8 @@ async def main():
     await comms.startup()
     
     context = {
-        "bounty": {"bounty_title": "Test Base Bridge Vulnerability"},
+        # TEST ONLY demo payload (fix #11 A-L7): not a real finding.
+        "bounty": {"bounty_title": "Test Base Bridge Vulnerability (TEST ONLY — not a real finding)"},
         "repo_url": "https://github.com/test/bridge",
         "vulnerability_type": "cross-chain_bridge",
         "target": {"contract_address": "0x4200000000000000000000000000000000000010"}

@@ -62,18 +62,64 @@ def _extract_draft_and_poc(payload: dict) -> tuple[str, str]:
 
 
 def _consensus_line(payload: dict) -> str:
-    """The Boss's REAL consensus, rendered as text. Raises if absent."""
+    """The Boss's REAL consensus, rendered as text. Raises if absent.
+
+    Fix #11 (A-M6/A-L1/A-L2/A-L9): no "unanimous" language — three
+    executions of one script are not agreement between parties — and
+    no default trial count of 3: the Boss's real count is required.
+    The verdict renders only when the Boss set a real one (run() sets
+    "APPROVED" on pass); a missing verdict is omitted, never UNKNOWN.
+    """
     boss = payload.get("boss", {}) or {}
     trials_passed = boss.get("trials_passed", payload.get("trials_passed"))
-    consensus_trials = boss.get("consensus_trials", payload.get("consensus_trials", 3))
-    unanimous = boss.get("unanimous_agreement", payload.get("unanimous_agreement"))
+    consensus_trials = boss.get("consensus_trials", payload.get("consensus_trials"))
+    if trials_passed is None or consensus_trials is None:
+        raise ValueError("Broadcaster requires the Boss's real trial counts; none was provided.")
+    deterministic = boss.get("deterministic", payload.get("deterministic"))
     verdict = boss.get("verdict", payload.get("verdict"))
-    if trials_passed is None or unanimous is None:
-        raise ValueError("Broadcaster requires the Boss's real consensus result; none was provided.")
-    return (
-        f"{trials_passed}/{consensus_trials} trials passed, "
-        f"unanimous: {'yes' if unanimous else 'no'}, verdict: {verdict or 'UNKNOWN'}"
-    )
+    parts = [f"{trials_passed}/{consensus_trials} trials passed"]
+    if deterministic is not None:
+        parts.append(f"deterministic: {'yes' if deterministic else 'no'}")
+    if verdict:
+        parts.append(f"verdict: {verdict}")
+    return ", ".join(parts)
+
+
+def _is_simulation(payload: dict) -> bool:
+    """True when this staging comes from the simulation path (fix #11
+    A-H1): the runner passes `simulation_only` explicitly; a
+    simulation PoC in the payload, or the source-analysis specialist
+    as the author, also identifies it."""
+    if payload.get("simulation_only") or payload.get("is_simulation"):
+        return True
+    if payload.get("simulation_poc"):
+        return True
+    specialist = payload.get("specialist") or {}
+    if isinstance(specialist, dict) and specialist.get("agent") == "B2 Source Analysis":
+        return True
+    return False
+
+
+def _remediation_text(payload: dict) -> str:
+    """Real specialist remediation text, or "" (fix #11 A-M14).
+
+    The old code printed "Refer to the specialist analysis for
+    detailed remediation steps." in every submission whether or not
+    any remediation existed. Now the section renders only from real
+    remediation text supplied by the specialist; otherwise it is
+    omitted entirely.
+    """
+    for key in ("remediation", "remediation_text", "mitigation"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    specialist = payload.get("specialist") or {}
+    if isinstance(specialist, dict):
+        for key in ("remediation", "remediation_text", "mitigation"):
+            value = specialist.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+    return ""
 
 
 def _finding_severity(payload: dict) -> str:
@@ -147,7 +193,11 @@ def format_platform_submission(payload: dict) -> str:
     as not established unless a real finding-level estimate was supplied.
     """
     title = payload.get("bounty_title", payload.get("title", "Security Vulnerability Report"))
-    bounty_id = payload.get("bounty_id", "UNKNOWN-ID")
+    # Fix #11 (A-L9): a missing bounty_id RAISES — no "UNKNOWN-ID"
+    # fallback, and no "EV-BUNDLE-<id>" bundle fallback below.
+    bounty_id = payload.get("bounty_id")
+    if not bounty_id or not str(bounty_id).strip():
+        raise ValueError("Broadcaster requires a real bounty_id; none was provided.")
     platform = payload.get("platform", "immunefi").lower()
     severity = _finding_severity(payload)
     severity_basis = payload.get("finding_severity_basis") or payload.get("severity_basis") or ""
@@ -156,9 +206,17 @@ def format_platform_submission(payload: dict) -> str:
     repo_url = payload.get("repo_url") or payload.get("platform_url") or ""
     if not repo_url:
         raise ValueError("Broadcaster requires a repo_url or platform_url; none was provided.")
+    simulation_only = _is_simulation(payload)
+    simulation_header = (
+        "**SIMULATION-ONLY — NOT ON-CHAIN VERIFIED**\n\n"
+        if simulation_only else ""
+    )
+    remediation = _remediation_text(payload)
 
     evidence = payload.get("evidence", {}) or {}
-    bundle_id = evidence.get("bundle_id", f"EV-BUNDLE-{bounty_id}")
+    bundle_id = evidence.get("bundle_id")
+    if not bundle_id or not str(bundle_id).strip():
+        raise ValueError("Broadcaster requires a real evidence bundle_id; none was provided.")
     evidence_hash = payload.get(
         "verified_hash",
         payload.get(
@@ -182,9 +240,15 @@ def format_platform_submission(payload: dict) -> str:
             f"\n**Finding Severity Basis:** `{severity_basis}`  "
             if severity_basis else ""
         )
+        # Remediation renders ONLY from real specialist remediation
+        # text (fix #11 A-M14); otherwise the section is omitted.
+        remediation_section = (
+            f"\n---\n\n## 4. Remediation\n{remediation}\n"
+            if remediation else ""
+        )
         return f"""# Bug Bounty Report: {title}
 
-**Target Protocol / Repository:** `{repo_url}`  
+{simulation_header}**Target Protocol / Repository:** `{repo_url}`  
 **Finding Severity:** `{severity}`  {severity_basis_line}
 **Program Maximum Payout:** `{program_max_line}`  
 **Estimated Payout (finding-level):** `{finding_payout_line}`  
@@ -207,23 +271,22 @@ def format_platform_submission(payload: dict) -> str:
 ---
 
 ## 3. Proof of Concept (PoC)
-The following PoC was executed 3 separate times in an isolated Watchdog sandbox with zero data leakage:
+The following PoC was executed 3 separate times in an isolated Watchdog sandbox:
 
 ````python
 {poc}
 ````
-
----
-
-## 4. Remediation
-Refer to the specialist analysis for detailed remediation steps.
-"""
+{remediation_section}"""
 
     # 2. Code4rena / Sherlock Format
     elif "code4rena" in platform or "sherlock" in platform:
+        mitigation_section = (
+            f"\n### Mitigation\n{remediation}\n"
+            if remediation else ""
+        )
         return f"""## {title}
 
-**Finding Severity:** {severity}  
+{simulation_header}**Finding Severity:** {severity}  
 **Program Maximum Payout:** {program_max_line}  
 **Estimated Payout (finding-level):** {finding_payout_line}  
 **Target:** {repo_url}
@@ -238,16 +301,13 @@ Refer to the specialist analysis for detailed remediation steps.
 
 ### Boss 3-Trial Consensus
 {consensus_line}
-
-### Mitigation
-Apply the recommended fixes as detailed in the specialist report.
-"""
+{mitigation_section}"""
 
     # 3. Default format
     else:
         return f"""# {title}
 
-**Platform:** {platform}  
+{simulation_header}**Platform:** {platform}  
 **Finding Severity:** {severity}  
 **Program Maximum Payout:** {program_max_line}  
 **Estimated Payout (finding-level):** {finding_payout_line}  
@@ -313,7 +373,9 @@ async def main():
     await comms.startup()
 
     context = {
-        "bounty_title": "Test Vulnerability",
+        # TEST ONLY demo payload (fix #11 A-L7): not a real finding.
+        "bounty_title": "Test Vulnerability (TEST ONLY — not a real finding)",
+        "bounty_id": "TEST-ONLY",
         "platform": "immunefi",
         "repo_url": "https://github.com/test/repo",
         # Finding-level severity + program ceiling (fix #10): no
@@ -322,8 +384,8 @@ async def main():
         "finding_severity_basis": "Test payload only — not a real finding.",
         "program_max_payout_usd": 15000.0,
         "estimated_payout": None,
-        "draft": "Critical vulnerability found",
-        "poc_code": "print('exploit')",
+        "draft": "Critical vulnerability found (TEST ONLY — not a real finding)",
+        "poc_code": "print('exploit')  # TEST ONLY — not a real finding",
     }
     result = await run(comms, context)
     print(f"  -> Submission formatted for {result.get('platform')}")

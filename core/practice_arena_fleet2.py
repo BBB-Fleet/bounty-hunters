@@ -2,8 +2,12 @@
 BBB Fleet 2 — Daily Practice & Real Bounty Pipeline Engine
 ==========================================================
 Handles daily practice repository assignments and real bounty intake evaluations.
-Generates structured PDF audit sheets with SHA-256 proof hashes to ~/Desktop/Practice Audits Fleet 2
-and stages records to Neon DB (`bbb_bounty_master_ledger`) under PENDING_FLEET1_REVIEW.
+Generates structured PDF audit sheets to ~/Desktop/Practice Audits Fleet 2
+and stages records to Neon DB (`bbb_bounty_master_ledger`) via
+BountyComms.save_to_handoff (fix #11, B-MED-1): practice rows are
+never PENDING_FLEET1_REVIEW — unevaluated rows stage as
+PRACTICE_UNEVALUATED, evaluated rows as PRACTICE_EVALUATED — and
+carry proof_hash NULL (a PDF file's hash is not evidence).
 
 Safety Guardrail: NO live platform submissions, NO wallet operations.
 """
@@ -12,14 +16,12 @@ import asyncio
 import hashlib
 import json
 import os
-import ssl
 import sys
 from datetime import datetime
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-import asyncpg
 from dotenv import load_dotenv
 from fpdf import FPDF
 from fpdf.enums import XPos, YPos
@@ -67,7 +69,9 @@ DEFAULT_PRACTICE_TARGET = {
     "category": "defi_vulnerability",
     "bounty_type": "defi_vulnerability",
     "vulnerability_types": ["Flash loan pool invariant balance check desynchronization", "Strict equality DOS"],
-    "ai_friendliness": 5,
+    # Fix #11, B-LOW-9: the old "ai_friendliness": 5 was off-scale
+    # (every other use is 0–1) and the key is deleted, not rescaled —
+    # practice targets are never ranked.
     "reward_info": "Practice Run ($0)",
     "scope": ["contracts/unstoppable/UnstoppableVault.sol"],
     "source_tier": "Practice Sandbox",
@@ -102,7 +106,7 @@ class Fleet2PracticePDF(FPDF):
         self.set_y(-15)
         self.set_font("helvetica", "I", 8)
         self.set_text_color(120, 120, 120)
-        self.cell(0, 10, f"BBB Fleet 2 Review Record | Staged for Fleet 1 Review | Page {self.page_no()}", align="C")
+        self.cell(0, 10, f"BBB Fleet 2 Review Record | Practice Audit - Not a Live Finding | Page {self.page_no()}", align="C")
 
 
 async def review_and_file_practice_submission(
@@ -179,7 +183,7 @@ async def review_and_file_practice_submission(
     # B2 Boss Feedback Section
     pdf.set_font("helvetica", "B", 11)
     pdf.set_text_color(180, 40, 40)
-    pdf.cell(0, 6, "B2 Boss Evaluation & Fleet 1 Staging Notes:", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
+    pdf.cell(0, 6, "B2 Boss Evaluation Notes:", new_x=XPos.LMARGIN, new_y=YPos.NEXT)
     pdf.set_font("helvetica", "", 8.5)
     pdf.set_text_color(20, 20, 20)
     pdf.multi_cell(0, 4.5, text=safe_latin(feedback.strip()))
@@ -190,48 +194,70 @@ async def review_and_file_practice_submission(
     pdf.output(pdf_path)
 
     with open(pdf_path, "rb") as f:
-        proof_hash = hashlib.sha256(f.read()).hexdigest()
+        # Fix #11, B-MED-1: this is the hash of the generated PDF
+        # FILE — it proves only that a file existed. It is never a
+        # proof_hash (there is no evidence here); the row stages with
+        # proof_hash NULL and the file hash under its honest name.
+        pdf_file_hash = hashlib.sha256(f.read()).hexdigest()
 
     print(f"[Fleet 2 Review Engine] 📄 Generated Audit Report: {pdf_path}")
-    print(f"[Fleet 2 Review Engine] 🛡️ Proof Hash (SHA-256): {proof_hash[:16]}...")
+    print(f"[Fleet 2 Review Engine] PDF file hash (SHA-256, not evidence): {pdf_file_hash[:16]}...")
 
-    # Log to Neon DB Master Ledger
+    # Log to Neon DB Master Ledger — through the save_to_handoff
+    # hash gate (fix #11, B-MED-1), never a direct asyncpg insert.
+    # Unevaluated rows stage as PRACTICE_UNEVALUATED, evaluated rows
+    # as PRACTICE_EVALUATED — never PENDING_FLEET1_REVIEW (that status
+    # means "evaluated, awaiting Fleet 1", which a practice audit is
+    # not). proof_hash is NULL: there is no evidence. The `evaluated`
+    # flag is stored in the payload.
+    status_val = "PRACTICE_EVALUATED" if evaluated else "PRACTICE_UNEVALUATED"
     if NEON_CONNECTION_STRING:
         try:
-            ssl_ctx = ssl.create_default_context()
-            clean_conn_str = NEON_CONNECTION_STRING.split("?")[0] if "?" in NEON_CONNECTION_STRING else NEON_CONNECTION_STRING
-            conn = await asyncpg.connect(clean_conn_str, ssl=ssl_ctx)
+            from core.bounty_comms import BountyComms
 
-            rev_id = f"REV-{target_id}-{datetime.now().strftime('%Y%m%d%H%M%S')}"
-            payload_json = json.dumps({
-                "agent_id": agent_id,
-                "agent_name": agent_name,
-                "target": target_repo,
-                "submission": agent_vulnerabilities_found[:1000],
-                "boss_feedback": feedback[:1000],
-                "proof_hash": proof_hash,
-                "pdf_path": pdf_path,
-                "live_submission": False,
-            })
-            await conn.execute("""
-                INSERT INTO bbb_bounty_master_ledger (
-                    review_id, source_fleet, record_type, bounty_platform, bounty_id, bounty_title,
-                    platform_url, repo_url, severity, vulnerability_type, estimated_payout,
-                    consensus_trials, status, fleet1_review_notes, proof_hash, payload, created_at
-                ) VALUES ($1, 'fleet2', 'AUDIT_RUN', 'practice_arena', $2, $3, $4, $5, 'AUDITED', $6, 0.0, 1, 'PENDING_FLEET1_REVIEW', $7, $8, $9, NOW())
-                ON CONFLICT (review_id) DO UPDATE SET
-                    payload = EXCLUDED.payload,
-                    -- Never overwrite a Fleet 1-side decision (fix #7).
-                    status = CASE
-                        WHEN bbb_bounty_master_ledger.status IN ('FLEET1_APPROVED', 'FLEET1_REJECTED', 'FLEET1_REVIEW_HOLD')
-                        THEN bbb_bounty_master_ledger.status
-                        ELSE 'PENDING_FLEET1_REVIEW'
-                    END,
-                    created_at = NOW()
-            """, rev_id, target_id, f"Audit: {repo_name}", repo_url, repo_url, category, feedback[:1000], proof_hash, payload_json)
-
-            await conn.close()
-            print(f"[Fleet 2 Review Engine] ✅ Staged audit record to `bbb_bounty_master_ledger`: {rev_id}")
+            comms = BountyComms(agent_id=10, agent_name="B2 Boss Practice")
+            await comms.startup()
+            try:
+                await comms.save_to_handoff({
+                    "review_id": f"REV-{target_id}-{datetime.now().strftime('%Y%m%d%H%M%S')}",
+                    "bounty_platform": "practice_arena",
+                    "bounty_id": target_id,
+                    "bounty_title": f"Audit: {repo_name}",
+                    "bounty_url": repo_url,
+                    "repo_url": repo_url,
+                    "severity": "AUDITED",
+                    "vulnerability_type": category,
+                    "estimated_payout": 0.0,
+                    "program_max_payout_usd": None,
+                    "consensus_trials": 0,
+                    "attempt_count": 1,
+                    "poc_code": None,
+                    "formatted_submission": None,
+                    "pipeline_standards": "BBB Fleet 2 Practice",
+                    "evidence_chain_hash": None,
+                    "sandbox_build_hash": None,
+                    "sandbox_destruction_hash": None,
+                    "verified_hash": None,
+                    "proof_hash": None,
+                    "status": status_val,
+                    "record_type": "AUDIT_RUN",
+                    "submission_payload": {
+                        "agent_id": agent_id,
+                        "agent_name": agent_name,
+                        "target": target_repo,
+                        "submission": agent_vulnerabilities_found[:1000],
+                        "boss_feedback": feedback[:1000],
+                        "evaluated": evaluated,
+                        "status": status_val,
+                        "pdf_file_hash": pdf_file_hash,
+                        "pdf_path": pdf_path,
+                        "live_submission": False,
+                    },
+                })
+            finally:
+                await comms.shutdown()
+            print(f"[Fleet 2 Review Engine] ✅ Staged audit record to "
+                  f"`bbb_bounty_master_ledger` ({status_val})")
         except Exception as e:
             print(f"[Fleet 2 Review Engine] Neon DB note: {e}")
 
@@ -241,7 +267,11 @@ async def review_and_file_practice_submission(
         "feedback": feedback,
         "evaluated": evaluated,
         "pdf_path": pdf_path,
-        "proof_hash": proof_hash,
+        # Fix #11, B-MED-1: no evidence, so no proof hash — the PDF
+        # file's hash rides under its honest name.
+        "proof_hash": None,
+        "pdf_file_hash": pdf_file_hash,
+        "status": status_val,
     }
 
 
@@ -276,7 +306,7 @@ async def main():
     # treated as a verified finding. The runner's practice cycle always
     # supplies real specialist output instead.
     sample_findings = (
-        "SAMPLE FINDINGS ONLY (not a real audit, no evidence attached): "
+        "TEST ONLY — SAMPLE FINDINGS ONLY (not a real audit, no evidence attached): "
         "hypothesized reentrancy in withdrawal logic — state _balances[msg.sender] "
         "updated after an external call. UNVERIFIED: no PoC, no on-chain signal."
     )
