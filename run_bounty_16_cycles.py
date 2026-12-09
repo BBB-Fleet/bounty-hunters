@@ -1,11 +1,13 @@
 """
-BBB Fleet 2: Bounty Hunters — Continuous-Loop Pipeline Runner
-=============================================================
+BBB Fleet 2: Bounty Hunters — Bounded-Run Pipeline Runner
+==========================================================
 Orchestrates full Fleet 2 pipeline (fix #11: the daily 17-cycle batch
-is replaced by a continuous loop — pull the next best fully-detailed
-live bounty, attempt it, retry up to 5 times on failure, then move
-on; one practice cycle per day at loop start; rows are written per
-attempt as it completes):
+was replaced by a continuous loop; Dec 9 2026: bounded runs — each
+GitHub Actions run does ONE pool pass and exits cleanly, instead of
+looping forever until GitHub's 6h job timeout kills it. The workflow
+schedules these runs; each run picks up where the last left off via
+the ledger-tracked 5-try cap, and rows are written per attempt as
+each completes):
 
 Phase 0: Practice cycle (real Damn Vulnerable DeFi target, real specialist run)
 Phase 1: Scanner (Agent 1)
@@ -75,6 +77,23 @@ TARGET_BOUNTY_URL = os.getenv("TARGET_BOUNTY_URL", "").strip()
 # then move on — NOT 3. Retries are tracked per bounty_id in the
 # ledger (attempt_count column) so the cap survives loop restarts.
 MAX_ATTEMPTS_PER_BOUNTY = 5
+# Dec 9 2026, bounded runs (Blade, 04:51 CST): each GitHub Actions run
+# does ONE pool pass and exits cleanly instead of looping until the
+# 6h job timeout kills it. The workflow schedules these hourly; a run
+# picks up where the last left off via the ledger-tracked 5-try cap.
+# FLEET2_MAX_POOLS=0 restores the old endless loop (local debugging
+# only). FLEET2_MAX_BOUNTIES_PER_RUN caps bounties attempted per run;
+# a bounty whose 5 attempts are already used is skipped WITHOUT
+# consuming a slot. The __main__ entrypoint wires these in; direct
+# callers of run_bounty_loop() keep the old defaults (None = no limit).
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        return default
+
+FLEET2_MAX_POOLS = _env_int("FLEET2_MAX_POOLS", 1)
+FLEET2_MAX_BOUNTIES_PER_RUN = _env_int("FLEET2_MAX_BOUNTIES_PER_RUN", 16)
 # Distinct ledger reason when the LLM cap is exhausted (fix #11 §2):
 # a cap-hit day is visibly a cap-hit day, not "N bounties denied".
 LLM_CAP_EXHAUSTED = "LLM_CAP_EXHAUSTED"
@@ -885,15 +904,22 @@ async def _attempt_with_retries(comms, bounty: dict, attempts: dict,
                                 process_fn) -> dict:
     """Attempt one bounty up to MAX_ATTEMPTS_PER_BOUNTY times in total
     (ledger count + in-memory count), then move on. Returns the last
-    attempt's outcome dict. A cap_exhausted outcome stops retrying
-    immediately — the caller stops the whole loop, it is not retried.
+    attempt's outcome dict, plus "attempt_ran": True when at least one
+    attempt actually ran in this call. It is False when the ledger
+    already held all 5 attempts — the caller must NOT count that
+    bounty against a run's bounty budget (Dec 9 2026, bounded runs:
+    an exhausted bounty is skipped, not spent). A cap_exhausted
+    outcome stops retrying immediately — the caller stops the whole
+    loop, it is not retried.
     """
     bounty_id = bounty.get("bounty_id") or "UNKNOWN"
     prior = await _ledger_attempt_count(comms, bounty_id)
     attempts[bounty_id] = max(attempts.get(bounty_id, 0), prior)
     last = {"outcome": "denied", "reason": "no attempt ran",
             "bounty_id": bounty_id, "attempt_count": attempts[bounty_id]}
+    ran = False
     while attempts[bounty_id] < MAX_ATTEMPTS_PER_BOUNTY:
+        ran = True
         attempts[bounty_id] += 1
         n = attempts[bounty_id]
         print(f"[PIPELINE] Attempt {n}/{MAX_ATTEMPTS_PER_BOUNTY} for {bounty_id}")
@@ -916,30 +942,66 @@ async def _attempt_with_retries(comms, bounty: dict, attempts: dict,
             last = {"outcome": "denied", "reason": "no outcome returned",
                     "bounty_id": bounty_id, "attempt_count": n}
         if last.get("outcome") in ("approved", "cap_exhausted"):
+            last = dict(last)
+            last["attempt_ran"] = True
             return last
     print(f"[PIPELINE] {bounty_id}: {MAX_ATTEMPTS_PER_BOUNTY} attempts used — moving on.")
+    last = dict(last)
+    last["attempt_ran"] = ran
     return last
 
 
-async def run_bounty_loop(comms=None, scanner_fn=None, process_fn=None,
-                          sleep_fn=None, max_pools=None):
-    """Continuous Fleet 2 loop (fix #11, item 13 — replaces the daily
-    17-cycle batch). Runs forever (the GitHub workflow is long-running):
+async def _has_practice_row_today(comms) -> bool:
+    """True when an AUDIT_RUN practice row already exists for today
+    (UTC) — the bounded-run guard (Dec 9 2026): hourly runs must not
+    stage 24 practice rows a day. Comms objects without the method
+    (older fakes) report False, so the practice cycle still runs. A
+    lookup failure also reports False (fail-open: a duplicate practice
+    row is harmless; skipping practice on a failed lookup is not)."""
+    fn = getattr(comms, "has_practice_row_today", None)
+    if fn is None:
+        return False
+    try:
+        return bool(await fn())
+    except Exception as e:
+        print(f"[PIPELINE] ⚠️ Practice-row lookup failed: {e}")
+        return False
 
-    - one practice cycle per day, at loop start and again on UTC day
-      rollover if the loop runs past midnight;
+
+async def run_bounty_loop(comms=None, scanner_fn=None, process_fn=None,
+                          sleep_fn=None, max_pools=None,
+                          max_bounties_per_run=None):
+    """Fleet 2 loop (fix #11, item 13 — replaced the daily 17-cycle
+    batch; Dec 9 2026 — bounded runs replace the endless loop).
+
+    Bounded mode (what the GitHub workflow runs): `max_pools` pools,
+    at most `max_bounties_per_run` bounties attempted, then the run
+    exits cleanly. The __main__ entrypoint wires the env vars in
+    (FLEET2_MAX_POOLS default 1, FLEET2_MAX_BOUNTIES_PER_RUN default
+    16). A bounty whose 5 ledger attempts are already used is skipped
+    WITHOUT consuming a run slot. On LLM cap exhaustion a bounded run
+    ENDS immediately — the next scheduled run retries — instead of
+    sleeping until the next UTC day.
+
+    Unbounded mode (local debugging only): `max_pools=0` restores the
+    old endless loop, and `max_bounties_per_run=None` (the default for
+    direct callers) means no per-run bounty budget, so existing callers
+    without that parameter stay uncapped. In unbounded mode a cap-hit
+    loop still sleeps until the next UTC day, as before.
+
+    Per pool:
+    - one practice cycle per UTC day, at loop start and again on day
+      rollover — SKIPPED when a practice row already exists for today
+      (ledger guard), so hourly runs stage at most one practice row
+      a day;
     - scrape a ranked pool, attempt each fully-detailed bounty in
       order (thin listings are logged as skipped, never staged);
     - each bounty gets up to 5 attempts total (ledger-tracked), then
       the loop moves on; rows are written per attempt as it completes;
-    - on LLM cap exhaustion the loop stages the attempt with reason
-      LLM_CAP_EXHAUSTED and sleeps until the next UTC day — no
-      retries past the cap, no evasion, no endpoint switching;
     - manual-hunt mode (TARGET_BOUNTY_URL) attempts exactly that one
       program (up to 5 times) and then exits; single-platform mode
       (TARGET_PLATFORM) still bypasses selection in the scanner.
 
-    `max_pools` is test-only: stop after that many scrape pools.
     `sleep_fn` defaults to asyncio.sleep (tests inject a no-op).
     """
     scanner_fn = scanner_fn or run_b2_scanner
@@ -950,16 +1012,29 @@ async def run_bounty_loop(comms=None, scanner_fn=None, process_fn=None,
         comms = BountyComms(agent_id=99, agent_name="Fleet2 Pipeline")
         await comms.startup()
 
+    # Bounded when a positive pool limit is set; 0 (or None from a
+    # direct caller) means the old endless loop.
+    bounded = max_pools is not None and max_pools > 0
+    capped_bounties = (max_bounties_per_run is not None
+                       and max_bounties_per_run > 0)
+
     attempts: dict = {}
     last_practice_date = None
     pools_done = 0
+    attempted_this_run = 0
     try:
         while True:
             today = _utc_today()
             if last_practice_date != today:
                 # One practice cycle per day, at loop start and on
-                # UTC day rollover. Guarded — never blocks bounties.
-                await run_practice_cycle(comms)
+                # UTC day rollover — unless a practice row already
+                # exists for today (ledger guard, Dec 9 2026).
+                # Guarded either way — never blocks bounties.
+                if await _has_practice_row_today(comms):
+                    print(f"[PIPELINE] Practice row already exists for "
+                          f"{today} — skipping practice cycle.")
+                else:
+                    await run_practice_cycle(comms)
                 last_practice_date = _utc_today()
 
             if TARGET_BOUNTY_URL:
@@ -979,7 +1054,7 @@ async def run_bounty_loop(comms=None, scanner_fn=None, process_fn=None,
             if not bounties:
                 print("[PIPELINE] No bounties discovered; idling before re-scanning.")
                 _append_step_summary("Fleet 2: no bounties discovered; idling.")
-                if max_pools is not None and pools_done >= max_pools:
+                if bounded and pools_done >= max_pools:
                     return
                 await sleep_fn(LOOP_IDLE_SLEEP_SECONDS)
                 continue
@@ -995,17 +1070,34 @@ async def run_bounty_loop(comms=None, scanner_fn=None, process_fn=None,
                           f"missing; completeness "
                           f"{bounty.get('detail_completeness', 0.0):.2f}) — not attempted.")
                     continue
-                attempted_any = True
+                if capped_bounties and attempted_this_run >= max_bounties_per_run:
+                    print(f"[PIPELINE] Run bounty budget reached "
+                          f"({max_bounties_per_run}) — ending run.")
+                    _append_step_summary(
+                        f"Fleet 2: run bounty budget reached "
+                        f"({max_bounties_per_run} bounties) — ending run.")
+                    return
                 result = await _attempt_with_retries(comms, bounty, attempts, process_fn)
+                if result.get("attempt_ran"):
+                    attempted_this_run += 1
+                    attempted_any = True
                 if result.get("outcome") == "cap_exhausted":
                     cap_hit = True
                     break
 
-            # Cap exhaustion is checked BEFORE the test-only max_pools
-            # exit: a cap-hit loop must sleep until the next UTC day
-            # even when max_pools is set, or the cap sleep is untestable
-            # and — worse — a future caller could skip it.
             if cap_hit:
+                if bounded:
+                    # Bounded run: end immediately — the next scheduled
+                    # run retries. Sleeping until midnight here would
+                    # hold the GitHub job open for hours doing nothing.
+                    print(f"[PIPELINE] {LLM_CAP_EXHAUSTED}: ending bounded "
+                          f"run immediately; next scheduled run retries.")
+                    _append_step_summary(
+                        f"Fleet 2: {LLM_CAP_EXHAUSTED} — ending run; "
+                        f"next scheduled run retries.")
+                    return
+                # Unbounded loop: sleep until the next UTC day, as
+                # before — no retries past the cap, no evasion.
                 wait = await _seconds_until_next_utc_day()
                 print(f"[PIPELINE] {LLM_CAP_EXHAUSTED}: stopping new attempts; "
                       f"sleeping {wait / 3600:.1f}h until the next UTC day.")
@@ -1013,7 +1105,7 @@ async def run_bounty_loop(comms=None, scanner_fn=None, process_fn=None,
                     f"Fleet 2: {LLM_CAP_EXHAUSTED} — sleeping until the next UTC day.")
                 await sleep_fn(wait)
                 continue
-            if max_pools is not None and pools_done >= max_pools:
+            if bounded and pools_done >= max_pools:
                 return
             if not attempted_any:
                 await sleep_fn(LOOP_IDLE_SLEEP_SECONDS)
@@ -1025,7 +1117,7 @@ async def run_bounty_loop(comms=None, scanner_fn=None, process_fn=None,
 
 
 # Backwards-compatible name: the old daily-batch entrypoint now runs
-# the continuous loop.
+# the bounded loop (one pool per run, via the env defaults below).
 async def run_bounty_cycles(*args, **kwargs):
     """Alias for run_bounty_loop (the 17-cycle batch is gone)."""
     return await run_bounty_loop(*args, **kwargs)
@@ -1033,5 +1125,9 @@ async def run_bounty_cycles(*args, **kwargs):
 
 if __name__ == "__main__":
     # Same entrypoint as before: `python run_bounty_16_cycles.py`
-    # now starts the continuous loop.
-    asyncio.run(run_bounty_loop())
+    # now starts ONE bounded run (FLEET2_MAX_POOLS pools, up to
+    # FLEET2_MAX_BOUNTIES_PER_RUN bounties) and exits cleanly.
+    # FLEET2_MAX_POOLS=0 restores the old endless loop, for local
+    # debugging only.
+    asyncio.run(run_bounty_loop(max_pools=FLEET2_MAX_POOLS,
+                                max_bounties_per_run=FLEET2_MAX_BOUNTIES_PER_RUN))

@@ -364,6 +364,31 @@ class AgentComms:
         print(f"[{self.agent_name}] 🔔 Notification queued for {review_id}: {message}")
         return {"review_id": review_id, "message": message, "channel": "neon"}
 
+    async def has_practice_row_today(self) -> bool:
+        """True when a practice (AUDIT_RUN) row was already staged
+        today (UTC) — the bounded-run guard (Dec 9 2026): hourly runs
+        must not stage 24 practice rows a day. One practice row per
+        UTC day, ever. Returns False on lookup failure (fail-open: a
+        duplicate practice row is harmless; skipping practice on a
+        failed lookup is not).
+
+        Note: `created_at` is a plain TIMESTAMP and Neon stores
+        NOW() in UTC, so the bound is a naive UTC midnight.
+        """
+        try:
+            midnight = datetime.now(timezone.utc).replace(
+                hour=0, minute=0, second=0, microsecond=0)
+            row = await self._pg_fetchrow(
+                "SELECT 1 AS one FROM bbb_bounty_master_ledger "
+                "WHERE record_type = 'AUDIT_RUN' AND created_at >= $1 "
+                "LIMIT 1",
+                midnight.replace(tzinfo=None),
+            )
+            return row is not None
+        except Exception as e:
+            print(f"[{self.agent_name}] ⚠️ has_practice_row_today failed: {e}")
+            return False
+
     async def get_attempt_count(self, bounty_id: str) -> int:
         """Highest attempt_count recorded for `bounty_id` (fix #11, item 13).
 
