@@ -49,7 +49,13 @@ MAX_EXCERPT_FILES = 4
 MAX_EXCERPT_BYTES_PER_FILE = 2048
 MAX_EXCERPT_TOTAL_BYTES = 8 * 1024
 MAX_RULES_CHARS = 2000
-ANALYSIS_MAX_TOKENS = 1200
+# Dec 9 2026: was 1200. Sky try1/try2 (run #387) were denied because
+# the model must also write a full simulation_poc script inside the
+# JSON when on-chain execution is unavailable — that does not fit in
+# 1200 output tokens, so the response was cut off mid-script and
+# unparseable. A truncated response wastes 100% of its tokens, so
+# give it room: 4000 covers the script plus the other fields.
+ANALYSIS_MAX_TOKENS = 4000
 ANALYSIS_TEMPERATURE = 0.2
 
 # Chains the Watchdog sandbox can actually reach (its Alchemy allowlist).
@@ -189,16 +195,57 @@ def _build_prompt(target: dict, bounty: dict) -> str:
     return "\n\n".join(parts)
 
 
+def _extract_json_object(text: str) -> Optional[str]:
+    """Return the first balanced {...} object in `text`, or None.
+
+    The model is told to return STRICT JSON, but it sometimes wraps
+    the object in prose or a fence. Scanning for the first '{' and
+    matching braces — string-aware, so braces inside string values
+    don't count — recovers the object without accepting trailing
+    garbage as JSON. A response cut off mid-object (unbalanced) still
+    returns None and fails closed, as before.
+    """
+    start = text.find("{")
+    if start < 0:
+        return None
+    depth = 0
+    in_string = False
+    escaped = False
+    for i in range(start, len(text)):
+        ch = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            continue
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start:i + 1]
+    return None
+
+
 def _parse_analysis_json(text: str) -> Optional[dict]:
-    """Parse the LLM's JSON, tolerating a markdown fence around it."""
+    """Parse the LLM's JSON, tolerating prose or a markdown fence
+    around it. Returns None when no balanced object parses."""
     if not isinstance(text, str) or not text.strip():
         return None
     cleaned = text.strip()
     if cleaned.startswith("```"):
         cleaned = re.sub(r"^```[a-zA-Z]*\n?", "", cleaned)
         cleaned = re.sub(r"\n?```$", "", cleaned).strip()
+    candidate = _extract_json_object(cleaned)
+    if candidate is None:
+        return None
     try:
-        parsed = json.loads(cleaned)
+        parsed = json.loads(candidate)
     except (json.JSONDecodeError, ValueError):
         return None
     return parsed if isinstance(parsed, dict) else None
@@ -532,7 +579,12 @@ async def analyze_source(
 
     parsed = _parse_analysis_json(raw)
     if parsed is None:
-        return _not_grounded("LLM response was not parseable JSON")
+        # Keep a truncated copy of what the model actually returned:
+        # run #387's try1/try2 failures were diagnosable only from the
+        # denial string because the raw response was stored nowhere.
+        result = _not_grounded("LLM response was not parseable JSON")
+        result["llm_raw_snippet"] = str(raw)[:500]
+        return result
 
     notes: List[str] = []
     result = _not_grounded("unvalidated")

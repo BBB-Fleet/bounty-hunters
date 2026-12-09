@@ -68,7 +68,15 @@ async def query_llm(prompt: str, system_prompt: str = '', temperature: float = 0
             async with aiohttp.ClientSession() as session:
                 async with session.post(url, headers=headers, json=payload, timeout=60) as resp:
                     if resp.status == 429:
-                        await asyncio.sleep(2 ** attempt)
+                        # Groq's per-minute token budget is the usual
+                        # trip (Dec 9: a practice cycle plus three Sky
+                        # analyses in ~20s exhausted it). A 1-4s backoff
+                        # cannot clear a per-minute window, so sleep a
+                        # full minute on the first 429; later 429s keep
+                        # the short backoff — if the budget is daily,
+                        # no wait helps and the caller fails closed.
+                        wait = 60.0 if attempt == 0 else 2 ** attempt
+                        await asyncio.sleep(wait)
                         continue
                     resp.raise_for_status()
                     data = await resp.json()
