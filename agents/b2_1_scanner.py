@@ -46,6 +46,11 @@ from urllib.parse import urljoin
 import aiohttp
 
 from core.bounty_shared_config import MASTER_BUG_BOUNTY_SOURCES
+# Run #385 fix (Dec 8, 2026): _fetch_immunefi calls _extract_addresses,
+# which lives in core/target_intake.py — without this import every
+# Immunefi fetch raised NameError and returned [], starving the loop of
+# its only repo+payout source.
+from core.target_intake import _extract_addresses
 
 AGENT_ID = 1
 AGENT_NAME = "B2 Scanner"
@@ -765,14 +770,18 @@ async def run(comms=None, context=None):
     _log(f"run: discovered {len(bounties)} open bounties")
     if comms is not None:
         try:
-            await comms.save_pipeline_log({
-                "agent_id": AGENT_ID,
-                "agent": AGENT_NAME,
-                "stage": "scan",
-                "bounties_found": len(bounties),
-                "bounties": bounties,
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-            })
+            # Run #385 fix (Dec 8, 2026): save_pipeline_log takes
+            # (phase, message) — the old dict call raised TypeError,
+            # swallowed by the except below, so no scan row ever
+            # landed in Neon. The bounties ride in the message as JSON.
+            await comms.save_pipeline_log(
+                "scan",
+                json.dumps({
+                    "bounties_found": len(bounties),
+                    "bounties": bounties,
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }),
+            )
         except Exception as e:
             _log(f"save_pipeline_log failed ({type(e).__name__}: {e}) — continuing")
     return bounties
