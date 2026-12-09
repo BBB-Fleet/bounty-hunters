@@ -1,44 +1,41 @@
-# Deploy BBB Fleet 2 Sovereign Pipeline — CONTINUOUS LOOP (Fix #11)
+# Deploy BBB Fleet 2 Sovereign Pipeline — BOUNDED RUNS (Dec 9 2026)
 #
-# STAGED FILE — paste into .github/workflows/deploy-v3.yml in the GitHub
-# web UI (the GitHub App cannot push workflow files). DO NOT run this
-# before the Dec 8, 06:00 UTC daily-batch run: that run is the LAST
-# daily-batch run (current main, Fix #9 + P0-4) and the first live test
-# of Fix #9. The continuous loop starts only after Blade pastes this file.
+# Each GitHub Actions run does ONE pool pass (up to 16 bounties) and
+# exits cleanly. Runs are scheduled hourly; each run picks up where the
+# last left off via the ledger-tracked 5-try cap. One practice cycle
+# per UTC day, guarded in code (has_practice_row_today).
 #
-# What changed vs the daily-batch workflow (fix #11):
-# - NO cron schedule. The loop runs continuously, all day: it pulls the
-#   next best fully-detailed live bounty, attempts it, retries up to 5
-#   times on failure, then moves on. One practice cycle per day, at loop
-#   start (handled by the loop code, not this file) and again on UTC day
-#   rollover. Rows land in Neon per attempt as each completes, so Fleet 1
-#   reviews them through the day. There is no daily cycle cap.
-# - NO 300-minute timeout. A continuous loop runs all day; the job must
-#   not be killed mid-loop. (GitHub's own maximum job runtime still
-#   applies; if the job ever ends, re-run it from workflow_dispatch and
-#   the loop resumes — the per-bounty attempt ledger in Neon means no
-#   bounty is retried past its 5 tries.)
-# - Same entrypoint: `python run_bounty_16_cycles.py` (that file is now
-#   the loop). Same env/secrets — every value is a ${{ secrets.* }}
-#   reference; no literal secret values anywhere in this file.
+# What changed vs the Fix #11 continuous loop:
+# - Cron schedule back: hourly at the top of the hour (0 * * * *).
+#   The continuous loop had no schedule and only ran on manual dispatch;
+#   GitHub's 6h job timeout and the cap sleep meant it ran once or
+#   twice a day at most.
+# - timeout-minutes: 300. A bounded run should finish in well under
+#   that; the timeout is a safety net, not the run's lifespan.
+# - Concurrency guard: group fleet2-pipeline, cancel-in-progress false,
+#   so a slow run is never killed by the next hour's run — the next
+#   run waits its turn.
+# - Env: FLEET2_MAX_POOLS=1, FLEET2_MAX_BOUNTIES_PER_RUN=16 (the
+#   bounded-run defaults from run_bounty_16_cycles.py, made explicit).
 # - workflow_dispatch kept, for manual starts/restarts.
 # - The fleet NEVER submits to a platform; Blade reviews and submits by
-#   hand. On LLM cap exhaustion (Groq 429 / daily budget spent) the loop
-#   stages the attempt as LLM_CAP_EXHAUSTED and sleeps until the next
-#   UTC day — no retries past the cap, no evasion.
+#   hand. On LLM cap exhaustion a bounded run ENDS immediately — the
+#   next scheduled run retries — instead of sleeping until midnight.
 name: Deploy BBB Fleet 2 Sovereign Pipeline
 
 on:
-  # No schedule: the continuous loop replaces the daily 06:00 UTC batch.
-  # The Dec 8, 06:00 UTC run is the last daily-batch run; this loop
-  # starts only after this file is pasted in the web UI.
+  schedule:
+    - cron: '0 * * * *' # Hourly, top of the hour (UTC)
   workflow_dispatch: # Allows manual execution from GitHub UI
+
+concurrency:
+  group: fleet2-pipeline
+  cancel-in-progress: false
 
 jobs:
   run-pipeline:
     runs-on: ubuntu-latest
-    # No timeout-minutes: a continuous loop runs all day. (GitHub's
-    # maximum job runtime is the only remaining ceiling.)
+    timeout-minutes: 300
 
     steps:
       - name: Checkout Sovereign Repository
@@ -53,7 +50,7 @@ jobs:
       - name: Install Dependencies
         run: pip install -r requirements.txt
 
-      - name: Execute Sovereign Continuous Bounty Loop
+      - name: Execute Sovereign Bounded Bounty Run
         env:
           PYTHONPATH: .
           TARGET_PLATFORM: 'all'
@@ -62,5 +59,7 @@ jobs:
           ALCHEMY_API_KEY: ${{ secrets.ALCHEMY_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVIDENCE_SIGNING_KEY: ${{ secrets.EVIDENCE_SIGNING_KEY }}
+          FLEET2_MAX_POOLS: '1'
+          FLEET2_MAX_BOUNTIES_PER_RUN: '16'
         run: |
           python run_bounty_16_cycles.py
