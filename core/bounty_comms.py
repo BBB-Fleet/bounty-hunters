@@ -140,6 +140,8 @@ class AgentComms:
                 consensus_trials INT DEFAULT 0,
                 attempt_count INT DEFAULT 0,
                 poc_code TEXT,
+                trial_results JSONB,
+                source_analysis JSONB,
                 formatted_submission TEXT,
                 pipeline_standards TEXT,
                 evidence_chain_hash TEXT,
@@ -169,6 +171,18 @@ class AgentComms:
         await self._pg_execute("""
             ALTER TABLE bbb_bounty_master_ledger
             ADD COLUMN IF NOT EXISTS attempt_count INT DEFAULT 0;
+        """)
+        # Fix #12: structured per-trial results + the source analysis
+        # (including a failed analysis) are first-class columns, not
+        # buried in payload - denied attempts carry them too. ALTERs
+        # are for ledgers created before these columns existed.
+        await self._pg_execute("""
+            ALTER TABLE bbb_bounty_master_ledger
+            ADD COLUMN IF NOT EXISTS trial_results JSONB;
+        """)
+        await self._pg_execute("""
+            ALTER TABLE bbb_bounty_master_ledger
+            ADD COLUMN IF NOT EXISTS source_analysis JSONB;
         """)
         await self._pg_execute("""
             CREATE TABLE IF NOT EXISTS bbb_daily_summaries (
@@ -231,6 +245,14 @@ class AgentComms:
         with a NULL/placeholder hash and the Fleet 1 bridge then had
         nothing to verify against. FLEET2_DENIED rows (auditable
         denials the bridge ignores) need no hash.
+
+        Fix #12: every REAL_RUN attempt row MUST carry a non-empty
+        poc_code (the real PoC, or the runner's honest no-PoC
+        artifact) - an empty-PoC attempt row is refused here,
+        fail-closed. Practice AUDIT_RUN rows are exempt so the daily
+        practice cycle is never blocked by this gate.
+        trial_results / source_analysis are stored in their own JSONB
+        columns, read from the submission keys or its payload.
         """
         rev_id = submission.get('review_id') or f"REV-B2-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
         if rev_id.startswith("SUB-"):
@@ -274,6 +296,32 @@ class AgentComms:
             or submission.get('verified_consensus_hash')
         )
 
+        payload_obj = submission.get('submission_payload')
+        if not isinstance(payload_obj, dict):
+            payload_obj = {}
+        poc_val = submission.get('poc_code')
+        if rec_type == 'REAL_RUN' and not (poc_val and str(poc_val).strip()):
+            raise ValueError(
+                f"Refusing handoff for {rev_id}: REAL_RUN attempt rows "
+                f"must carry a non-empty poc_code (fix #12 - every "
+                f"attempt stores a PoC, or an honest artifact "
+                f"explaining why none was produced); got "
+                f"poc_code={poc_val!r}."
+            )
+        trial_results_val = submission.get('trial_results')
+        if trial_results_val is None:
+            trial_results_val = payload_obj.get('trial_results')
+        source_analysis_val = submission.get('source_analysis')
+        if source_analysis_val is None:
+            source_analysis_val = (payload_obj.get('source_analysis')
+                                   or payload_obj.get('analysis'))
+        trial_results_json = (trial_results_val if isinstance(trial_results_val, str)
+                              else json.dumps(trial_results_val)
+                              if trial_results_val is not None else None)
+        source_analysis_json = (source_analysis_val if isinstance(source_analysis_val, str)
+                                else json.dumps(source_analysis_val)
+                                if source_analysis_val is not None else None)
+
         if status_val == 'PENDING_FLEET1_REVIEW' and not (
             _is_real_hash(proof_hash_val) or _is_real_hash(verified_hash_val)
         ):
@@ -290,14 +338,15 @@ class AgentComms:
                 program_max_payout_usd,
                 consensus_trials, attempt_count, poc_code, formatted_submission, pipeline_standards,
                 evidence_chain_hash, sandbox_build_hash, sandbox_destruction_hash,
-                verified_hash, proof_hash, status, payload, created_at
+                verified_hash, proof_hash, status, payload,
+                trial_results, source_analysis, created_at
             ) VALUES (
                 $1, 'fleet2', $2, $3, $4, $5,
                 $6, $7, $8, $9, $10,
                 $11,
                 $12, $13, $14, $15,
                 $16, $17, $18,
-                $19, $20, $21, $22, $23, NOW()
+                $19, $20, $21, $22, $23, $24, $25, NOW()
             )
             ON CONFLICT (review_id) DO UPDATE SET
                 payload = EXCLUDED.payload,
@@ -306,6 +355,11 @@ class AgentComms:
                 program_max_payout_usd = EXCLUDED.program_max_payout_usd,
                 estimated_payout = EXCLUDED.estimated_payout,
                 attempt_count = EXCLUDED.attempt_count,
+                poc_code = EXCLUDED.poc_code,
+                trial_results = EXCLUDED.trial_results,
+                source_analysis = EXCLUDED.source_analysis,
+                consensus_trials = EXCLUDED.consensus_trials,
+                formatted_submission = EXCLUDED.formatted_submission,
                 -- Never overwrite a Fleet 1-side decision (fix #7): a
                 -- re-stage must not reset APPROVED/REJECTED/HOLD back
                 -- to PENDING — and must not resurrect a FLEET2_DENIED
@@ -328,7 +382,8 @@ class AgentComms:
              submission.get('pipeline_standards'), submission.get('evidence_chain_hash'),
              submission.get('sandbox_build_hash'), submission.get('sandbox_destruction_hash'),
              verified_hash_val, proof_hash_val,
-             status_val, payload_meta)
+             status_val, payload_meta,
+             trial_results_json, source_analysis_json)
 
         proof_display = (proof_hash_val or verified_hash_val or "none")[:16]
         print(f"[{self.agent_name}] ✅ Successfully committed {rev_id} with Proof Hash: {proof_display}...")

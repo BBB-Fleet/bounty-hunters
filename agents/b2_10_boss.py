@@ -103,72 +103,68 @@ def inspect_poc_compliance(poc_code: str) -> tuple:
     return True, "Compliant"
 
 def evaluate_consensus(payload: dict) -> dict:
+    """Same strict gate as run(): real structured trials + compliance.
+    (The old version skipped determinism/structured-field checks.)"""
     if "triple_run_results" not in payload:
-        return {"consensus_passed": False, "error": "Missing triple_run_results from Watchdog"}
-
-    triple_run_results = payload["triple_run_results"]
-    if len(triple_run_results) != 3:
-        return {"consensus_passed": False, "error": f"Expected 3 trials, got {len(triple_run_results)}"}
-
-    all_passed = all(run.get("exit_code") == 0 and run.get("agreed", False) for run in triple_run_results)
-    if not all_passed:
-        return {"consensus_passed": False, "error": "PoC execution failed during triple-run consensus"}
-
-    poc_code = payload.get("poc_code", "")
-    is_compliant, compliance_reason = inspect_poc_compliance(poc_code)
+        return {"consensus_passed": False, "verdict": "DENIED",
+                "error": "Missing triple_run_results from Watchdog"}
+    consensus = validate_triple_run_consensus(payload["triple_run_results"])
+    if not consensus["consensus_passed"]:
+        return {**consensus, "verdict": "DENIED"}
+    is_compliant, compliance_reason = inspect_poc_compliance(payload.get("poc_code", ""))
     if not is_compliant:
-        return {"consensus_passed": False, "error": compliance_reason}
+        return {"consensus_passed": False, "verdict": "DENIED", "error": compliance_reason}
+    return {**consensus, "trials": 3, "verdict": "APPROVED"}
 
-    verified_hash = hashlib.sha256(json.dumps(triple_run_results, sort_keys=True).encode()).hexdigest()
-
-    return {
-        "consensus_passed": True,
-        "trials": 3,
-        "verified_consensus_hash": verified_hash,
-        "verified_hash": verified_hash,
-        "verdict": "APPROVED"
-    }
 
 def validate_triple_run_consensus(run_results: list) -> dict:
-    """Evaluates 3 separate trial runs for strict consensus and determinism."""
-    if len(run_results) != 3:
-        return {"consensus_passed": False, "error": f"Expected 3 trials, received {len(run_results)}"}
+    """3 real, structured, deterministic trial passes — nothing more.
 
+    Identical stdout alone is NOT agreement between independent parties
+    and is never labelled as such (fix #12): each trial must be a dict
+    with exit_code 0, non-empty stdout, stderr present, and
+    passed/agreed both True (the Watchdog's exit-0 flags). Missing or
+    inconsistent fields fail closed.
+    """
+    if not isinstance(run_results, list) or len(run_results) != 3:
+        n = len(run_results) if isinstance(run_results, list) else 0
+        return {"consensus_passed": False, "trials_executed": n, "trials_passed": 0,
+                "error": f"Expected 3 trials, received {n}"}
+    trials_passed = 0
     for idx, r in enumerate(run_results, 1):
-        if r.get("exit_code") != 0:
-            print(f"[{AGENT_NAME}] ❌ Trial {idx} FAILED with exit code {r.get('exit_code')}. Consensus broken.")
-            return {"consensus_passed": False, "error": f"Trial {idx} failed execution check."}
-
-        # Fix #11 (A-M6): a trial dict missing "agreed" FAILS — the old
-        # default was True, so a missing flag passed by default.
-        if not r.get("agreed", False):
-            print(f"[{AGENT_NAME}] ❌ Trial {idx} FAILED: trial did not exit 0 as agreed. Moving on.")
-            return {"consensus_passed": False, "error": f"Trial {idx} failed the trial check."}
-
-    stdouts = [str(r.get("stdout", "")) for r in run_results]
+        if not isinstance(r, dict):
+            return {"consensus_passed": False, "trials_executed": 3,
+                    "trials_passed": trials_passed,
+                    "error": f"Trial {idx} is not a structured result dict."}
+        structured = (isinstance(r.get("exit_code"), int)
+                      and isinstance(r.get("stdout"), str) and bool(r["stdout"].strip())
+                      and isinstance(r.get("stderr"), str)
+                      and r.get("passed") is True and r.get("agreed") is True)
+        if r.get("exit_code") != 0 or not structured:
+            print(f"[{AGENT_NAME}] ❌ Trial {idx} FAILED (exit_code={r.get('exit_code')!r}, "
+                  f"passed={r.get('passed')!r}, agreed={r.get('agreed')!r}). Consensus broken.")
+            return {"consensus_passed": False, "trials_executed": 3,
+                    "trials_passed": trials_passed,
+                    "error": f"Trial {idx} failed the structured trial check."}
+        trials_passed += 1
+    stdouts = [r["stdout"] for r in run_results]
     hashes = [hashlib.sha256(out.encode()).hexdigest() for out in stdouts]
     if len(set(hashes)) != 1:
         print(f"[{AGENT_NAME}] ❌ Trials disagree: stdout differs across runs. Consensus broken.")
-        return {"consensus_passed": False, "error": "Trial outputs are not deterministic across 3 runs."}
-
+        return {"consensus_passed": False, "trials_executed": 3,
+                "trials_passed": trials_passed,
+                "error": "Trial outputs are not deterministic across 3 runs."}
     consensus_hash = hashes[0]
-    # Fix #11 (A-M6/A-L2): what was checked is three executions of the
-    # same script exiting 0 with identical stdout — NOT agreement
-    # between independent parties. No "unanimous" / "agree" language.
-    print(f"[{AGENT_NAME}] 🎯 Trial 1 PASSED: PoC Executed successfully.")
-    print(f"[{AGENT_NAME}] 🎯 Trial 2 PASSED: exit 0 with stdout matching trial 1.")
-    print(f"[{AGENT_NAME}] 🎯 Trial 3 PASSED: 3/3 trials exited 0 with identical stdout.")
+    print(f"[{AGENT_NAME}] 🎯 3/3 trials exited 0 with identical non-empty stdout "
+          f"(deterministic trial pass; no peer vote claimed).")
     print(f"[{AGENT_NAME}] 🔑 Verified Consensus Hash: {consensus_hash[:16]}...")
-
     return {
         "consensus_passed": True,
         "verified_consensus_hash": consensus_hash,
         "verified_hash": consensus_hash,
-        "trials_executed": 3,
-        "trials_passed": 3,
+        "trials_executed": 3, "trials_passed": trials_passed,
         "deterministic": True,
     }
-
 
 async def run(comms, context: dict = None) -> dict:
     """Boss orchestrates PoC inspection and 3-trial consensus."""
@@ -178,10 +174,31 @@ async def run(comms, context: dict = None) -> dict:
     # 0. EVM math must have been verified on the real trial logs.
     # The runner sets math_verified from the Accountant's real check;
     # anything else (missing/False) is a denial, never a pass.
-    if payload.get("math_verified") is not True:
-        reason = payload.get("math_error") or "EVM math was not verified on the real trial logs"
+    # Peer vote: never fabricated (fix #12). Absent a real peer vote the
+    # result says so explicitly; a supplied negative vote denies.
+    peer_votes = payload.get("peer_votes")
+    peer_present = isinstance(peer_votes, list) and len(peer_votes) > 0
+    peer_fields = {
+        "peer_vote_present": peer_present,
+        "peer_agreement": (all(v is True or (isinstance(v, dict) and v.get("agreed") is True)
+                               for v in peer_votes) if peer_present else None),
+        "agreement_claim": ("peer votes supplied" if peer_present else
+                            "none — deterministic trial pass only, no peer vote provided"),
+    }
+    def _deny(reason, trials=None):
+        trials = trials if isinstance(trials, list) else []
+        passed = sum(1 for r in trials if isinstance(r, dict)
+                     and r.get("exit_code") == 0 and r.get("passed") is True)
         print(f"[{AGENT_NAME}] 🚫 BOUNTY DENIED: {reason}.")
-        return {"error": reason, "consensus_passed": False}
+        return {"error": reason, "consensus_passed": False, "verdict": "DENIED",
+                "consensus_trials": len(trials), "trials_passed": passed,
+                **peer_fields}
+    if peer_present and peer_fields["peer_agreement"] is not True:
+        return _deny("Peer vote did not agree", payload.get("triple_run_results"))
+    if payload.get("math_verified") is not True:
+        return _deny(payload.get("math_error") or
+                     "EVM math was not verified on the real trial logs",
+                     payload.get("triple_run_results"))
 
     # 1. Inspect PoC for Doctrine compliance.
     # inspect_poc_compliance returns a (bool, reason) tuple: unpack it.
@@ -189,33 +206,32 @@ async def run(comms, context: dict = None) -> dict:
     # tuple is always truthy, so the check NEVER fired (fix #5).
     poc_code = payload.get("poc", payload.get("poc_code", ""))
     if not poc_code or not poc_code.strip():
-        print(f"[{AGENT_NAME}] 🚫 BOUNTY DENIED: No PoC provided.")
-        return {"error": "No PoC provided", "consensus_passed": False}
+        return _deny("No PoC provided", payload.get("triple_run_results"))
     is_compliant, compliance_reason = inspect_poc_compliance(poc_code)
     if not is_compliant:
-        print(f"[{AGENT_NAME}] 🚫 BOUNTY DENIED: PoC failed Bug Bounty Doctrine standards: {compliance_reason}")
-        return {"error": f"PoC failed doctrine compliance: {compliance_reason}", "consensus_passed": False}
+        return _deny(f"PoC failed doctrine compliance: {compliance_reason}",
+                     payload.get("triple_run_results"))
 
     # 2. Evaluate 3-Trial deterministic consensus.
     # No fabricated fallback: missing triple_run_results means the
     # Watchdog never ran the PoC three times, and the bounty is DENIED.
     triple_run_results = payload.get("triple_run_results")
     if not isinstance(triple_run_results, list) or len(triple_run_results) != 3:
-        print(f"[{AGENT_NAME}] 🚫 BOUNTY DENIED: Missing triple_run_results from Watchdog — PoC was not run 3 times.")
-        return {"error": "Missing triple_run_results from Watchdog", "consensus_passed": False}
+        return _deny("Missing triple_run_results from Watchdog — PoC was not run 3 times",
+                     triple_run_results)
 
     consensus = validate_triple_run_consensus(triple_run_results)
 
     if not consensus["consensus_passed"]:
-        print(f"[{AGENT_NAME}] 🚫 BOUNTY DENIED: Consensus requirement not met. Moving on to next target.")
-        return {"error": consensus.get("error", "Consensus failed"), "consensus_passed": False}
+        return _deny(consensus.get("error", "Consensus failed"), triple_run_results)
 
     result = {
         "agent": AGENT_NAME,
         "phase": "triple_run_consensus",
         "consensus_passed": True,
-        "consensus_trials": 3,
-        "trials_passed": 3,
+        "consensus_trials": consensus["trials_executed"],
+        "trials_passed": consensus["trials_passed"],
+        **peer_fields,
         # Fix #11 (A-M6/A-L1/A-L2): what was checked is 3/3 trials
         # passing deterministically. No "unanimous_agreement" key and
         # no "unanimous/agree" language anywhere in this result — the

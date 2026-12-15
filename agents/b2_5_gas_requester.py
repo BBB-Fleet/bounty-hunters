@@ -18,6 +18,13 @@ from typing import Any, Dict, List, Optional
 AGENT_ID = 5
 AGENT_NAME = "B2 Gas Requester"
 
+try:
+    from agents.b2_3_bridge import (extract_specialist_context,
+                                    honest_no_target_poc, pick_structural_function)
+except ImportError:
+    from b2_3_bridge import (extract_specialist_context,
+                             honest_no_target_poc, pick_structural_function)
+
 
 def get_alchemy_rpc_url() -> str:
     """
@@ -84,7 +91,7 @@ def estimate_real_gas(
     target_address: str = "",
     calldata: str = "0x",
     value: str = "0x0",
-    from_address: str = "0x0000000000000000000000000000000000000000",
+    from_address: str = "",
 ) -> Dict[str, Any]:
     """
     Measures REAL gas for a call to target_address using live Alchemy eth_estimateGas,
@@ -175,7 +182,7 @@ def calculate_simulated_gas_costs(
     target_address: str = "",
     calldata: str = "0x",
     value: str = "0x0",
-    from_address: str = "0x0000000000000000000000000000000000000000",
+    from_address: str = "",
 ) -> Dict[str, Any]:
     """
     Measures REAL gas costs on Base mainnet via Alchemy JSON-RPC instead of
@@ -195,8 +202,9 @@ def calculate_simulated_gas_costs(
 def generate_gas_poc(
     target_address: str = "",
     calldata: str = "0x",
+    target_function: str = "",
     value: str = "0x0",
-    from_address: str = "0x0000000000000000000000000000000000000000",
+    from_address: str = "",
 ) -> str:
     """
     Generates a STANDALONE Python PoC script STRING that Agent 8 (Watchdog) executes.
@@ -230,6 +238,7 @@ TARGET_ADDRESS = "{target_address}"
 CALLDATA = "{calldata}"
 VALUE = "{value}"
 FROM_ADDRESS = "{from_address}"
+TARGET_FUNCTION = {json.dumps(target_function)}
 
 def get_rpc_url():
     env_keys = [
@@ -296,14 +305,17 @@ def run_gas_poc():
         sys.exit(1)
 
     block_gas_limit = int(block_gas_limit_hex, 16)
-    block_number = int(block_resp["result"].get("number", "0x0"), 16)
-    print(f"[+] Live Block #{{block_number}} Gas Limit: {{block_gas_limit:,}} gas")
+    # Block number omitted: volatile stdout breaks trial determinism.
+    print(f"[+] Live Block Gas Limit: {{block_gas_limit:,}} gas")
+    print("STRUCTURAL_PROBE " + json.dumps({{"function": TARGET_FUNCTION or None,
+        "calldata": CALLDATA, "method": "eth_estimateGas"}}))
 
     # Genuinely wei-denominated balance (fix #11 A-M10): an integer wei
     # amount plus a structured RPC_VALUE line, so the math gate has a
     # typed value to validate. A balance is not volatile enough to break
     # determinism here — it is only logged, never a pass condition.
-    balance_hex = rpc_call(rpc_url, "eth_getBalance", [TARGET_ADDRESS, "latest"])
+    balance_resp = rpc_call(rpc_url, "eth_getBalance", [TARGET_ADDRESS, "latest"])
+    balance_hex = balance_resp.get("result") if isinstance(balance_resp, dict) else None
     if isinstance(balance_hex, str) and balance_hex.startswith("0x"):
         balance_wei = int(balance_hex, 16)
         print(f"[+] Target ETH balance: {{balance_wei}} wei")
@@ -362,51 +374,45 @@ async def run(comms=None, context: dict = None) -> dict:
     print(f"[{AGENT_NAME}] Phase 3: GAS SPECIALIST analysis started...")
 
     payload = context or {}
-    repo_url = payload.get("repo_url", "")
-    bounty_title = payload.get("bounty_title", "Unknown")
+    ctx = extract_specialist_context(payload)
+    repo_url = ctx["repo_url"]
+    bounty_title = ctx["title"] or "unknown (not provided)"
     timestamp_str = datetime.now(timezone.utc).isoformat()
-
-    # Gracefully extract target contract address
-    target_info = payload.get("target") or {}
-    if not isinstance(target_info, dict):
-        target_info = {}
-    contract_address = (
-        target_info.get("contract_address")
-        or payload.get("contract_address")
-        or ""
-    )
-
-    # No target, no PoC (fix #11 A-M11 — mirrors the Minter): refuse
-    # BEFORE any gas estimation or PoC generation.
+    contract_address = ctx["contract_address"]
+    picked = pick_structural_function(
+        ctx, keywords=("loop", "batch", "process", "execute", "claim",
+                       "distribute", "withdraw", "mint", "sweep"))
     if not contract_address:
-        print(f"[{AGENT_NAME}] ❌ No target contract address — cannot generate a PoC.")
+        reason = ("No in-scope target contract address provided"
+                  + (f"; real function {picked['signature']} from "
+                     f"{picked['file'] or picked['origin']} could not be probed"
+                     if picked else "; no source function available either"))
+        print(f"[{AGENT_NAME}] ❌ {reason}.")
         return {
-            "agent_id": AGENT_ID,
-            "agent_name": AGENT_NAME,
-            "error": "No target contract/program address provided",
-            "timestamp": timestamp_str,
+            "agent_id": AGENT_ID, "agent_name": AGENT_NAME, "error": reason,
+            "poc_code": honest_no_target_poc(AGENT_NAME, reason, picked,
+                                             len(ctx["source_files"] or [])),
+            "draft": f"Gas structural attempt not executed: {reason}.",
+            "target_file": (picked or {}).get("file", ""),
+            "target_function": (picked or {}).get("signature", ""),
+            "structural_attempt": True, "timestamp": timestamp_str,
         }
-
-    # Gracefully extract source files
-    intel = payload.get("intel") or {}
-    if not isinstance(intel, dict):
-        intel = {}
-    repo_data = intel.get("repo_data") or {}
-    if not isinstance(repo_data, dict):
-        repo_data = {}
-    source_files = repo_data.get("source_files", [])
-
-    # Perform real gas estimation via Alchemy RPC
-    gas_analysis = calculate_simulated_gas_costs(target_address=contract_address)
-
-    # Generate standalone executable PoC code
-    poc_code = generate_gas_poc(target_address=contract_address)
-
+    source_files = ctx["source_files"]
+    # Estimate gas for the REAL picked function calldata; bare "0x"
+    # (fallback/receive) is only used when no function was available,
+    # and the draft says so. No zero-address sender is invented.
+    calldata = (picked or {}).get("calldata") or "0x"
+    gas_analysis = calculate_simulated_gas_costs(
+        target_address=contract_address, calldata=calldata)
+    poc_code = generate_gas_poc(
+        target_address=contract_address, calldata=calldata,
+        target_function=(picked or {}).get("signature", ""))
     draft = (
         f"Gas Analysis for {bounty_title} ({contract_address}): "
         f"Estimated Gas: {gas_analysis.get('gas_estimated', 'N/A')}, "
         f"Block Limit: {gas_analysis.get('block_gas_limit', 'N/A')}, "
-        f"DoS Viable: {gas_analysis.get('is_dos_viable', False)}"
+        f"DoS Viable: {gas_analysis.get('is_dos_viable', False)}; "
+        f"Function: {(picked or {}).get('signature') or 'none from source/inventory (bare 0x calldata)'}"
     )
 
     result = {
@@ -419,6 +425,10 @@ async def run(comms=None, context: dict = None) -> dict:
         "gas_analysis": gas_analysis,
         "is_dos_viable": gas_analysis.get("is_dos_viable", False),
         "source_files": source_files,
+        "target_file": (picked or {}).get("file", ""),
+        "target_function": (picked or {}).get("signature", ""),
+        "function_selector": (picked or {}).get("selector", ""),
+        "structural_attempt": True,
     }
 
     if comms:
@@ -442,7 +452,7 @@ async def main():
         "bounty_title": "Base Mainnet Gas Vulnerability Check (TEST ONLY — not a real finding)",
         "repo_url": "https://github.com/example/gas-vulnerable-repo",
         "target": {
-            "contract_address": "0x0000000000000000000000000000000000000000",
+            "contract_address": "",  # no target: honest-artifact demo
         },
         "intel": {
             "repo_data": {

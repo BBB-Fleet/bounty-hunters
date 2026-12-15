@@ -8,6 +8,7 @@ Phase 2 & Phase 3 Agent.
 """
 
 import asyncio
+import hashlib
 import json
 import os
 import urllib.request
@@ -15,6 +16,13 @@ from datetime import datetime
 
 AGENT_ID = 6
 AGENT_NAME = "B2 Solana Ghost"
+
+try:
+    from agents.b2_3_bridge import (extract_specialist_context,
+                                    honest_no_target_poc, pick_structural_function)
+except ImportError:
+    from b2_3_bridge import (extract_specialist_context,
+                             honest_no_target_poc, pick_structural_function)
 
 # Base58 alphabet (no 0, O, I, l). A Solana program ID is a base58
 # address of 32–44 characters (fix #11 A-M1).
@@ -41,7 +49,9 @@ def calculate_repository_risk_score(repo_data: dict) -> dict:
 
     # 1. Check for Obfuscated Code
     for f in repo_data.get("source_files", []):
-        content = f.get("content", "")
+        if not isinstance(f, dict):
+            continue
+        content = f.get("content", "") or ""
         if "eval(unescape(" in content or "\\x" * 10 in content:
             risk_score += 40
             flags.append("Obfuscated code detected")
@@ -79,7 +89,7 @@ def calculate_repository_risk_score(repo_data: dict) -> dict:
     }
 
 
-def generate_solana_poc(program_id: str) -> str:
+def generate_solana_poc(program_id: str, picked: dict = None) -> str:
     """
     Generates a Python PoC script querying Solana mainnet state via Alchemy RPC.
     Uses stdlib urllib.request + json for getAccountInfo, getBalance, getProgramAccounts.
@@ -111,6 +121,11 @@ import json
 import urllib.request
 
 TARGET_PROGRAM_ID = "{clean_program_id}"
+# Real instruction from fetched Rust source/inventory (fix #12). Anchor
+# discriminator = sha256("global:<name>")[:8]; logged as an observation.
+# Accounts are NOT invented, so no instruction is sent/simulated.
+TARGET_INSTRUCTION = {json.dumps((picked or {}).get("name", ""))}
+TARGET_INSTRUCTION_FILE = {json.dumps((picked or {}).get("file", ""))}
 
 def main():
     if not TARGET_PROGRAM_ID:
@@ -181,19 +196,6 @@ def main():
         print(f"[*] getBalance query note: {{e}}")
         balance = 0
 
-    # 3. getProgramAccounts - Query program-derived state / accounts
-    program_accounts = []
-    try:
-        prog_accs = call_rpc("getProgramAccounts", [
-            TARGET_PROGRAM_ID,
-            {{"encoding": "jsonParsed", "dataSlice": {{"offset": 0, "length": 0}}}}
-        ])
-        if prog_accs:
-            program_accounts = prog_accs
-        print(f"[+] Program accounts count: {{len(program_accounts)}}")
-    except Exception as e:
-        print(f"[*] getProgramAccounts query note: {{e}}")
-
     # Real assert on an RPC-obtained value (fix #11 A-M10): the target
     # account must be an executable program account for any further
     # reasoning to apply. This is a precondition, not a vulnerability
@@ -223,7 +225,12 @@ def main():
                     print("[*] Program upgrade authority is immutable/frozen (null).")
             except Exception as e:
                 print(f"[-] Error querying ProgramData {{program_data_addr}}: {{e}}")
-    print(f"[*] Program accounts (observation only, not a vulnerability): {{len(program_accounts)}} accounts.")
+    if TARGET_INSTRUCTION:
+        import hashlib
+        disc = hashlib.sha256(f"global:{{TARGET_INSTRUCTION}}".encode()).hexdigest()[:16]
+        print("STRUCTURAL_PROBE " + json.dumps({{"instruction": TARGET_INSTRUCTION,
+            "file": TARGET_INSTRUCTION_FILE, "anchor_discriminator": disc,
+            "outcome": "not_sent_accounts_unknown"}}))
     print("[-] Program on-chain state does not demonstrate an unauthorized action.")
     sys.exit(1)
 
@@ -240,57 +247,50 @@ async def run(comms, context: dict = None) -> dict:
     payload = context or {}
     print(f"[{AGENT_NAME}] Solana Security Assessment & Risk Scoring started...")
 
-    # Phase 2 safety pre-scan
-    repo_data = payload.get("intel", {}).get("repo_data", {}) or payload.get("repo_data", {})
+    ctx = extract_specialist_context(payload)
+    repo_data = {"source_files": ctx["source_files"] or []}
     risk_assessment = calculate_repository_risk_score(repo_data)
-
     print(f"[{AGENT_NAME}] Pre-scan Risk Score: {risk_assessment['score']} -> {risk_assessment['state']}")
     for flag in risk_assessment["flags"]:
         print(f"[{AGENT_NAME}]  ! {flag}")
-
-    # Target Program ID extraction — program_id ONLY (fix #11 A-M1).
-    # An EVM contract_address is NEVER a Solana program ID: the old
-    # fallback silently accepted a 0x address as a program ID.
-    target_info = payload.get("target", {}) or payload.get("bounty", {}) or {}
-    program_id = (
-        target_info.get("program_id")
-        or payload.get("program_id")
-        or ""
-    )
-
-    # No target, no PoC (fix #11 A-M11 — mirrors the Minter): refuse
-    # BEFORE generating any PoC or draft. A malformed program ID is
-    # refused the same way — it is not a target.
-    if not program_id:
-        print(f"[{AGENT_NAME}] ❌ No Solana program ID — cannot generate a PoC.")
+    # program_id ONLY (fix #11 A-M1): an EVM address is never a program ID.
+    program_id = ctx["program_id"]
+    picked = pick_structural_function(
+        ctx, keywords=("withdraw", "deposit", "claim", "mint", "transfer",
+                       "initialize", "execute", "liquidat"))
+    if not program_id or not is_valid_program_id(program_id):
+        reason = (f"Invalid Solana program ID format: {program_id!r} (expected base58, 32-44 chars)"
+                  if program_id else
+                  "No Solana program ID provided"
+                  + (f"; real instruction {picked['name']} from "
+                     f"{picked['file'] or picked['origin']} could not be probed"
+                     if picked else "; no source instruction available either"))
+        print(f"[{AGENT_NAME}] ❌ {reason}.")
         return {
-            "agent": AGENT_NAME,
-            "agent_name": AGENT_NAME,
-            "agent_id": AGENT_ID,
-            "phase": "solana_security_assessment",
-            "error": "No target contract/program address provided",
+            "agent": AGENT_NAME, "agent_name": AGENT_NAME, "agent_id": AGENT_ID,
+            "phase": "solana_security_assessment", "error": reason,
+            "poc_code": honest_no_target_poc(AGENT_NAME, reason, picked,
+                                             len(ctx["source_files"] or [])),
+            "draft": f"Solana structural attempt not executed: {reason}.",
+            "risk_score": risk_assessment["score"],
+            "risk_state": risk_assessment["state"],
+            "flags": risk_assessment["flags"],
+            "target_file": (picked or {}).get("file", ""),
+            "target_function": (picked or {}).get("name", ""),
+            "structural_attempt": True,
             "timestamp": datetime.utcnow().isoformat(),
         }
-    if not is_valid_program_id(program_id):
-        print(f"[{AGENT_NAME}] ❌ Invalid Solana program ID format: {program_id!r}.")
-        return {
-            "agent": AGENT_NAME,
-            "agent_name": AGENT_NAME,
-            "agent_id": AGENT_ID,
-            "phase": "solana_security_assessment",
-            "error": f"Invalid Solana program ID format: {program_id!r} (expected base58, 32-44 chars)",
-            "timestamp": datetime.utcnow().isoformat(),
-        }
-
     # Phase 3 PoC Generation
-    poc_code = generate_solana_poc(program_id)
+    poc_code = generate_solana_poc(program_id, picked)
 
     draft = (
         f"SOLANA / ANCHOR SECURITY ANALYSIS:\n"
         f"Target Program ID: {program_id}\n"
         f"Repository Safety Pre-Scan: Score={risk_assessment['score']}, State={risk_assessment['state']}\n"
         f"Flags: {', '.join(risk_assessment['flags']) if risk_assessment['flags'] else 'None'}\n"
-        f"PoC script generated to query Solana mainnet state via Alchemy RPC."
+        f"Real instruction aimed at: {(picked or {}).get('name') or 'none from source/inventory'} "
+        f"in {(picked or {}).get('file') or 'unknown file'} (observation only, accounts not invented). "
+        f"PoC queries Solana mainnet state via Alchemy RPC; read-only observations are never a pass."
     )
 
     result = {
@@ -303,6 +303,9 @@ async def run(comms, context: dict = None) -> dict:
         "flags": risk_assessment["flags"],
         "poc_code": poc_code,
         "draft": draft,
+        "target_file": (picked or {}).get("file", ""),
+        "target_function": (picked or {}).get("name", ""),
+        "structural_attempt": True,
         "timestamp": datetime.utcnow().isoformat()
     }
 

@@ -27,6 +27,7 @@ Only stdlib is used (urllib). No secrets are sent anywhere except the
 optional GITHUB_TOKEN to api.github.com for rate limits.
 """
 
+import ast
 import json
 import re
 import urllib.request
@@ -308,6 +309,90 @@ def _fetch_repo_source_files(repo_url: str, notes: List[str]):
     return source_files, head_sha
 
 
+# Function-inventory patterns for non-Python source (fix #12 Phase 3
+# AST telemetry). Python files go through the real `ast` parser;
+# Solidity and friends are regex-extracted from the fetched text.
+# Every entry is a definition actually present in a fetched file —
+# nothing is inferred or fabricated.
+_FUNCTION_PATTERNS = {
+    ".sol": re.compile(
+        r"^\s*(?:function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(|"
+        r"(constructor)\s*\(|modifier\s+([A-Za-z_][A-Za-z0-9_]*)\s*\()"
+    ),
+    ".vy": re.compile(r"^\s*def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("),
+    ".rs": re.compile(
+        r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*[<(]"
+    ),
+    ".move": re.compile(
+        r"^\s*(?:public(?:\([^)]*\))?\s+)?(?:entry\s+)?fun\s+([A-Za-z_][A-Za-z0-9_]*)\s*[<(]"
+    ),
+    ".cairo": re.compile(r"^\s*fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("),
+    ".ts": re.compile(
+        r"^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\("
+    ),
+    ".js": re.compile(
+        r"^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\("
+    ),
+}
+MAX_FUNCTION_INVENTORY = 500
+
+
+def _function_inventory(source_files) -> List[dict]:
+    """Real function inventory of the fetched source (fix #12 Phase 3).
+
+    Returns [{file, name, line}] (1-based line of the definition) for
+    every function definition actually present in the fetched files:
+    Python via `ast`, Solidity/other fetched languages via definition
+    regexes with comment lines skipped. Empty list when no source was
+    fetched — telemetry is extracted, never fabricated. The specialist
+    works from this inventory when source analysis fails, instead of
+    the attempt dying at the analysis gate.
+    """
+    inventory: List[dict] = []
+    for f in source_files or []:
+        if not isinstance(f, dict):
+            continue
+        path = f.get("path", "") or ""
+        content = f.get("content", "") or ""
+        if not content:
+            continue
+        low = path.lower()
+        if low.endswith(".py"):
+            try:
+                tree = ast.parse(content)
+            except SyntaxError:
+                tree = None
+            if tree is not None:
+                for node in ast.walk(tree):
+                    if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        inventory.append(
+                            {"file": path, "name": node.name, "line": node.lineno}
+                        )
+                continue
+            # Unparseable Python: fall through to the def regex below.
+            pattern = _FUNCTION_PATTERNS[".vy"]
+        else:
+            pattern = None
+            for ext, candidate in _FUNCTION_PATTERNS.items():
+                if low.endswith(ext):
+                    pattern = candidate
+                    break
+            if pattern is None:
+                continue
+        for lineno, line in enumerate(content.splitlines(), 1):
+            stripped = line.lstrip()
+            if stripped.startswith(("//", "/*", "*", "#")):
+                continue
+            m = pattern.match(line)
+            if m:
+                name = next((g for g in m.groups() if g), "")
+                if name:
+                    inventory.append({"file": path, "name": name, "line": lineno})
+        if len(inventory) >= MAX_FUNCTION_INVENTORY:
+            break
+    return inventory[:MAX_FUNCTION_INVENTORY]
+
+
 def resolve_target(bounty: dict) -> dict:
     """
     Resolve real target data for one normalized bounty dict.
@@ -486,6 +571,7 @@ def resolve_target(bounty: dict) -> dict:
         "repo_source": repo_source,
         "repo_commit": repo_commit,
         "source_files": source_files,
+        "function_inventory": _function_inventory(source_files),
         "in_scope_addresses": in_scope_addresses,
         "program_rules": program_rules,
         "chain": chain,

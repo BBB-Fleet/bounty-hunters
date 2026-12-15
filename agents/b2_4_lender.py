@@ -33,6 +33,13 @@ except ImportError:
 AGENT_ID = 4
 AGENT_NAME = "B2 Lender Specialist"
 
+try:
+    from agents.b2_3_bridge import (extract_specialist_context,
+                                    honest_no_target_poc, pick_structural_function)
+except ImportError:
+    from b2_3_bridge import (extract_specialist_context,
+                             honest_no_target_poc, pick_structural_function)
+
 
 def get_alchemy_url() -> str:
     """
@@ -55,15 +62,18 @@ def simulate_liquidation_math(
     collateral_amount: float,
     borrow_amount: float,
     collateral_price: float,
-    borrow_price: float = 1.0,
-    liquidation_threshold: float = 0.8,
-    liquidation_penalty: float = 0.05,
+    borrow_price: float = None,
+    liquidation_threshold: float = None,
+    liquidation_penalty: float = None,
 ) -> Dict[str, Any]:
     """
     Computes real liquidation metrics (health factor, max borrow capacity, and liquidation profit)
     operating purely on REAL fetched on-chain values. No hardcoded or synthetic demo values.
     """
-    if collateral_price <= 0 or borrow_price <= 0:
+    # No invented defaults (fix #12): threshold/penalty/prices must come
+    # from the real protocol/source; absent them, no HF is computed.
+    if (collateral_price <= 0 or not borrow_price or borrow_price <= 0
+            or liquidation_threshold is None or liquidation_penalty is None):
         return {
             "collateral_value_usd": 0.0,
             "borrow_value_usd": 0.0,
@@ -107,6 +117,7 @@ def generate_defi_poc(
     source_files: Optional[List[Dict[str, Any]]] = None,
     target_function: str = "",
     function_selector: str = "",
+    picked: dict = None,
 ) -> str:
     """
     Generates a STANDALONE Python script string that Agent 8 Watchdog writes to sandbox
@@ -155,7 +166,8 @@ from datetime import datetime, timezone
 TARGET_FILE = {json.dumps(target_file)}
 TARGET_CONTRACT_ADDRESS = {json.dumps(contract_address)}
 TARGET_FUNCTION = {json.dumps(target_function)}
-FUNCTION_SELECTOR = {json.dumps(function_selector)}
+FUNCTION_SELECTOR = {json.dumps(function_selector or (picked or {}).get("selector", ""))}
+FUNCTION_CALLDATA = {json.dumps((picked or {}).get("calldata", ""))}
 
 def get_alchemy_url() -> str:
     keys = [
@@ -206,33 +218,6 @@ def decode_uint256(hex_str: str) -> int:
         return int(hex_str, 16)
     except ValueError:
         return 0
-
-def simulate_liquidation_math(collateral_amount: float, borrow_amount: float, collateral_price: float, borrow_price: float = 1.0, liquidation_threshold: float = 0.8, liquidation_penalty: float = 0.05) -> dict:
-    if collateral_price <= 0 or borrow_price <= 0:
-        return {{"collateral_value": 0.0, "borrow_value": 0.0, "health_factor": 0.0, "is_liquidatable": False, "liquidation_profit": 0.0}}
-    
-    collateral_value = collateral_amount * collateral_price
-    borrow_value = borrow_amount * borrow_price
-    
-    if borrow_value == 0:
-        health_factor = float('inf')
-        is_liquidatable = False
-    else:
-        health_factor = (collateral_value * liquidation_threshold) / borrow_value
-        is_liquidatable = health_factor < 1.0
-        
-    liquidation_profit = 0.0
-    if is_liquidatable:
-        seized_value = min(collateral_value, borrow_value * (1.0 + liquidation_penalty))
-        liquidation_profit = max(0.0, seized_value - borrow_value)
-        
-    return {{
-        "collateral_value": collateral_value,
-        "borrow_value": borrow_value,
-        "health_factor": health_factor,
-        "is_liquidatable": is_liquidatable,
-        "liquidation_profit": liquidation_profit
-    }}
 
 def main():
     print("[*] Agent 4 Lender PoC: Fetching real on-chain state...")
@@ -314,7 +299,8 @@ def main():
     # integer result. A revert/empty result is "no signal", not a pass.
     if FUNCTION_SELECTOR:
         try:
-            fn_res = rpc_call(alchemy_url, "eth_call", [{{"to": contract_addr, "data": FUNCTION_SELECTOR}}, "latest"])
+            fn_res = rpc_call(alchemy_url, "eth_call", [{{"to": contract_addr, "data": FUNCTION_CALLDATA or FUNCTION_SELECTOR}}, "latest"])
+            print("STRUCTURAL_PROBE " + json.dumps({{"function": TARGET_FUNCTION, "calldata": FUNCTION_CALLDATA or FUNCTION_SELECTOR, "result": fn_res if isinstance(fn_res, str) else None, "outcome": "returned" if isinstance(fn_res, str) and fn_res != "0x" else "reverted_or_empty"}}))
             fn_int = decode_uint256(fn_res) if fn_res and len(fn_res) >= 66 else 0
             # True unit: a raw uint256 return value, NOT wei (fix #11 A-M4).
             print(f"[*] Function {{TARGET_FUNCTION}}() returned raw uint256 value: {{fn_int}}")
@@ -322,69 +308,30 @@ def main():
         except Exception:
             pass
 
-    # The ONLY pass condition left (fix #11 A-H4): a liquidatable health
-    # factor computed from fetched reserves AND a real oracle price.
-    # Deleted: the bytecode-substring "single spot oracle" test (a
-    # 4-byte pattern anywhere in bytecode proves nothing about TWAP),
-    # and the "price unreadable = vulnerability" pass. An unreadable
-    # price is NO SIGNAL — exit 1, never a pass. Without an oracle
-    # address there is no price to read at all: no signal.
-    health_factor_manipulable = False
-    health_factor = None
-    fetched_price = 0
-
-    if not oracle_address:
-        print("[!] No oracle getter answered: no oracle established, no signal.")
-        print("[-] FAIL: no oracle/lending vulnerability demonstrated (no-signal).")
-        sys.exit(1)
-
-    # Query price from the oracle established above (getPrice:
-    # 0x98d5fdca, latestAnswer: 0x50d25bcd, latestRoundData: 0xfeaf968c).
-    for p_sel in ["0x98d5fdca", "0x50d25bcd", "0xfeaf968c"]:
-        try:
-            p_res = rpc_call(alchemy_url, "eth_call", [{{"to": oracle_address, "data": p_sel}}, "latest"])
-            if p_res and p_res != "0x":
-                val = decode_uint256(p_res[:66] if len(p_res) >= 66 else p_res)
-                if val > 0:
-                    fetched_price = val
-                    break
-        except Exception:
-            pass
-
-    if fetched_price == 0:
-        # Unreadable price is NO SIGNAL (fix #11 A-H4): the old code
-        # turned this into a confirmed vulnerability. Exit 1.
-        print("[!] Oracle price feed returned 0 or unreadable value: no signal, not a vulnerability.")
-        print("[-] FAIL: no oracle/lending vulnerability demonstrated (no-signal).")
-        sys.exit(1)
-
-    # True unit: a price-feed value in feed decimals, NOT wei (A-M4).
-    print(f"[*] oracle price (feed decimals): {{fetched_price}}")
-    print("RPC_VALUE " + json.dumps({{"method": "eth_call", "kind": "price_feed", "value": fetched_price}}))
-
-    if collateral_reserve > 0 and borrow_reserve > 0:
-        col_float = collateral_reserve / 1e18
-        bor_float = borrow_reserve / 1e18
-        pri_float = (fetched_price / 1e8) if fetched_price > 1e10 else (fetched_price / 1e18 if fetched_price > 0 else 1.0)
-
-        sim = simulate_liquidation_math(col_float, bor_float, pri_float)
-        health_factor = sim['health_factor']
-        print(f"[*] Computed On-Chain HF: {{sim['health_factor']:.4f}}, Liquidatable: {{sim['is_liquidatable']}}")
-        if sim['is_liquidatable']:
-            health_factor_manipulable = True
-
-    # 4. Assert the real vulnerability condition: a health factor below
-    # 1 computed from fetched on-chain reserves and a real oracle price.
-    # The assert sits OUTSIDE any `if` and asserts on the computed value
-    # itself — the old `assert vulnerability_detected` inside `if
-    # vulnerability_detected:` was vacuous (always true where it ran).
-    if health_factor_manipulable:
-        assert health_factor is not None and health_factor < 1.0, "computed health factor is not below 1"
-        print("[+] SUCCESS: Liquidatable position demonstrated on REAL on-chain state (health factor < 1 from fetched reserves and oracle price).")
-        sys.exit(0)
+    # No pass condition from read-only data (fix #12): the old PoC
+    # computed a "health factor" from pool reserves with an ASSUMED
+    # 0.8 liquidation threshold, assumed 1e18 reserve decimals and a
+    # guessed price scaling, then exited 0 as a confirmed liquidation
+    # vulnerability. Reserves are not a borrower position and none of
+    # those constants came from the target. Oracle/price/reserve reads
+    # above are observations; without a real position + protocol
+    # threshold from source, nothing is demonstrated. Exit 1.
+    if oracle_address:
+        for p_sel in ["0x98d5fdca", "0x50d25bcd", "0xfeaf968c"]:
+            try:
+                p_res = rpc_call(alchemy_url, "eth_call", [{{"to": oracle_address, "data": p_sel}}, "latest"])
+                if p_res and p_res != "0x":
+                    val = decode_uint256(p_res[:66] if len(p_res) >= 66 else p_res)
+                    if val > 0:
+                        print(f"[*] oracle price observation (feed decimals, scale unknown): {{val}}")
+                        print("RPC_VALUE " + json.dumps({{"method": "eth_call", "kind": "price_feed", "value": val}}))
+                        break
+            except Exception:
+                pass
     else:
-        print("[-] FAIL: Target contract on-chain state does not exhibit a confirmed oracle/lending vulnerability.")
-        sys.exit(1)
+        print("[!] No oracle getter answered: no oracle established, no signal.")
+    print("[-] FAIL: no oracle/lending vulnerability demonstrated (read-only observations only).")
+    sys.exit(1)
 
 if __name__ == "__main__":
     main()
@@ -431,15 +378,11 @@ This report describes the on-chain checks the PoC will perform on the target len
 Synthetic estimates and fake figures have been replaced with direct HTTPS JSON-RPC queries against the chain above using Alchemy.
 
 ## Verification Methodology
-1. **Contract Existence (`eth_getCode`)**: Confirmed active bytecode deployment at the specified contract address.
-2. **Oracle Architecture (`eth_getStorageAt` / `eth_call`)**: Inspected storage layout and getter functions (`oracle()`, `priceOracle()`, `getPrice()`) to trace oracle dependencies.
-3. **Reserves & Liquidation Math (`eth_call`)**: Queried live pool reserves and asset prices to compute real health factors and liquidation parameters.
-4. **Vulnerability Criteria**: Evaluated for single-source spot price manipulation vectors, missing TWAP checks, and unvalidated zero/stale price feeds.
-
-## Recommendations
-1. **Multi-Source Oracles**: Replace single-spot DEX price dependencies with robust Chainlink feeds backed by TWAP fallbacks.
-2. **Validation Safeguards**: Implement non-zero price checks and heartbeat staleness thresholds (`updatedAt`).
-3. **Liquidation Safety**: Introduce circuit breakers and dynamic borrowing caps during extreme market volatility.
+The PoC probes the real function named above (from function_inventory/fetched
+source) on the real target address, and observes oracle getters, reserves and
+price feeds via `eth_call`. Read-only observations are never a pass: no health
+factor is computed from assumed thresholds/decimals, and no vulnerability is
+claimed until a PoC demonstrates one.
 """
 
 
@@ -462,50 +405,39 @@ async def run(
       - 'timestamp'
     """
     context = context or {}
-    target = context.get("target", {}) or {}
-    intel = context.get("intel", {}) or {}
-    repo_data = intel.get("repo_data", {}) if isinstance(intel, dict) else {}
-    source_files = (
-        repo_data.get("source_files", []) if isinstance(repo_data, dict) else []
-    )
-
-    # Grounded source analysis (fix #9), when the runner ran one.
-    analysis = (
-        target.get("analysis")
-        or context.get("analysis")
-        or (intel.get("analysis") if isinstance(intel, dict) else None)
-        or {}
-    )
-
-    target_file = target.get("target_file", "") or analysis.get("target_file", "")
-    contract_address = target.get("contract_address", "")
-    # Chain from the target/program (fix #11 A-L5), never hardcoded.
-    chain = (
-        target.get("chain")
-        or context.get("chain")
-        or (context.get("bounty") or {}).get("chain")
-        or "unknown"
-    )
-
-    # No target, no PoC (fix #11 A-M11 — mirrors the Minter). The old
-    # code also scanned fetched source for the first 0x address and
-    # adopted it as the target (A-M7); that guessing is deleted — only
-    # an explicitly supplied address counts.
+    ctx = extract_specialist_context(context)
+    target, intel, analysis = ctx["target"], ctx["intel"], ctx["analysis"]
+    source_files = ctx["source_files"]
+    picked = pick_structural_function(
+        ctx, keywords=("borrow", "liquidat", "oracle", "price", "supply",
+                       "repay", "collateral", "health", "redeem"))
+    target_file = target.get("target_file", "") or analysis.get("target_file", "") \
+        or (picked or {}).get("file", "")
+    contract_address = ctx["contract_address"]
+    chain = ctx["chain"] or "unknown"
     if not contract_address:
+        reason = ("No in-scope target contract address provided"
+                  + (f"; real function {picked['signature']} from "
+                     f"{picked['file'] or picked['origin']} could not be probed"
+                     if picked else "; no source function available either"))
         return {
-            "agent": AGENT_NAME,
-            "agent_name": AGENT_NAME,
-            "error": "No target contract/program address provided",
+            "agent": AGENT_NAME, "agent_name": AGENT_NAME, "error": reason,
+            "poc_code": honest_no_target_poc(AGENT_NAME, reason, picked,
+                                             len(source_files or [])),
+            "draft": f"Lender structural attempt not executed: {reason}.",
+            "target_file": target_file,
+            "target_function": (picked or {}).get("signature", ""),
+            "structural_attempt": True,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
-
     # Generate standalone PoC script string (exits 1 if target is missing)
     poc_code = generate_defi_poc(
         target_file=target_file,
         contract_address=contract_address,
         source_files=source_files,
-        target_function=analysis.get("target_function", ""),
+        target_function=(picked or {}).get("signature") or analysis.get("target_function", ""),
         function_selector=analysis.get("function_selector", ""),
+        picked=picked,
     )
 
     # Generate writeup draft
@@ -529,6 +461,9 @@ async def run(
         "poc_code": poc_code,
         "draft": draft,
         "target_file": target_file,
+        "target_function": (picked or {}).get("signature", ""),
+        "function_selector": (picked or {}).get("selector", ""),
+        "structural_attempt": True,
         "timestamp": timestamp,
     }
 

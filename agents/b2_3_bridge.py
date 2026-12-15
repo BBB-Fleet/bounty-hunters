@@ -167,7 +167,290 @@ def extract_target_contract(context: dict) -> str:
     return ""
 
 
-def generate_bridge_poc(contract_address: str, bounty_title: str = "") -> str:
+# ==============================================================================
+# Structural-attempt helpers (fix #12, Blade Dec 15)
+# Shared by the Phase-3 specialists. When source analysis is ungrounded
+# the specialist still WRITES a PoC aimed at a REAL function taken from
+# target.function_inventory or parsed from fetched source_files — never
+# an invented function, selector, address, severity, or answer. The PoC
+# probes that function on the real in-scope address (when one exists)
+# and logs structured values honestly; read-only success is never a
+# vulnerability pass. With no source and/or no address the specialist
+# returns an honest error PLUS a non-empty poc_code artifact explaining
+# exactly what was missing, so every attempt stores a PoC.
+# ==============================================================================
+
+_EVM_ADDR_RE = re.compile(r"^0x[0-9a-fA-F]{40}$")
+_SOL_FN_RE = re.compile(
+    r"\bfunction\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*([^{;]*)", re.S)
+_RUST_FN_RE = re.compile(r"\bpub\s+fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)")
+_SIMPLE_TYPES = {"address", "bool", "bytes32", "string", "bytes"}
+
+
+def _canonical_sol_signature(name, params):
+    types = []
+    for raw in (params or "").split(","):
+        raw = raw.strip()
+        if not raw:
+            continue
+        typ = raw.split()[0]
+        typ = {"uint": "uint256", "int": "int256", "byte": "bytes1"}.get(typ, typ)
+        types.append(typ)
+    return f"{name}({','.join(types)})", types
+
+
+def _zero_calldata(selector, types):
+    """Selector + zero-encoded simple args; None if a type is not simple."""
+    if not selector:
+        return ""
+    out = selector
+    for typ in types:
+        if typ in _SIMPLE_TYPES or re.fullmatch(r"(u?int\d+|bytes\d+)", typ or ""):
+            out += "0" * 64
+        else:
+            return None
+    return out
+
+
+def parse_source_functions(source_files):
+    """Real functions parsed from fetched source (Solidity + Rust/Anchor)."""
+    found = []
+    for f in source_files or []:
+        if isinstance(f, str):
+            path, content = f, ""
+        elif isinstance(f, dict):
+            path = str(f.get("path") or f.get("name") or "")
+            content = str(f.get("content") or "")
+        else:
+            continue
+        if not content:
+            continue
+        for m in _SOL_FN_RE.finditer(content):
+            name, params, tail = m.group(1), m.group(2), m.group(3) or ""
+            sig, types = _canonical_sol_signature(name, params)
+            found.append({
+                "name": name, "signature": sig, "arg_types": types,
+                "file": path, "language": "solidity",
+                "visibility": next((v for v in ("external", "public", "internal", "private")
+                                    if re.search(rf"\b{v}\b", tail)), ""),
+                "mutability": next((v for v in ("view", "pure", "payable")
+                                    if re.search(rf"\b{v}\b", tail)), ""),
+                "selector": "0x" + pure_keccak256(sig.encode()).hex()[:8],
+                "origin": "source_files",
+            })
+        for m in _RUST_FN_RE.finditer(content):
+            name = m.group(1)
+            found.append({
+                "name": name, "signature": name, "arg_types": [],
+                "file": path, "language": "rust", "visibility": "public",
+                "mutability": "", "selector": "",
+                "origin": "source_files",
+            })
+    return found
+
+
+def _normalize_inventory(inventory):
+    out = []
+    for e in inventory or []:
+        if isinstance(e, str):
+            m = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*$", e)
+            if m:
+                sig, types = _canonical_sol_signature(m.group(1), m.group(2))
+                out.append({"name": m.group(1), "signature": sig, "arg_types": types,
+                            "file": "", "language": "", "visibility": "",
+                            "mutability": "", "selector": "", "origin": "function_inventory"})
+            elif re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", e.strip()):
+                out.append({"name": e.strip(), "signature": e.strip(), "arg_types": [],
+                            "file": "", "language": "", "visibility": "",
+                            "mutability": "", "selector": "", "origin": "function_inventory"})
+            continue
+        if not isinstance(e, dict):
+            continue
+        sig = str(e.get("signature") or e.get("sig") or "").strip()
+        name = str(e.get("name") or e.get("function") or e.get("function_name") or "").strip()
+        types = []
+        if sig:
+            m = re.match(r"\s*([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)\s*$", sig)
+            if m:
+                name = name or m.group(1)
+                sig, types = _canonical_sol_signature(m.group(1), m.group(2))
+        if not name:
+            continue
+        if not sig:
+            sig = name
+        selector = str(e.get("selector") or e.get("function_selector") or "").strip().lower()
+        if selector and not re.fullmatch(r"0x[0-9a-f]{8}", selector):
+            selector = ""
+        # A supplied selector is only trusted if it matches the signature.
+        if "(" in sig:
+            real = "0x" + pure_keccak256(sig.encode()).hex()[:8]
+            if selector and selector != real:
+                selector = real
+            selector = selector or real
+        out.append({
+            "name": name, "signature": sig, "arg_types": types,
+            "file": str(e.get("file") or e.get("path") or e.get("target_file") or ""),
+            "language": str(e.get("language") or ""),
+            "visibility": str(e.get("visibility") or ""),
+            "mutability": str(e.get("mutability") or e.get("state_mutability") or ""),
+            "selector": selector, "origin": "function_inventory",
+        })
+    return out
+
+
+def extract_specialist_context(payload):
+    """Normalize legacy + fix-#12 payload shapes without inventing data."""
+    payload = payload or {}
+    target = payload.get("target") if isinstance(payload.get("target"), dict) else {}
+    intel = payload.get("intel") if isinstance(payload.get("intel"), dict) else {}
+    bounty = payload.get("bounty") if isinstance(payload.get("bounty"), dict) else {}
+    repo_data = intel.get("repo_data") if isinstance(intel.get("repo_data"), dict) else {}
+    analysis = (target.get("analysis") or payload.get("analysis")
+                or intel.get("analysis") or {})
+    if not isinstance(analysis, dict):
+        analysis = {}
+    source_files = (target.get("source_files") or intel.get("source_files")
+                    or repo_data.get("source_files") or payload.get("source_files") or [])
+    inventory = (target.get("function_inventory") or intel.get("function_inventory")
+                 or payload.get("function_inventory")
+                 or target.get("source_inventory") or intel.get("source_inventory")
+                 or payload.get("source_inventory") or [])
+    in_scope = (target.get("in_scope_addresses") or intel.get("in_scope_addresses")
+                or payload.get("in_scope_addresses") or [])
+    in_scope = [str(a) for a in in_scope if a]
+    in_scope_lower = {a.lower() for a in in_scope}
+    # Explicit address only, or an address the program itself lists in
+    # scope. Never the first 0x address found in source (fix #11 A-M7).
+    contract_address = ""
+    for cand in (target.get("contract_address"), payload.get("contract_address"),
+                 target.get("target_address"), payload.get("target_address"),
+                 analysis.get("target_address")):
+        if cand and _EVM_ADDR_RE.match(str(cand).strip()):
+            cand = str(cand).strip()
+            # An analysis-supplied address must be in scope when a list exists;
+            # an explicitly supplied target address is taken as given.
+            explicit = cand in (str(target.get("contract_address") or "").strip(),
+                                str(payload.get("contract_address") or "").strip())
+            if explicit or not in_scope_lower or cand.lower() in in_scope_lower:
+                contract_address = cand
+                break
+    if not contract_address:
+        for cand in list(target.get("contract_addresses") or []) + in_scope:
+            if cand and _EVM_ADDR_RE.match(str(cand).strip()) and \
+                    (not in_scope_lower or str(cand).strip().lower() in in_scope_lower):
+                contract_address = str(cand).strip()
+                break
+    program_id = ""
+    for cand in [target.get("program_id"), payload.get("program_id")] + \
+            list(target.get("program_ids") or []):
+        if cand and isinstance(cand, str) and not cand.startswith("0x"):
+            program_id = cand.strip()
+            break
+    return {
+        "bounty": bounty, "target": target, "intel": intel,
+        "analysis": analysis, "source_files": source_files,
+        "function_inventory": inventory, "in_scope_addresses": in_scope,
+        "contract_address": contract_address, "program_id": program_id,
+        "prior_attempts": (payload.get("prior_attempts") or target.get("prior_attempts")
+                           or intel.get("prior_attempts") or []),
+        "title": (payload.get("bounty_title") or bounty.get("bounty_title")
+                  or bounty.get("title") or payload.get("title") or ""),
+        "repo_url": payload.get("repo_url") or bounty.get("repo_url")
+                    or target.get("repo_url") or "",
+        "chain": target.get("chain") or bounty.get("chain") or payload.get("chain") or "",
+    }
+
+
+def pick_structural_function(ctx, keywords=()):
+    """Pick a real function to aim at; None if source/inventory has none.
+
+    Prefers an analysis-named function ONLY if it really exists in the
+    inventory/source, then specialist-keyword matches, then callable
+    external/public functions with simple args. Functions already tried
+    in prior_attempts are deprioritised so retries aim elsewhere.
+    """
+    candidates = _normalize_inventory(ctx.get("function_inventory")) + \
+        parse_source_functions(ctx.get("source_files"))
+    seen, uniq = set(), []
+    for c in candidates:
+        key = (c["signature"], c["file"])
+        if key not in seen:
+            seen.add(key)
+            uniq.append(c)
+    if not uniq:
+        return None
+    analysis = ctx.get("analysis") or {}
+    wanted = str(analysis.get("target_function") or "").strip()
+    tried = set()
+    for a in ctx.get("prior_attempts") or []:
+        text = a if isinstance(a, str) else json.dumps(a, default=str)
+        for c in uniq:
+            if c["name"] in text or c["signature"] in text:
+                tried.add(c["signature"])
+
+    def score(c):
+        s = 0
+        if wanted and c["name"] == wanted:
+            s += 100
+        hay = f"{c['name']} {c['file']}".lower()
+        s += 10 * sum(1 for k in keywords if k in hay)
+        if c["visibility"] in ("external", "public"):
+            s += 5
+        elif c["visibility"] in ("internal", "private"):
+            s -= 20
+        if c["mutability"] in ("view", "pure"):
+            s += 3
+        if not c["arg_types"]:
+            s += 3
+        if _zero_calldata(c["selector"], c["arg_types"]) is not None and c["selector"]:
+            s += 2
+        if re.search(r"(test|mock|interface|/lib/|forge-std)", c["file"], re.I):
+            s -= 15
+        if c["signature"] in tried:
+            s -= 50
+        return s
+
+    best = max(uniq, key=score)
+    best = dict(best)
+    best["calldata"] = _zero_calldata(best["selector"], best["arg_types"]) or ""
+    best["analysis_grounded"] = bool(analysis.get("grounded"))
+    return best
+
+
+def honest_no_target_poc(agent_name, reason, picked=None, source_count=0):
+    """Non-empty PoC artifact for a truly un-aimable attempt.
+
+    It states what was missing, names the real function it would have
+    aimed at (if source supplied one), and exits 1 via a real assert on
+    the missing target — stored and denied, never a pass.
+    """
+    fn = (picked or {}).get("signature") or ""
+    fn_file = (picked or {}).get("file") or ""
+    return f'''#!/usr/bin/env python3
+"""Honest no-target PoC artifact ({agent_name}).
+Reason: {reason}
+Real function from fetched source/inventory: {fn or "none available"}
+Source file: {fn_file or "none available"}
+Fetched source files: {source_count}
+No address/function was invented to fill the gap; this exits 1.
+"""
+import json
+import os
+import sys
+
+TARGET_ADDRESS = os.environ.get("TARGET_CONTRACT_ADDRESS", "")
+TARGET_FUNCTION = {json.dumps(fn)}
+print("STRUCTURAL_ATTEMPT " + json.dumps({{
+    "agent": {json.dumps(agent_name)}, "target_address": TARGET_ADDRESS or None,
+    "target_function": TARGET_FUNCTION or None,
+    "outcome": "not_executed_no_target", "reason": {json.dumps(reason)},
+}}))
+assert TARGET_ADDRESS, "no real in-scope target address was provided; nothing demonstrated"
+sys.exit(1)
+'''
+
+
+def generate_bridge_poc(contract_address: str, bounty_title: str = "", picked: dict = None) -> str:
     """
     Generates a Python/JSON-RPC PoC script that queries live Base mainnet state via Alchemy.
     The PoC performs REAL on-chain assertions (code exists, balance/storage checks) and
@@ -178,9 +461,13 @@ def generate_bridge_poc(contract_address: str, bounty_title: str = "") -> str:
     an unauthorized state change.
     Exits 1 otherwise or if contract address is missing.
     """
+    _picked = picked or {}
+    _sig = json.dumps(_picked.get("signature", ""))
+    _file = json.dumps(_picked.get("file", ""))
+    _calldata = json.dumps(_picked.get("calldata", ""))
     return f"""# Sandbox Bridge Exploit PoC — Live Chain Verification
 # Target Contract: {contract_address or 'MISSING'}
-# Bounty: {bounty_title or 'Cross-Chain Bridge Vulnerability'}
+# Bounty: {bounty_title or 'unknown (not provided)'}
 
 import os
 import sys
@@ -188,6 +475,9 @@ import json
 import urllib.request
 
 TARGET_CONTRACT = "{contract_address}"
+TARGET_FUNCTION = {_sig}
+TARGET_FUNCTION_FILE = {_file}
+FUNCTION_CALLDATA = {_calldata}
 
 def get_alchemy_rpc_url() -> str:
     \"\"\"Resolves Base Mainnet Alchemy RPC URL from environment variables.\"\"\"
@@ -289,6 +579,25 @@ def verify_bridge_vulnerability() -> bool:
     # be zero would have passed. A pass requires a demonstrated
     # unauthorized state change, which read-only RPC calls cannot show.
     # Report the observation and exit 1.
+    # Structural probe (fix #12): call the REAL function picked from
+    # function_inventory/fetched source on the real target, log the
+    # outcome honestly. eth_call success/revert alone is NOT a
+    # vulnerability (permissionless functions exist by design).
+    if FUNCTION_CALLDATA:
+        probe = json_rpc_call(rpc_url, "eth_call",
+                              [{{"to": TARGET_CONTRACT, "data": FUNCTION_CALLDATA}}, "latest"])
+        print("STRUCTURAL_PROBE " + json.dumps({{
+            "function": TARGET_FUNCTION, "file": TARGET_FUNCTION_FILE,
+            "calldata": FUNCTION_CALLDATA,
+            "result": probe if isinstance(probe, str) else None,
+            "outcome": "returned" if isinstance(probe, str) and probe != "0x" else "reverted_or_empty",
+        }}))
+        if isinstance(probe, str) and len(probe) == 66:
+            print("RPC_VALUE " + json.dumps({{"method": "eth_call", "kind": "raw_uint256",
+                                              "value": int(probe, 16)}}))
+    else:
+        print("[*] No real function/calldata from source or inventory to probe.")
+
     print(f"[*] Analysis: StorageSlot0={{storage_slot_0}}, Balance={{balance_wei}} wei")
     print("[!] FAIL: Invariants held; no unauthorized state change demonstrated.")
     return False
@@ -312,59 +621,62 @@ async def run(comms=None, context: dict = None) -> dict:
     print(f"[{AGENT_NAME}] Phase 3: BRIDGE SPECIALIST analysis started...")
     
     payload = context or {}
-    bounty = payload.get("bounty", {})
-    bounty_title = bounty.get("bounty_title", "Bridge Analysis")
-    repo_url = payload.get("repo_url", "")
-    vulnerability_type = payload.get("vulnerability_type", "")
-    
-    # Extract real target contract address
-    contract_address = extract_target_contract(payload)
-
-    # No target, no PoC (fix #11 A-M11 — mirrors the Minter): the other
-    # specialists used to emit a full PoC + draft for an empty target.
+    ctx = extract_specialist_context(payload)
+    bounty_title = ctx["title"] or "unknown (not provided)"
+    repo_url = ctx["repo_url"]
+    vulnerability_type = str(payload.get("vulnerability_type")
+                             or ctx["bounty"].get("vulnerability_type") or "")
+    contract_address = ctx["contract_address"]
+    picked = pick_structural_function(
+        ctx, keywords=("bridge", "relay", "message", "deposit", "withdraw",
+                       "lock", "unlock", "mint", "burn", "send", "receive"))
+    # Every attempt writes a PoC (fix #12): with no real address, return
+    # an honest error PLUS the artifact, aimed at the real picked
+    # function when source supplied one. Nothing is invented.
     if not contract_address:
-        print(f"[{AGENT_NAME}] ❌ No target contract address — cannot generate a PoC.")
+        reason = ("No in-scope target contract address provided"
+                  + (f"; real function {picked['signature']} from "
+                     f"{picked['file'] or picked['origin']} could not be probed"
+                     if picked else "; no source function available either"))
+        print(f"[{AGENT_NAME}] ❌ {reason}.")
         return {
-            "agent_id": AGENT_ID,
-            "agent_name": AGENT_NAME,
-            "error": "No target contract/program address provided",
+            "agent_id": AGENT_ID, "agent_name": AGENT_NAME, "error": reason,
+            "poc_code": honest_no_target_poc(AGENT_NAME, reason, picked,
+                                             len(ctx["source_files"] or [])),
+            "draft": f"Bridge structural attempt not executed: {reason}.",
+            "target_file": (picked or {}).get("file", ""),
+            "target_function": (picked or {}).get("signature", ""),
+            "structural_attempt": True,
             "timestamp": datetime.utcnow().isoformat(),
         }
-
-    # Validate address if present
-    is_checksummed = validate_eip55_checksum(contract_address) if contract_address else False
-    
+    is_checksummed = validate_eip55_checksum(contract_address)
     bridge_validation = {
         "is_cross_chain": "bridge" in vulnerability_type.lower() or "cross-chain" in vulnerability_type.lower(),
         "target_contract": contract_address,
         "eip55_compliant": is_checksummed,
         "validated": bool(contract_address),
     }
-    
-    # Generate PoC using real JSON-RPC queries
-    poc_code = generate_bridge_poc(contract_address, bounty_title)
-    
+    poc_code = generate_bridge_poc(contract_address, bounty_title, picked)
     vulnerability_draft = (
-        f"### Phase 3 Bridge Vulnerability Draft: {bounty_title}\n\n"
+        f"### Phase 3 Bridge Structural Attempt: {bounty_title}\n\n"
         f"**Target Contract**: `{contract_address}`\n"
-        f"**Repository**: {repo_url}\n"
-        f"**Category**: Multi-Chain Bridge / Cross-Chain Messaging\n\n"
-        f"#### Vulnerability Analysis:\n"
-        f"1. **EIP-55 Compliance**: Address checksum status = {is_checksummed}.\n"
-        f"2. **On-chain observation**: Generated PoC directly queries Base mainnet RPC via Alchemy (`eth_getCode`, `eth_getBalance`, `eth_getStorageAt`) "
-        f"and reports what it observes. Read-only observations are never a pass: no vulnerability is claimed here beyond what the PoC demonstrates, "
-        f"and a zero storage slot is not a vulnerability."
+        f"**Repository**: {repo_url or 'not provided'}\n"
+        f"**Real function probed**: `{(picked or {}).get('signature') or 'none from source/inventory'}`"
+        f" in `{(picked or {}).get('file') or 'unknown file'}` "
+        f"(analysis grounded: {bool(ctx['analysis'].get('grounded'))})\n\n"
+        f"Read-only observations are never a pass: no vulnerability is claimed "
+        f"beyond what the PoC demonstrates, and a zero storage slot is not a vulnerability."
     )
-    
     result = {
-        "agent_id": AGENT_ID,
-        "agent_name": AGENT_NAME,
-        "bridge_validation": bridge_validation,
-        "poc_code": poc_code,
+        "agent_id": AGENT_ID, "agent_name": AGENT_NAME,
+        "bridge_validation": bridge_validation, "poc_code": poc_code,
         "draft": vulnerability_draft,
+        "target_file": (picked or {}).get("file", ""),
+        "target_function": (picked or {}).get("signature", ""),
+        "function_selector": (picked or {}).get("selector", ""),
+        "structural_attempt": True,
         "timestamp": datetime.utcnow().isoformat(),
     }
-    
     if comms:
         await comms.save_pipeline_log(
             "phase_3_bridge",

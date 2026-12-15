@@ -168,14 +168,20 @@ def _run_one_trial(sandbox_path: str, poc_file_path: str, trial_no: int) -> dict
             cwd=sandbox_path,
             env=_scrubbed_poc_env(sandbox_path),
         )
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as e:
         return {
-            "trial": trial_no,
-            "exit_code": 124,
-            "stdout": "",
+            "trial": trial_no, "exit_code": 124,
+            "stdout": e.stdout.decode() if isinstance(e.stdout, bytes) else (e.stdout or ""),
             "stderr": "Execution timeout",
             "execution_time_ms": TRIAL_TIMEOUT_SECONDS * 1000,
-            "agreed": False
+            "passed": False, "agreed": False,
+        }
+    except Exception as e:  # structured failure, never a crash/no-record
+        return {
+            "trial": trial_no, "exit_code": 1, "stdout": "",
+            "stderr": f"Trial execution error: {e}",
+            "execution_time_ms": round((time.time() - start_time) * 1000, 2),
+            "passed": False, "agreed": False,
         }
 
     execution_time_ms = (time.time() - start_time) * 1000
@@ -186,6 +192,7 @@ def _run_one_trial(sandbox_path: str, poc_file_path: str, trial_no: int) -> dict
         "stdout": result.stdout,
         "stderr": result.stderr,
         "execution_time_ms": round(execution_time_ms, 2),
+        "passed": result.returncode == 0,
         "agreed": result.returncode == 0
     }
 
@@ -208,7 +215,7 @@ def verify_poc_execution(sandbox_path: str, poc_script: str) -> dict:
                 "stdout": "",
                 "stderr": "Empty PoC: nothing to execute.",
                 "execution_time_ms": 0,
-                    "agreed": False,
+                    "passed": False, "agreed": False,
             }
             for n in (1, 2, 3)
         ]
@@ -217,7 +224,7 @@ def verify_poc_execution(sandbox_path: str, poc_script: str) -> dict:
             "stdout": "",
             "stderr": "Empty PoC: nothing to execute.",
             "execution_time_ms": 0,
-            "agreed": False,
+            "passed": False, "agreed": False,
             "triple_run_results": failed,
             "trials_passed": 0,
         }
@@ -266,61 +273,68 @@ def destroy_isolated_sandbox(sandbox_path: str) -> tuple[bool, str]:
     return True, destruction_proof_hash
 
 
+def _failed_trials(reason: str) -> list:
+    """Three structured failed trials for a PoC that was not executed
+    (scope violation / empty PoC): the record exists, nothing passed."""
+    return [{"trial": n, "exit_code": 1, "stdout": "", "stderr": reason,
+             "execution_time_ms": 0, "passed": False, "agreed": False}
+            for n in (1, 2, 3)]
+
+
 async def run(comms=None, context: dict = None) -> dict:
     """Watchdog lifecycle: Validate Scope -> Isolate Sandbox -> Guard Execution (x3) -> Wipe Sandbox"""
     payload = context or {}
     print(f"[{AGENT_NAME}] Phase 4: SANDBOX CREATION, FIREWALL & AUDIT Started...")
 
-    bounty = payload.get("bounty", {})
-    # No fake fallback URL: without a real repo target there is no scope.
+    bounty = payload.get("bounty", {}) if isinstance(payload.get("bounty"), dict) else {}
     repo_url = bounty.get("repo_url") or (payload.get("telemetry") or {}).get("repo_url") or ""
-    poc = payload.get("poc", "")
+    poc = payload.get("poc") or payload.get("poc_code") or ""
     target = payload.get("target") or {}
-    # ONLY the program's published in-scope list is scope proof
-    # (fix #11 A-M13). The target's own contract address is NOT scope
-    # proof — the old code put it in the list and passed itself.
-    in_scope_addresses = target.get("in_scope_addresses") or []
-    contract_address = target.get("contract_address") or ""
+    intel = payload.get("intel") or {}
+    in_scope_addresses = (target.get("in_scope_addresses")
+                          or intel.get("in_scope_addresses") or [])
+    contract_address = target.get("contract_address") or target.get("program_id") or ""
 
+    # Scope/empty failures still produce a full record (fix #12): three
+    # structured failed trials + real sandbox build/destruction hashes.
+    # The PoC is NOT executed on a scope violation.
+    error = ""
     if in_scope_addresses:
-        if not validate_target_scope(
-            bounty, repo_url, in_scope_addresses, contract_address
-        ):
-            return {
-                "error": (
-                    "Scope violation: target contract address is not on "
-                    "the program's published in-scope list"
-                )
-            }
-        scope_verified = True
-        scope_note = "Target is on the program's published in-scope list."
+        if not validate_target_scope(bounty, repo_url, in_scope_addresses, contract_address):
+            error = ("Scope violation: target contract address is not on "
+                     "the program's published in-scope list")
+            scope_verified, scope_note = False, error
+        else:
+            scope_verified = True
+            scope_note = "Target is on the program's published in-scope list."
     elif repo_url:
-        # The program publishes no in-scope list: record that
-        # EXPLICITLY instead of passing scope off as verified (A-M13).
-        # Execution proceeds (the repo is the only target on file) but
-        # the result carries scope_verified=False for downstream gates.
         scope_verified = False
-        scope_note = (
-            "NO_IN_SCOPE_LIST_PUBLISHED: program publishes no in-scope "
-            "asset list; scope NOT verified against a published list "
-            "(repo URL only)."
-        )
+        scope_note = ("NO_IN_SCOPE_LIST_PUBLISHED: program publishes no in-scope "
+                      "asset list; scope NOT verified against a published list "
+                      "(repo URL only).")
         print(f"[{AGENT_NAME}] Scope note: {scope_note}")
     else:
-        return {"error": "Scope violation: no in-scope address list and no repo_url target"}
-
-    if not poc or not poc.strip():
-        return {"error": "Empty PoC: nothing to execute", "triple_run_results": [], "trials_passed": 0}
+        error = "Scope violation: no in-scope address list and no repo_url target"
+        scope_verified, scope_note = False, error
+    if not error and (not poc or not poc.strip()):
+        error = "Empty PoC: nothing to execute"
 
     sandbox_path, build_hash = initialize_isolated_sandbox(repo_url)
     sandbox_id = os.path.basename(sandbox_path)
-
-    exec_results = verify_poc_execution(sandbox_path, poc)
-
-    destroyed, destroy_hash = destroy_isolated_sandbox(sandbox_path)
+    try:
+        if error:
+            trials = _failed_trials(error)
+            exec_results = {"exit_code": 1, "stdout": "", "stderr": error,
+                            "execution_time_ms": 0, "passed": False,
+                            "agreed": False, "triple_run_results": trials,
+                            "trials_passed": 0}
+        else:
+            exec_results = verify_poc_execution(sandbox_path, poc)
+    finally:
+        destroyed, destroy_hash = destroy_isolated_sandbox(sandbox_path)
     if not destroyed:
-        return {"error": "Sandbox destruction failure"}
-
+        error = error or "Sandbox destruction failure"
+        destroy_hash = destroy_hash or ""
     result = {
         "agent": AGENT_NAME,
         "phase": "sandbox_execution",
@@ -336,6 +350,8 @@ async def run(comms=None, context: dict = None) -> dict:
         # check runs, so nothing here claims leakage was prevented.
         # The network guard (allowlisted Alchemy hosts, scrubbed env)
         # is real; a verified prevention claim is not.
+        "error": error or None,
+        "sandbox_destroyed": destroyed,
         "scope_verified": scope_verified,
         "scope_note": scope_note,
         "timestamp": datetime.utcnow().isoformat()

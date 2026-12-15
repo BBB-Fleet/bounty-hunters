@@ -19,11 +19,18 @@ from datetime import datetime
 AGENT_ID = 7
 AGENT_NAME = "B2 Minter Specialist"
 
+try:
+    from agents.b2_3_bridge import (extract_specialist_context,
+                                    honest_no_target_poc, pick_structural_function)
+except ImportError:  # standalone module execution
+    from b2_3_bridge import (extract_specialist_context,
+                             honest_no_target_poc, pick_structural_function)
+
 
 def _generate_executable_python_poc(target_address: str, title: str, repo_url: str,
                                     target_function: str = "",
                                     function_selector: str = "",
-                                    target_file: str = "") -> str:
+                                    target_file: str = "", picked: dict = None) -> str:
     """
     Generates a STANDALONE python script string that verifies on-chain EVM target state
     via Alchemy JSON-RPC HTTPS (stdlib only: urllib.request + json).
@@ -33,8 +40,8 @@ def _generate_executable_python_poc(target_address: str, title: str, repo_url: s
     2. Calls eth_getCode to verify contract deployment (exit 1 if missing or '0x')
     3. Performs on-chain reads (eth_call / eth_getStorageAt) to verify target state
     4. Logs every observed on-chain value with its TRUE unit (fix #11
-       A-M4): a storage-slot word is a raw uint256, totalSupply is in
-       token units, a grounded function's return is a raw uint256.
+       A-M4): a storage-slot word is a raw uint256 and a probed
+       function's return is a raw uint256.
        None of these is a wei transfer and none is labelled "wei".
        Values obtained from RPC are also emitted as structured
        `RPC_VALUE {"method": ..., "kind": ..., "value": <int>}` lines
@@ -46,7 +53,7 @@ def _generate_executable_python_poc(target_address: str, title: str, repo_url: s
     5. When the source analysis grounded a target function (fix #9), calls
        its real selector and logs the integer result.
     6. Exits 0 ONLY on a demonstrated unauthorized state change.
-       Read-only on-chain reads (storage slots, owner(), totalSupply)
+       Read-only on-chain reads (storage slots, owner(), eth_call probe)
        can only OBSERVE state: a zero storage slot or a zero owner()
        is exactly the state of a contract whose ownership was
        RENOUNCED (a deliberate hardening step), not a vulnerability,
@@ -73,7 +80,8 @@ import urllib.error
 TARGET_ADDRESS = "{target_address}".strip()
 TITLE = {json.dumps(title)}
 TARGET_FUNCTION = {json.dumps(target_function)}
-FUNCTION_SELECTOR = {json.dumps(function_selector)}
+FUNCTION_SELECTOR = {json.dumps(function_selector or (picked or {}).get("selector", ""))}
+FUNCTION_CALLDATA = {json.dumps((picked or {}).get("calldata", ""))}
 
 def get_alchemy_url():
     key = (
@@ -147,7 +155,6 @@ def verify():
     # whenever any read returned a non-None value — i.e. whenever the
     # contract merely existed and answered RPC — so every deployed
     # contract "verified". That tautology is removed (fix #6).
-    title_lower = TITLE.lower()
     slot0 = rpc_call(url, "eth_getStorageAt", [TARGET_ADDRESS, "0x0", "latest"])
     owner_res = rpc_call(url, "eth_call", [{{"to": TARGET_ADDRESS, "data": "0x8da5cb5b"}}, "latest"])
     print(f"[*] Storage slot 0: {{slot0}}")
@@ -162,7 +169,14 @@ def verify():
     # real function in the fetched source; call its selector and log the
     # integer result. A revert/empty result is "no signal", not a pass.
     if FUNCTION_SELECTOR:
-        fn_res = rpc_call(url, "eth_call", [{{"to": TARGET_ADDRESS, "data": FUNCTION_SELECTOR}}, "latest"])
+        # Structural probe (fix #12): real selector/calldata for the real
+        # function picked from inventory/source; outcome logged honestly,
+        # eth_call success alone is never a vulnerability pass.
+        fn_res = rpc_call(url, "eth_call", [{{"to": TARGET_ADDRESS, "data": FUNCTION_CALLDATA or FUNCTION_SELECTOR}}, "latest"])
+        print("STRUCTURAL_PROBE " + json.dumps({{"function": TARGET_FUNCTION,
+            "calldata": FUNCTION_CALLDATA or FUNCTION_SELECTOR,
+            "result": fn_res if isinstance(fn_res, str) else None,
+            "outcome": "returned" if isinstance(fn_res, str) and fn_res != "0x" else "reverted_or_empty"}}))
         fn_int = _as_uint256(fn_res)
         if fn_int is not None:
             # True unit: a raw uint256 return value, NOT wei (fix #11 A-M4).
@@ -170,24 +184,6 @@ def verify():
             print("RPC_VALUE " + json.dumps({{"method": "eth_call", "kind": "raw_uint256", "value": fn_int}}))
         else:
             print(f"[*] Function {{TARGET_FUNCTION}}() returned no uint256 value: {{fn_res}}")
-
-    if "4337" in title_lower or "paymaster" in title_lower:
-        # getDeposit() selector 0xc399ec88 — observed, not a pass condition.
-        res = rpc_call(url, "eth_call", [{{"to": TARGET_ADDRESS, "data": "0xc399ec88"}}, "latest"])
-        print(f"[*] Paymaster getDeposit response: {{res}}")
-
-    elif "permit2" in title_lower or "router" in title_lower or "allowance" in title_lower:
-        print(f"[*] Router storage slot 0: {{slot0}}")
-
-    else:
-        # totalSupply() 0x18160ddd — observed, not a pass condition.
-        total_supply_res = rpc_call(url, "eth_call", [{{"to": TARGET_ADDRESS, "data": "0x18160ddd"}}, "latest"])
-        print(f"[*] totalSupply() call result: {{total_supply_res}}")
-        supply_int = _as_uint256(total_supply_res)
-        if supply_int is not None:
-            # True unit: token units, NOT wei (fix #11 A-M4).
-            print(f"[*] totalSupply (token units): {{supply_int}}")
-            print("RPC_VALUE " + json.dumps({{"method": "eth_call", "kind": "token_units", "value": supply_int}}))
 
     # No read-only pass condition exists (fix #11 A-H2): a zero storage
     # slot, or owner() returning the zero address, is exactly the state
@@ -206,7 +202,7 @@ if __name__ == "__main__":
     return script
 
 
-def generate_dynamic_poc_and_draft(target_title: str, repo_url: str, contract_address: str = "", source_files: list = None, analysis: dict = None) -> tuple[str, str, str]:
+def generate_dynamic_poc_and_draft(target_title: str, repo_url: str, contract_address: str = "", source_files: list = None, analysis: dict = None, picked: dict = None) -> tuple[str, str, str]:
     """
     Generates (target_file, vulnerability_draft, executable_python_poc).
 
@@ -230,30 +226,23 @@ def generate_dynamic_poc_and_draft(target_title: str, repo_url: str, contract_ad
     demonstrates it). The PoC calls the grounded function's selector.
     """
     analysis = analysis or {}
-    title_lower = (target_title or "").lower()
     target_addr = contract_address or ""
-
+    # No keyword-invented bug class or file (fix #12): the old draft
+    # guessed "Paymaster.sol / UniversalRouter.sol / YieldVault.sol" and
+    # a reentrancy/paymaster/permit2 class from the program title alone.
+    # The attempt is aimed at the real picked function, or says none.
     if analysis.get("grounded"):
-        vuln_class = (
-            f"{analysis.get('vulnerability_class', 'other')} "
-            f"(source analysis, UNVERIFIED)"
-        )
-        suspected = (
-            f"{analysis.get('target_file')} "
-            f"{analysis.get('target_function')}() "
-            f"lines {analysis.get('line_start')}-{analysis.get('line_end')} "
-            f"(grounded in fetched source)"
-        )
-    elif "4337" in title_lower or "paymaster" in title_lower:
-        vuln_class = "ERC-4337 Paymaster signature validation (hypothesis)"
-        suspected = "contracts/core/Paymaster.sol (title keyword match — NOT confirmed from source)"
-    elif "permit2" in title_lower or "router" in title_lower or "allowance" in title_lower:
-        vuln_class = "Permit2 / router allowance handling (hypothesis)"
-        suspected = "contracts/routers/UniversalRouter.sol (title keyword match — NOT confirmed from source)"
+        vuln_class = f"{analysis.get('vulnerability_class', 'other')} (source analysis, UNVERIFIED)"
+        suspected = (f"{analysis.get('target_file')} {analysis.get('target_function')}() "
+                     f"lines {analysis.get('line_start')}-{analysis.get('line_end')} "
+                     f"(grounded in fetched source)")
+    elif picked:
+        vuln_class = "unclassified — structural attempt, no grounded hypothesis"
+        suspected = (f"{picked.get('signature')} in {picked.get('file') or 'unknown file'} "
+                     f"(real function from {picked.get('origin')}; analysis ungrounded)")
     else:
-        vuln_class = "State update after external call / reentrancy (hypothesis)"
-        suspected = "contracts/vaults/YieldVault.sol (title keyword match — NOT confirmed from source)"
-
+        vuln_class = "unclassified — no source function available"
+        suspected = "none — no function confirmed from fetched source/inventory"
     # Prefer the analysis's grounded file, then a real file from fetched
     # source, over the keyword guess.
     target_file = analysis.get("target_file") or ""
@@ -270,7 +259,8 @@ def generate_dynamic_poc_and_draft(target_title: str, repo_url: str, contract_ad
     # labelled hypothesis, not as a fact.
 
     hypothesis_text = analysis.get("hypothesis") or (
-        "The class above is a keyword-based hypothesis from the program title. "
+        "No grounded hypothesis: this is a structural attempt on the real "
+        "function above. "
         "It is NOT evidence of a vulnerability. The executable PoC verifies on-chain "
         "state via Alchemy with read-only calls only: it observes state and "
         "exits 1 unless an unauthorized state change is demonstrated. "
@@ -301,7 +291,7 @@ def generate_dynamic_poc_and_draft(target_title: str, repo_url: str, contract_ad
         f"Target contract: {target_addr or 'NOT PROVIDED — no PoC demonstration possible without a real address'}\n"
         f"Repository: {repo_url or 'not provided'}\n"
         f"Suspected file: {target_file or 'unknown — no file confirmed from fetched source'}\n"
-        f"Keyword hypothesis (NOT confirmed from source): {suspected}\n"
+        f"Function aimed at (NOT a confirmed vulnerability): {suspected}\n"
         f"Hypothesized class: {vuln_class}\n\n"
         f"{hypothesis_text}\n\n"
         f"--- FOUNDRY REFERENCE TEST (DOCUMENTATION ONLY — not executed) ---\n"
@@ -315,9 +305,9 @@ def generate_dynamic_poc_and_draft(target_title: str, repo_url: str, contract_ad
 
     poc_code = _generate_executable_python_poc(
         target_addr, target_title, repo_url,
-        target_function=analysis.get("target_function", ""),
+        target_function=(picked or {}).get("signature") or analysis.get("target_function", ""),
         function_selector=analysis.get("function_selector", ""),
-        target_file=target_file,
+        target_file=target_file, picked=picked,
     )
     return target_file, draft, poc_code
 
@@ -326,50 +316,38 @@ async def run(comms=None, context: dict = None) -> dict:
     payload = context or {}
     print(f"[{AGENT_NAME}] Phase 3: SMART CONTRACT DOMAIN TRIAGE started...")
 
-    target_info = payload.get("target") or {}
-    contract_address = (
-        target_info.get("contract_address")
-        or payload.get("contract_address")
-        or payload.get("target_address")
-        or ""
-    )
-    # No fake fallback repo: without a real repo_url there is no target.
-    repo_url = payload.get("repo_url") or ""
-    target_title = payload.get("bounty_title") or payload.get("title") or "Smart Contract Vulnerability"
-
-    # Actually fetched source, when the runner supplies it.
-    intel = payload.get("intel") or {}
-    repo_data = intel.get("repo_data") or {} if isinstance(intel, dict) else {}
-    source_files = repo_data.get("source_files", []) if isinstance(repo_data, dict) else []
-
-    # Grounded source analysis (fix #9), when the runner ran one: it
-    # carries the real target file/function/selector for the PoC.
-    analysis = (
-        (payload.get("target") or {}).get("analysis")
-        or payload.get("analysis")
-        or (intel.get("analysis") if isinstance(intel, dict) else None)
-        or {}
-    )
-
-    # Without a real target address there is no PoC to generate: the
-    # old code substituted the zero address and wrote a PoC against it.
+    ctx = extract_specialist_context(payload)
+    contract_address = ctx["contract_address"]
+    repo_url = ctx["repo_url"]
+    target_title = ctx["title"] or "unknown (not provided)"
+    source_files = ctx["source_files"]
+    analysis = ctx["analysis"]
+    picked = pick_structural_function(
+        ctx, keywords=("mint", "withdraw", "deposit", "transfer", "approve",
+                       "claim", "burn", "redeem", "execute"))
     if not contract_address:
-        print(f"[{AGENT_NAME}] ❌ No target contract address — cannot generate a PoC.")
+        reason = ("No in-scope target contract address provided"
+                  + (f"; real function {picked['signature']} from "
+                     f"{picked['file'] or picked['origin']} could not be probed"
+                     if picked else "; no source function available either"))
+        print(f"[{AGENT_NAME}] ❌ {reason}.")
         return {
-            "agent_id": AGENT_ID,
-            "agent_name": AGENT_NAME,
-            "agent": AGENT_NAME,
-            "phase": "specialist_triage",
-            "error": "No target contract/program address provided",
+            "agent_id": AGENT_ID, "agent_name": AGENT_NAME, "agent": AGENT_NAME,
+            "phase": "specialist_triage", "error": reason,
+            "poc_code": honest_no_target_poc(AGENT_NAME, reason, picked,
+                                             len(source_files or [])),
+            "draft": f"Minter structural attempt not executed: {reason}.",
+            "target_file": (picked or {}).get("file", ""),
+            "target_function": (picked or {}).get("signature", ""),
+            "structural_attempt": True,
             "timestamp": datetime.utcnow().isoformat(),
         }
-
     target_file, draft_text, poc_code = generate_dynamic_poc_and_draft(
         target_title=target_title,
         repo_url=repo_url,
         contract_address=contract_address,
         source_files=source_files,
-        analysis=analysis,
+        analysis=analysis, picked=picked,
     )
 
     timestamp = datetime.utcnow().isoformat()
@@ -384,6 +362,9 @@ async def run(comms=None, context: dict = None) -> dict:
         "contract_address": contract_address,
         "poc_code": poc_code,
         "draft": draft_text,
+        "target_function": (picked or {}).get("signature", ""),
+        "function_selector": (picked or {}).get("selector", ""),
+        "structural_attempt": True,
         "timestamp": timestamp,
     }
 

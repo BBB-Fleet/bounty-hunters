@@ -44,6 +44,8 @@ async def setup_db():
             consensus_trials INT DEFAULT 0,
             attempt_count INT DEFAULT 0,
             poc_code TEXT,
+            trial_results JSONB,
+            source_analysis JSONB,
             formatted_submission TEXT,
             pipeline_standards TEXT,
             evidence_chain_hash TEXT,
