@@ -4,8 +4,15 @@ import time
 import asyncio
 import aiohttp
 from core.bounty_shared_config import (
-    GROQ_API_KEY,
+    GEMINI_BASE_URL,
+    GEMINI_MODEL_FAST,
+    GEMINI_MODEL_QUALITY,
+    GROQ_BASE_URL,
     GROQ_MODEL_FAST,
+    GROQ_MODEL_QUALITY,
+    NVIDIA_BASE_URL,
+    NVIDIA_MODEL_FAST,
+    NVIDIA_MODEL_QUALITY,
     OLLAMA_BASE_URL,
     OLLAMA_MODEL,
 )
@@ -15,15 +22,36 @@ last_request_time = 0
 # Fix #12 (§5, §7): token accounting + pre-flight sizing. Run #388 got
 # HTTP 413s because requests were sent known-oversize (4000 output
 # tokens on top of large excerpts) and no usage was ever recorded, so
-# the pipeline could not see its budget. The budget defaults to 8000
-# tokens per request — the free-tier 8K TPM evidence in
-# core/source_analysis.py — and is NOT raised here on a guess; set
-# GROQ_REQUEST_TOKEN_BUDGET only from a verified plan limit.
+# the pipeline could not see its budget.
+#
+# LLM switch (Dec 15, 2026, Blade's pick): provider chain
+#   NVIDIA NIM GLM-5.3-Flash (free, big) -> Gemini Flash-Lite (free)
+#   -> Groq (existing) -> local Ollama only when NO cloud key is set.
+# Groq free's 200K tokens/day cannot feed one 16-bounty run
+# (200-300K tokens); NIM/Gemini contexts are far larger, so their
+# per-request budget is 32K. Groq keeps its 8K free-tier budget.
+# A provider whose key env is missing is skipped (logged in the
+# usage record's attempts), never an error. Fall through on
+# 429/402/401/403/404/5xx/timeout. Only when the WHOLE chain is
+# exhausted on cap-type failures does query_llm return None, which
+# the runner surfaces as LLM_CAP_EXHAUSTED with an honest NO-POC
+# artifact — fail closed, no evasion, no fabricated PoC.
 DEFAULT_GROQ_REQUEST_TOKEN_BUDGET = 8000
+DEFAULT_CLOUD_REQUEST_TOKEN_BUDGET = 32000
 MIN_MAX_TOKENS = 512
+
+# Statuses that mean "this provider cannot serve now, try the next".
+# 429/402 are cap-type (rate limit / quota / billing); 401/403/404
+# are key/model problems — falling through is still correct, but
+# they are not cap exhaustion by themselves.
+_CAP_STATUSES = {402, 429}
+_FALLTHROUGH_STATUSES = {401, 402, 403, 404, 429}
 
 # Usage accounting: one record per query_llm call (not per retry).
 # LAST_USAGE is the most recent record; _usage_log accumulates.
+# Each record names the serving provider+model and carries an
+# `attempts` list (one entry per provider tried) so per-provider
+# token accounting is visible in run logs / Neon payloads.
 LAST_USAGE = None
 _usage_log = []
 
@@ -51,12 +79,18 @@ def _record_usage(record):
     return record
 
 
-def _request_token_budget():
+def _budget_from_env(name, default):
     try:
-        budget = int(os.environ.get("GROQ_REQUEST_TOKEN_BUDGET", ""))
+        budget = int(os.environ.get(name, ""))
     except (TypeError, ValueError):
-        return DEFAULT_GROQ_REQUEST_TOKEN_BUDGET
-    return budget if budget > 0 else DEFAULT_GROQ_REQUEST_TOKEN_BUDGET
+        return default
+    return budget if budget > 0 else default
+
+
+def _request_token_budget():
+    """Groq budget (kept for compatibility with fix #12 callers)."""
+    return _budget_from_env(
+        "GROQ_REQUEST_TOKEN_BUDGET", DEFAULT_GROQ_REQUEST_TOKEN_BUDGET)
 
 
 def estimate_tokens(text):
@@ -64,7 +98,7 @@ def estimate_tokens(text):
     return (len(text or "") + 3) // 4
 
 
-_TRUNCATION_MARKER = "\n...[prompt middle truncated to fit Groq request budget]...\n"
+_TRUNCATION_MARKER = "\n...[prompt middle truncated to fit LLM request budget]...\n"
 
 
 def _truncate_middle(text, max_chars):
@@ -85,15 +119,15 @@ def _truncate_middle(text, max_chars):
 
 
 def _fit_to_budget(prompt, system_prompt, max_tokens, budget):
-    """Size one Groq request to `budget` estimated total tokens.
+    """Size one request to `budget` estimated total tokens.
 
     Returns (prompt, max_tokens, sized_to_fit). When the estimated
     input tokens + max_tokens exceed the budget, the excess is split:
     max_tokens is reduced (floor MIN_MAX_TOKENS) and the prompt middle
     is truncated for the rest. Raises ValueError when the request
-    cannot be made to fit at all — the caller records a failed-to-size
-    analysis and proceeds structurally; an oversize request is never
-    sent (spec §7).
+    cannot be made to fit at all — the caller then tries the next
+    provider (bigger budget) and only gives up when none can fit;
+    an oversize request is never sent.
     """
     max_tokens = int(max_tokens)
     # The 512 floor bounds reductions; a caller that asked for less
@@ -124,7 +158,7 @@ def _fit_to_budget(prompt, system_prompt, max_tokens, budget):
     if allowed_prompt_chars < 200:
         raise ValueError(
             "LLM request cannot be sized to fit the "
-            f"{budget}-token Groq request budget "
+            f"{budget}-token request budget "
             f"(estimated input {input_tokens} tokens, system prompt "
             f"{len(system_prompt or '')} chars); not sent"
         )
@@ -140,155 +174,302 @@ def _fit_to_budget(prompt, system_prompt, max_tokens, budget):
     if estimate_tokens(system_prompt) + estimate_tokens(sized_prompt) + new_max > budget:
         raise ValueError(
             "LLM request cannot be sized to fit the "
-            f"{budget}-token Groq request budget; not sent"
+            f"{budget}-token request budget; not sent"
         )
     return sized_prompt, new_max, True
 
 
-async def query_llm(prompt: str, system_prompt: str = '', temperature: float = 0.7, max_tokens: int = 1024, model: str = None) -> str:
-    """
-    Query the fleet LLM. Groq when GROQ_API_KEY is set, else local Ollama.
+def _provider_chain():
+    """Ordered cloud providers with a key present.
 
-    `model` selects the Groq model; default is GROQ_MODEL_FAST
-    ("openai/gpt-oss-20b"). Pass GROQ_MODEL_QUALITY ("openai/gpt-oss-120b")
-    for the heavier reasoning calls. Both IDs were verified 2026-12-04
-    against Groq's Supported Models / deprecation pages (fix #4): the old
-    llama3-70b-8192 and llama-3.1-8b-instant IDs were shut down
-    2025-08-30 and 2026-08-16 for free/developer-tier usage.
-
-    Return type is unchanged (the content string; None when Groq 429s
-    are exhausted). Token usage for every call is recorded in
-    LAST_USAGE / get_usage_log() instead of being discarded.
+    Keys are read from the environment at call time (not import
+    time) so tests and secret rotation behave. FLEET_LLM_PRIMARY
+    (nvidia|gemini|groq) moves that provider to the front; the
+    rest keep their default order. Providers without a key are
+    returned separately as skipped so the usage record shows why
+    the chain was shorter than configured.
     """
+    specs = [
+        {
+            "name": "nvidia",
+            "base_url": os.environ.get("NVIDIA_BASE_URL", NVIDIA_BASE_URL),
+            "key": os.environ.get("NVIDIA_API_KEY"),
+            "key_env": "NVIDIA_API_KEY",
+            "model_fast": os.environ.get("NVIDIA_MODEL_FAST", NVIDIA_MODEL_FAST),
+            "model_quality": os.environ.get(
+                "NVIDIA_MODEL_QUALITY", NVIDIA_MODEL_QUALITY),
+            "budget": _budget_from_env(
+                "NVIDIA_REQUEST_TOKEN_BUDGET",
+                DEFAULT_CLOUD_REQUEST_TOKEN_BUDGET),
+            "timeout": 120,
+        },
+        {
+            "name": "gemini",
+            "base_url": os.environ.get("GEMINI_BASE_URL", GEMINI_BASE_URL),
+            "key": os.environ.get("GEMINI_API_KEY"),
+            "key_env": "GEMINI_API_KEY",
+            "model_fast": os.environ.get("GEMINI_MODEL_FAST", GEMINI_MODEL_FAST),
+            "model_quality": os.environ.get(
+                "GEMINI_MODEL_QUALITY", GEMINI_MODEL_QUALITY),
+            "budget": _budget_from_env(
+                "GEMINI_REQUEST_TOKEN_BUDGET",
+                DEFAULT_CLOUD_REQUEST_TOKEN_BUDGET),
+            "timeout": 120,
+        },
+        {
+            "name": "groq",
+            "base_url": os.environ.get("GROQ_BASE_URL", GROQ_BASE_URL),
+            "key": os.environ.get("GROQ_API_KEY"),
+            "key_env": "GROQ_API_KEY",
+            "model_fast": GROQ_MODEL_FAST,
+            "model_quality": GROQ_MODEL_QUALITY,
+            "budget": _request_token_budget(),
+            "timeout": 60,
+        },
+    ]
+    primary = (os.environ.get("FLEET_LLM_PRIMARY") or "nvidia").strip().lower()
+    names = [s["name"] for s in specs]
+    if primary in names:
+        specs.sort(key=lambda s: 0 if s["name"] == primary else 1)
+    chain = [s for s in specs if s["key"]]
+    skipped = [
+        {"provider": s["name"], "skipped": f"{s['key_env']} not set"}
+        for s in specs if not s["key"]
+    ]
+    return chain, skipped
+
+
+async def _pace():
+    """Keep >=2s between LLM requests (existing fleet pacing)."""
     global last_request_time
+    current_time = time.time()
+    time_since_last = current_time - last_request_time
+    if time_since_last < 2.0:
+        await asyncio.sleep(2.0 - time_since_last)
+    last_request_time = time.time()
 
-    use_groq = bool(GROQ_API_KEY)
-    sized_to_fit = False
-    budget = _request_token_budget() if use_groq else None
-    effective_model = (model or GROQ_MODEL_FAST) if use_groq else OLLAMA_MODEL
 
-    if use_groq:
-        # Pre-flight sizing BEFORE sending (spec §7): never send a
-        # request known to exceed the per-request budget.
+async def _call_provider(provider, prompt, system_prompt, temperature,
+                         max_tokens, quality):
+    """One provider, with small retries. Returns (content, attempt).
+
+    content is None when this provider cannot serve; attempt records
+    provider/model/status/error and whether the failure was cap-type.
+    Raises nothing — chain logic lives in query_llm.
+    """
+    model = provider["model_quality"] if quality else provider["model_fast"]
+    attempt = {
+        "provider": provider["name"],
+        "model": model,
+        "budget": provider["budget"],
+        "status": None,
+        "error": None,
+        "cap": False,
+        "sized_to_fit": False,
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "total_tokens": None,
+    }
+    try:
+        sized_prompt, sized_max, sized_to_fit = _fit_to_budget(
+            prompt, system_prompt, max_tokens, provider["budget"])
+    except ValueError as e:
+        attempt["error"] = str(e)[:200]
+        attempt["fit_error"] = True
+        return None, attempt
+    attempt["sized_to_fit"] = sized_to_fit
+    attempt["max_tokens"] = sized_max
+    attempt["estimated_input_tokens"] = (
+        estimate_tokens(system_prompt) + estimate_tokens(sized_prompt))
+
+    url = provider["base_url"].rstrip("/") + "/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {provider['key']}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": sized_prompt},
+        ],
+        "temperature": temperature,
+        "max_tokens": sized_max,
+    }
+    attempt["request_bytes"] = len(json.dumps(payload).encode("utf-8"))
+
+    # Two tries per provider: a 429/5xx/timeout gets one short
+    # backoff, then the chain moves on — sleeping a full minute per
+    # provider (old Groq-only behavior) would stall every attempt
+    # when a daily cap is simply gone.
+    for try_index in range(2):
         try:
-            prompt, max_tokens, sized_to_fit = _fit_to_budget(
-                prompt, system_prompt, max_tokens, budget
-            )
-        except ValueError as e:
-            _record_usage({
-                "model": effective_model,
-                "provider": "groq",
-                "prompt_tokens": None,
-                "completion_tokens": None,
-                "total_tokens": None,
-                "request_bytes": None,
-                "sized_to_fit": False,
-                "estimated_input_tokens": (
-                    estimate_tokens(system_prompt) + estimate_tokens(prompt)
-                ),
-                "max_tokens": max_tokens,
-                "budget": budget,
-                "error": str(e),
-            })
-            raise
+            await _pace()
+            async with aiohttp.ClientSession() as session:
+                async with session.post(
+                        url, headers=headers, json=payload,
+                        timeout=provider["timeout"]) as resp:
+                    attempt["status"] = resp.status
+                    if resp.status in _FALLTHROUGH_STATUSES or resp.status >= 500:
+                        attempt["cap"] = resp.status in _CAP_STATUSES
+                        attempt["error"] = f"HTTP {resp.status}"
+                        if try_index == 0 and resp.status not in (401, 403, 404):
+                            await asyncio.sleep(2.0)
+                            continue
+                        return None, attempt
+                    resp.raise_for_status()
+                    data = await resp.json()
+                    usage = data.get("usage") or {}
+                    attempt["prompt_tokens"] = usage.get("prompt_tokens")
+                    attempt["completion_tokens"] = usage.get("completion_tokens")
+                    attempt["total_tokens"] = usage.get("total_tokens")
+                    content = data["choices"][0]["message"]["content"]
+                    return content, attempt
+        except Exception as e:
+            attempt["error"] = str(e)[:200]
+            if try_index == 0:
+                await asyncio.sleep(2.0)
+                continue
+            return None, attempt
+    return None, attempt
 
-        current_time = time.time()
-        time_since_last = current_time - last_request_time
-        if time_since_last < 2.0:
-            await asyncio.sleep(2.0 - time_since_last)
-        last_request_time = time.time()
 
-        url = "https://api.groq.com/openai/v1/chat/completions"
-        headers = {
-            "Authorization": f"Bearer {GROQ_API_KEY}",
-            "Content-Type": "application/json"
-        }
-        payload = {
-            "model": effective_model,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": prompt}
-            ],
-            "temperature": temperature,
-            "max_tokens": max_tokens
-        }
-    else:
-        url = f"{OLLAMA_BASE_URL}/api/generate"
-        headers = {"Content-Type": "application/json"}
-        payload = {
-            "model": OLLAMA_MODEL,
-            "system": system_prompt,
-            "prompt": prompt,
-            "stream": False,
-            "options": {
-                "temperature": temperature,
-                "num_predict": max_tokens
-            }
-        }
-
+async def _query_ollama(prompt, system_prompt, temperature, max_tokens,
+                        attempts):
+    """Local Ollama — only when no cloud key is configured at all
+    (Fleet 1 / local dev). Never a silent substitute in Actions:
+    there, at least GROQ_API_KEY is set, so the chain runs."""
+    url = f"{OLLAMA_BASE_URL}/api/generate"
+    payload = {
+        "model": OLLAMA_MODEL,
+        "system": system_prompt,
+        "prompt": prompt,
+        "stream": False,
+        "options": {"temperature": temperature, "num_predict": max_tokens},
+    }
     usage_record = {
-        "model": effective_model,
-        "provider": "groq" if use_groq else "ollama",
+        "model": OLLAMA_MODEL,
+        "provider": "ollama",
         "prompt_tokens": None,
         "completion_tokens": None,
         "total_tokens": None,
         "request_bytes": len(json.dumps(payload).encode("utf-8")),
-        "sized_to_fit": sized_to_fit,
+        "sized_to_fit": False,
         "estimated_input_tokens": (
-            estimate_tokens(system_prompt) + estimate_tokens(prompt)
-        ),
+            estimate_tokens(system_prompt) + estimate_tokens(prompt)),
         "max_tokens": max_tokens,
-        "budget": budget,
+        "budget": None,
+        "attempts": attempts,
     }
-
-    retries = 3
-    for attempt in range(retries):
+    last_error = None
+    for try_index in range(3):
         try:
             async with aiohttp.ClientSession() as session:
-                async with session.post(url, headers=headers, json=payload, timeout=60) as resp:
-                    if resp.status == 429:
-                        # Groq's per-minute token budget is the usual
-                        # trip (Dec 9: a practice cycle plus three Sky
-                        # analyses in ~20s exhausted it). A 1-4s backoff
-                        # cannot clear a per-minute window, so sleep a
-                        # full minute on the first 429; later 429s keep
-                        # the short backoff — if the budget is daily,
-                        # no wait helps and the caller fails closed.
-                        wait = 60.0 if attempt == 0 else 2 ** attempt
-                        await asyncio.sleep(wait)
-                        continue
+                async with session.post(
+                        url, headers={"Content-Type": "application/json"},
+                        json=payload, timeout=60) as resp:
                     resp.raise_for_status()
                     data = await resp.json()
-
-                    if use_groq:
-                        usage = data.get("usage") or {}
-                        usage_record["prompt_tokens"] = usage.get("prompt_tokens")
-                        usage_record["completion_tokens"] = usage.get("completion_tokens")
-                        usage_record["total_tokens"] = usage.get("total_tokens")
-                        content = data['choices'][0]['message']['content']
-                    else:
-                        usage_record["prompt_tokens"] = data.get("prompt_eval_count")
-                        usage_record["completion_tokens"] = data.get("eval_count")
-                        if (
-                            usage_record["prompt_tokens"] is not None
-                            and usage_record["completion_tokens"] is not None
-                        ):
-                            usage_record["total_tokens"] = (
-                                usage_record["prompt_tokens"]
-                                + usage_record["completion_tokens"]
-                            )
-                        content = data['response']
+                    usage_record["prompt_tokens"] = data.get("prompt_eval_count")
+                    usage_record["completion_tokens"] = data.get("eval_count")
+                    if (usage_record["prompt_tokens"] is not None
+                            and usage_record["completion_tokens"] is not None):
+                        usage_record["total_tokens"] = (
+                            usage_record["prompt_tokens"]
+                            + usage_record["completion_tokens"])
                     _record_usage(usage_record)
-                    return content
+                    return data["response"]
         except Exception as e:
-            if attempt == retries - 1:
-                usage_record["error"] = str(e)[:200]
-                _record_usage(usage_record)
-                raise e
-            await asyncio.sleep(2 ** attempt)
-
-    # Retries exhausted on 429: fail closed (None), as before, but the
-    # call is still accounted.
-    usage_record["error"] = "rate limit exhausted (429)"
+            last_error = e
+            if try_index < 2:
+                await asyncio.sleep(2 ** try_index)
+    usage_record["error"] = str(last_error)[:200]
     _record_usage(usage_record)
-    return None
+    raise last_error
+
+
+async def query_llm(prompt: str, system_prompt: str = '', temperature: float = 0.7, max_tokens: int = 1024, model: str = None) -> str:
+    """
+    Query the fleet LLM through the provider chain (Dec 15, 2026):
+    NVIDIA NIM GLM-5.3-Flash -> Gemini Flash-Lite -> Groq, skipping
+    providers whose key env is missing; local Ollama only when no
+    cloud key is set at all.
+
+    `model` keeps its old meaning for callers: pass
+    GROQ_MODEL_QUALITY ("openai/gpt-oss-120b") for the quality tier,
+    anything else (incl. GROQ_MODEL_FAST / None) is the fast tier.
+    Each provider maps the tier to its own model ID.
+
+    Return type is unchanged: the content string, or None when the
+    whole chain is cap-exhausted (429/402 everywhere it could be
+    tried) — the runner surfaces that as LLM_CAP_EXHAUSTED and
+    stages the honest NO-POC artifact. Non-cap failures across the
+    whole chain raise, fail-closed, as before. Token usage for
+    every call is recorded in LAST_USAGE / get_usage_log(), naming
+    the serving provider and every provider attempt.
+    """
+    quality = model == GROQ_MODEL_QUALITY
+    chain, skipped = _provider_chain()
+    attempts = list(skipped)
+
+    if not chain:
+        return await _query_ollama(
+            prompt, system_prompt, temperature, max_tokens, attempts)
+
+    last_attempt = None
+    for provider in chain:
+        content, attempt = await _call_provider(
+            provider, prompt, system_prompt, temperature, max_tokens,
+            quality)
+        attempts.append(attempt)
+        last_attempt = attempt
+        if content is not None:
+            _record_usage({
+                "model": attempt["model"],
+                "provider": attempt["provider"],
+                "prompt_tokens": attempt["prompt_tokens"],
+                "completion_tokens": attempt["completion_tokens"],
+                "total_tokens": attempt["total_tokens"],
+                "request_bytes": attempt.get("request_bytes"),
+                "sized_to_fit": attempt["sized_to_fit"],
+                "estimated_input_tokens": attempt.get(
+                    "estimated_input_tokens"),
+                "max_tokens": attempt.get("max_tokens", max_tokens),
+                "budget": attempt["budget"],
+                "attempts": attempts,
+            })
+            return content
+
+    # Whole chain failed. Cap exhaustion (at least one cap-type
+    # failure and no provider served) returns None so the runner
+    # stages LLM_CAP_EXHAUSTED + honest artifact and stops the run.
+    # Pure transport/key/model failures raise — an ordinary failure
+    # is denied and retried, never dressed up as the cap.
+    tried = [a for a in attempts if "skipped" not in a]
+    cap_hit = any(a.get("cap") for a in tried)
+    fit_only = tried and all(a.get("fit_error") for a in tried)
+    error_summary = "; ".join(
+        f"{a['provider']}: {a.get('error') or a.get('status')}"
+        for a in tried) or "no provider available"
+    _record_usage({
+        "model": last_attempt["model"] if last_attempt else None,
+        "provider": last_attempt["provider"] if last_attempt else None,
+        "prompt_tokens": None,
+        "completion_tokens": None,
+        "total_tokens": None,
+        "request_bytes": last_attempt.get("request_bytes")
+        if last_attempt else None,
+        "sized_to_fit": False,
+        "estimated_input_tokens": (
+            estimate_tokens(system_prompt) + estimate_tokens(prompt)),
+        "max_tokens": max_tokens,
+        "budget": last_attempt["budget"] if last_attempt else None,
+        "attempts": attempts,
+        "error": ("rate limit exhausted (429) across provider chain: "
+                  + error_summary) if cap_hit else error_summary,
+    })
+    if cap_hit:
+        return None
+    if fit_only:
+        raise ValueError(error_summary)
+    raise RuntimeError(f"LLM provider chain failed: {error_summary}")
