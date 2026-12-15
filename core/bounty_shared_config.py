@@ -68,6 +68,11 @@ BUG_BOUNTY_DOCTRINE = """
 
 # === Environment & Infrastructure Credentials ===
 GROQ_API_KEY: Optional[str] = os.environ.get("GROQ_API_KEY")
+# LLM switch (Dec 15, 2026, Blade's pick): NVIDIA NIM GLM-5.3-Flash
+# primary + Gemini Flash-Lite fallback, Groq last. Keys are GitHub
+# Actions secrets added by Blade himself; absent key = provider skipped.
+NVIDIA_API_KEY: Optional[str] = os.environ.get("NVIDIA_API_KEY")
+GEMINI_API_KEY: Optional[str] = os.environ.get("GEMINI_API_KEY")
 NEON_CONNECTION_STRING: Optional[str] = os.environ.get("NEON_CONNECTION_STRING")
 UPSTASH_REDIS_URL: Optional[str] = os.environ.get("UPSTASH_REDIS_URL")
 UPSTASH_REDIS_TOKEN: Optional[str] = os.environ.get("UPSTASH_REDIS_TOKEN")
@@ -97,6 +102,37 @@ OLLAMA_MODEL: str = os.environ.get("OLLAMA_MODEL", "llama3")
 # reintroduce a retired llama* ID without re-checking the deprecation page.
 GROQ_MODEL_FAST: str = "openai/gpt-oss-20b"
 GROQ_MODEL_QUALITY: str = "openai/gpt-oss-120b"
+
+# === LLM provider chain (Dec 15, 2026) ===
+# Groq free (200K tokens/day) cannot feed one 16-bounty run
+# (200-300K tokens), so Blade picked: NVIDIA NIM GLM-5.3-Flash
+# (free, 320B-class, same brain family B.U.D. runs) primary,
+# Gemini Flash-Lite (free AI Studio) fallback, Groq last.
+# Model IDs verified Dec 15, 2026: NIM catalog page
+# build.nvidia.com/z-ai/glm-5-3-flash lists payload model
+# "z-ai/glm-5.3-flash" on https://integrate.api.nvidia.com/v1;
+# Gemini OpenAI-compatible endpoint
+# https://generativelanguage.googleapis.com/v1beta/openai/ with
+# model "gemini-3.1-flash-lite" (free tier, API-tested Dec 14).
+# All env-overridable so a renamed/retired ID is a secret/env
+# change, not a code change. FLEET_LLM_PRIMARY=nvidia|gemini|groq
+# reorders the chain (named provider first, rest keep order).
+NVIDIA_BASE_URL: str = os.environ.get(
+    "NVIDIA_BASE_URL", "https://integrate.api.nvidia.com/v1")
+NVIDIA_MODEL_FAST: str = os.environ.get(
+    "NVIDIA_MODEL_FAST", "z-ai/glm-5.3-flash")
+NVIDIA_MODEL_QUALITY: str = os.environ.get(
+    "NVIDIA_MODEL_QUALITY", "z-ai/glm-5.3-flash")
+GEMINI_BASE_URL: str = os.environ.get(
+    "GEMINI_BASE_URL",
+    "https://generativelanguage.googleapis.com/v1beta/openai")
+GEMINI_MODEL_FAST: str = os.environ.get(
+    "GEMINI_MODEL_FAST", "gemini-3.1-flash-lite")
+GEMINI_MODEL_QUALITY: str = os.environ.get(
+    "GEMINI_MODEL_QUALITY", "gemini-3.1-flash-lite")
+GROQ_BASE_URL: str = os.environ.get(
+    "GROQ_BASE_URL", "https://api.groq.com/openai/v1")
+FLEET_LLM_PRIMARY: str = os.environ.get("FLEET_LLM_PRIMARY", "nvidia")
 
 # === 12-Agent Fleet Registry ===
 AGENTS: Dict[int, str] = {
@@ -417,6 +453,13 @@ class FleetConfig:
     groq_api_key: Optional[str] = GROQ_API_KEY
     groq_model_fast: str = GROQ_MODEL_FAST
     groq_model_quality: str = GROQ_MODEL_QUALITY
+    nvidia_api_key: Optional[str] = NVIDIA_API_KEY
+    nvidia_model_fast: str = NVIDIA_MODEL_FAST
+    nvidia_model_quality: str = NVIDIA_MODEL_QUALITY
+    gemini_api_key: Optional[str] = GEMINI_API_KEY
+    gemini_model_fast: str = GEMINI_MODEL_FAST
+    gemini_model_quality: str = GEMINI_MODEL_QUALITY
+    fleet_llm_primary: str = FLEET_LLM_PRIMARY
     alchemy_api_key: Optional[str] = ALCHEMY_API_KEY
     evidence_signing_key: Optional[str] = EVIDENCE_SIGNING_KEY
     github_token: Optional[str] = GITHUB_TOKEN
