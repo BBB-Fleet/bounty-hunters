@@ -66,6 +66,13 @@ from core.bounty_shared_config import SPECIALIST_MAPPING
 from core.target_intake import resolve_target
 from core.source_analysis import analyze_source
 from core.finding_severity import assess_finding_severity
+from core.report_text import (
+    chain_is_unknown,
+    chain_label,
+    program_header_fields,
+    strip_internal_comments,
+)
+from core.finding_gate import validate_bug_or_nothing
 from core.practice_arena_fleet2 import (
     get_daily_practice_target,
     review_and_file_practice_submission,
@@ -198,16 +205,41 @@ def _manual_bounty_from_url(url: str) -> dict:
 
 # ─── Helper: Select Specialist Based on Bounty ──────────────────────────
 
-def select_specialist_agent(bounty: dict):
+def _has_evm_source(target) -> bool:
+    """True when fetched source includes a Solidity/Vyper file."""
+    for f in (target or {}).get("source_files") or []:
+        path = f.get("path", "") if isinstance(f, dict) else str(f)
+        if str(path).lower().endswith((".sol", ".vy")):
+            return True
+    return False
+
+
+def select_specialist_agent(bounty: dict, target: dict = None):
     """
     Chooses the correct specialist agent based on bounty title / vulnerability type.
-    Returns (agent_id, agent_name, agent_run_fn).
+    Returns (agent_id, agent_name, agent_run_fn). One-arg calls keep
+    working (existing tests / practice cycle).
 
-    Keyword routing first; then the config SPECIALIST_MAPPING keyed by
-    vulnerability_type (fix #5/#6 — the mapping is the single source of
-    truth for type -> agent); default is the Minter (Agent 7), the
-    deliberate fallback for types with no dedicated specialist.
+    Asset-class routing (gap 3): a website_app / node_software target
+    with no Solidity/Vyper source has NO applicable EVM specialist —
+    returns (None, "not_applicable", None) instead of stamping an EVM
+    template on it (the powpeg-node/Minter mismatch); the runner
+    short-circuits such targets with an honest not-applicable denial
+    before ever calling a specialist. A solana_program asset routes
+    to the Solana specialist regardless of title keywords.
+
+    Otherwise keyword routing first; then the config
+    SPECIALIST_MAPPING keyed by vulnerability_type; default is the
+    Minter (Agent 7), the deliberate fallback for types with no
+    dedicated specialist.
     """
+    asset_class = str((target or {}).get("asset_class") or "").strip().lower()
+    if asset_class in ("website_app", "node_software") \
+            and not _has_evm_source(target):
+        return None, "not_applicable", None
+    if asset_class == "solana_program":
+        name, run_fn = SPECIALIST_BY_ID[6]
+        return 6, name, run_fn
     title = (bounty.get("bounty_title") or bounty.get("title") or "").lower()
     vuln_type = (bounty.get("vulnerability_type") or "").lower()
 
@@ -332,8 +364,65 @@ def _honest_no_poc_artifact(reason: str, bounty: dict = None) -> str:
     )
 
 
+def _not_applicable_artifact(reason: str, bounty: dict = None) -> str:
+    """Honest not-applicable artifact (gap 3): no specialist applies to
+    this asset class / chain state, so no PoC was attempted — stored
+    instead of a wrong-chain or wrong-asset template."""
+    title = (bounty or {}).get("bounty_title") or (bounty or {}).get("bounty_id") or "unknown bounty"
+    return (
+        "# NOT APPLICABLE — NO POC PRODUCED (DENIED, NOT A FINDING)\n"
+        f"# Target: {title}\n"
+        f"# Reason: {reason}\n"
+        "# No exploit code was attempted and no vulnerability is claimed.\n"
+    )
+
+
+def _root_cause_chain(target, analysis, gate_reason: str) -> list:
+    """Earliest-first denial cause chain (gap 5): the report must name
+    the first thing that actually failed (no source / ungrounded
+    analysis / unknown chain), not only the last gate that noticed.
+    Ends with ``gate: <gate_reason>``."""
+    target = target or {}
+    chain = []
+    source_files = target.get("source_files") or []
+    fetch_status = str(target.get("source_fetch_status") or "").strip()
+    fetch_reason = str(target.get("source_fetch_reason") or "").strip()
+    if not source_files and (fetch_reason or fetch_status.lower() in (
+            "failed", "unavailable", "not_fetched", "error", "none")
+            or target.get("repo_url")):
+        detail = fetch_reason or fetch_status or \
+            "repo resolved but no source files were fetched"
+        chain.append(f"no source fetched: {detail}")
+    if analysis is None:
+        chain.append("source analysis did not run")
+    elif not analysis.get("grounded"):
+        notes = "; ".join(
+            str(n) for n in (analysis.get("validation_notes") or []) if n)
+        detail = notes or str(analysis.get("llm_error") or "") or \
+            "analysis not grounded in fetched source"
+        chain.append(f"source analysis ungrounded: {detail}")
+    if chain_is_unknown(target):
+        chain.append(
+            "chain unknown: intake could not resolve the chain "
+            f"(chain_status={target.get('chain_status') or 'unset'}, "
+            f"chain={target.get('chain') or 'unset'}, "
+            f"chain_id={target.get('chain_id') or 'unset'}) — "
+            "refusing a wrong-chain PoC")
+    asset_class = str(target.get("asset_class") or "").strip()
+    if asset_class in ("website_app", "node_software") \
+            and not _has_evm_source(target):
+        chain.append(
+            f"asset class {asset_class}: no EVM specialist applies "
+            "and no Solidity/Vyper source was fetched")
+    if gate_reason:
+        chain.append(f"gate: {gate_reason}")
+    return chain
+
+
 def _denied_formatted_submission(bounty: dict, reason: str, poc_code: str,
-                                 trial_results: list) -> str:
+                                 trial_results: list, target: dict = None,
+                                 analysis: dict = None,
+                                 root_cause: list = None) -> str:
     """Honest markdown for a denied attempt (fix #12 Phase 6): denial
     reason + PoC + trials summary, labeled DENIED — never a finding,
     never a payout estimate."""
@@ -350,16 +439,37 @@ def _denied_formatted_submission(bounty: dict, reason: str, poc_code: str,
         trials_md = "\n".join(lines)
     else:
         trials_md = "- No trials ran for this attempt (see denial reason)."
-    return "\n".join([
+    # Gap 4: header fields come from the payload via the single
+    # source in core.report_text — program URL / date / target
+    # address are never "N/A" when the payload carries them, and the
+    # header address is the PoC's target address.
+    header = program_header_fields(bounty, target, analysis)
+    target = target or {}
+    fetch_status = target.get("source_fetch_status") or (
+        "fetched" if target.get("source_files") else "unknown")
+    fetch_reason = target.get("source_fetch_reason") or ""
+    fetch_line = str(fetch_status) + (f" — {fetch_reason}" if fetch_reason else "")
+    root_cause_md = []
+    if root_cause:
+        root_cause_md = ["", "## Root cause (earliest first)", ""] + \
+            [f"- {step}" for step in root_cause]
+    rendered = "\n".join([
         "# DENIED ATTEMPT — NOT A FINDING",
         "",
         f"**Target:** {bounty.get('bounty_title') or bounty.get('bounty_id')}",
+        f"**Program URL:** {header['program_url'] or 'unknown'}",
+        f"**Date:** {header['date_iso']}",
+        f"**Target address:** {header['target_address'] or 'unknown'}",
+        f"**Chain:** {chain_label(target, analysis)}",
+        f"**Asset class:** {target.get('asset_class') or 'unknown'}",
+        f"**Source fetch:** {fetch_line}",
         f"**Denial reason:** {reason}",
+        *root_cause_md,
         "",
         "## Proof of concept (as attempted)",
         "",
         "```",
-        poc_code,
+        strip_internal_comments(poc_code),
         "```",
         "",
         f"## Trial results ({len(trials)} run)",
@@ -367,6 +477,7 @@ def _denied_formatted_submission(bounty: dict, reason: str, poc_code: str,
         trials_md,
         "",
     ])
+    return strip_internal_comments(rendered)
 
 
 def _source_inventory(target: dict) -> list:
@@ -389,7 +500,8 @@ async def _stage_denied(comms: BountyComms, bounty: dict, target: dict, reason: 
                         sandbox_build_hash: str = None,
                         sandbox_destruction_hash: str = None,
                         trial_results_reason: str = None,
-                        repeat_of_try: int = None) -> dict:
+                        repeat_of_try: int = None,
+                        root_cause: list = None) -> dict:
     """Stages a FLEET2_DENIED row for a bounty that failed a gate (fix #5/#6).
 
     Denials are auditable but never reach Fleet 1: the bridge only pulls
@@ -410,6 +522,23 @@ async def _stage_denied(comms: BountyComms, bounty: dict, target: dict, reason: 
     formatted_submission is honest DENIED markdown, not a finding.
     """
     bounty_id = bounty.get("bounty_id") or "UNKNOWN"
+    gate_reason = reason
+    src_analysis_early = source_analysis if source_analysis is not None else analysis
+    if root_cause is None:
+        # Gap 5: every denial site gets a root-cause chain built from
+        # the current target/analysis state it already passes in;
+        # sites may pass an explicit chain (unresolvable / NA /
+        # unknown-chain / bug gate) when they know more.
+        root_cause = _root_cause_chain(target, src_analysis_early, gate_reason)
+    elif gate_reason and not any(
+            str(step).startswith("gate:") for step in root_cause):
+        root_cause = list(root_cause) + [f"gate: {gate_reason}"]
+    if gate_reason.startswith(LLM_CAP_EXHAUSTED):
+        # Cap prefix stays FIRST (hourly watch / cap detection keys
+        # off it); the root cause is appended, never prepended.
+        reason = f"{gate_reason} | Root cause: {' -> '.join(root_cause)}"
+    elif len(root_cause) > 1:
+        reason = f"Root cause: {' -> '.join(root_cause)}"
     print(f"[PIPELINE] 🚫 Denied {bounty_id} (attempt {attempt_count}): {reason}")
     stored_poc = poc_code if (poc_code and str(poc_code).strip()) else \
         _honest_no_poc_artifact(reason, bounty)
@@ -425,7 +554,10 @@ async def _stage_denied(comms: BountyComms, bounty: dict, target: dict, reason: 
             "validation_notes": [
                 f"source analysis did not run before denial: {reason}"],
         }
-    formatted = _denied_formatted_submission(bounty, reason, stored_poc, trials)
+    header = program_header_fields(bounty, target, src_analysis)
+    formatted = _denied_formatted_submission(
+        bounty, reason, stored_poc, trials, target=target,
+        analysis=src_analysis, root_cause=root_cause)
     try:
         await comms.save_to_handoff({
             "review_id": f"REV-{bounty_id}-try{attempt_count}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}",
@@ -464,7 +596,16 @@ async def _stage_denied(comms: BountyComms, bounty: dict, target: dict, reason: 
                 "cycle": cycle_index,
                 "attempt_count": attempt_count,
                 "denial_reason": reason,
-                "denied_at": datetime.now(timezone.utc).isoformat(),
+                "gate_reason": gate_reason,
+                "denial_root_cause": root_cause,
+                "program_url": header["program_url"],
+                "target_address": header["target_address"],
+                "chain": chain_label(target, src_analysis),
+                "chain_id": (target or {}).get("chain_id"),
+                "asset_class": (target or {}).get("asset_class"),
+                "source_fetch_status": (target or {}).get("source_fetch_status"),
+                "source_fetch_reason": (target or {}).get("source_fetch_reason"),
+                "denied_at": header["date_iso"],
                 "analysis": src_analysis,
                 "source_analysis": src_analysis,
                 "poc_code": stored_poc,
@@ -478,7 +619,9 @@ async def _stage_denied(comms: BountyComms, bounty: dict, target: dict, reason: 
         })
     except Exception as e:
         print(f"[PIPELINE] ⚠️ Could not stage denial row for {bounty_id}: {e}")
-    outcome = {"outcome": "denied", "reason": reason, "bounty_id": bounty_id,
+    outcome = {"outcome": "denied", "reason": reason,
+               "gate_reason": gate_reason, "denial_root_cause": root_cause,
+               "bounty_id": bounty_id,
                "attempt_count": attempt_count, "poc_code": stored_poc,
                "poc_hash": _poc_hash(stored_poc), "trial_results": trials,
                "source_analysis": src_analysis}
@@ -625,6 +768,11 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
                 "validation_notes": ["source analysis did not run: "
                                      "target unresolvable"],
             },
+            root_cause=_root_cause_chain(
+                target, None,
+                "unresolvable target: "
+                + ("; ".join(target.get('notes', []))
+                   or 'no address, program ID, or source')),
         )
     # Intake may have filled in the repo URL (e.g. Immunefi githubUrl).
     if target.get("repo_url"):
@@ -703,6 +851,53 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
               f"source ({len(source_inventory)} files); analysis is "
               f"input, not a gate (fix #12).")
 
+    # Gap 3 (asset-class routing, runner side): a website_app /
+    # node_software target with no Solidity/Vyper source has no
+    # applicable EVM specialist — deny honestly with the analysis
+    # recorded instead of stamping an EVM template on it.
+    asset_class = str(target.get("asset_class") or "").strip().lower()
+    if not simulation_poc and asset_class in ("website_app", "node_software") \
+            and not _has_evm_source(target):
+        na_reason = (
+            f"Not applicable: asset class {asset_class} — no EVM "
+            "specialist applies and no Solidity/Vyper source was "
+            "fetched; refusing to run an EVM template on a "
+            "non-contract target")
+        return await _stage_denied(
+            comms, bounty, target, na_reason,
+            poc_code=_not_applicable_artifact(na_reason, bounty),
+            cycle_index=cycle_index, attempt_count=attempt_count,
+            analysis=analysis, source_analysis=analysis,
+            trial_results=[],
+            trial_results_reason="no trials ran: not applicable "
+                                 f"(asset class {asset_class})",
+            root_cause=_root_cause_chain(target, analysis, na_reason),
+        )
+    # Gap 1/3 compromise (documented choice): chain unknown + source
+    # FETCHED -> the specialist still runs; it receives the source
+    # inventory and can write a source-grounded PoC (or return its
+    # own honest NA artifact). Chain unknown + NO source -> deny
+    # here, immediately: the only PoC possible would be a template
+    # against a guessed chain (the Rootstock-on-Base bug), and
+    # short-circuiting saves the LLM/trial spend.
+    if not simulation_poc and chain_is_unknown(target) \
+            and not target.get("source_files") \
+            and asset_class != "solana_program":
+        chain_reason = (
+            "chain unknown — refusing wrong-chain PoC: intake could "
+            "not resolve the chain and no source was fetched to "
+            "ground a source-only PoC")
+        return await _stage_denied(
+            comms, bounty, target, chain_reason,
+            poc_code=_not_applicable_artifact(chain_reason, bounty),
+            cycle_index=cycle_index, attempt_count=attempt_count,
+            analysis=analysis, source_analysis=analysis,
+            trial_results=[],
+            trial_results_reason="no trials ran: chain unknown and "
+                                 "no source fetched",
+            root_cause=_root_cause_chain(target, analysis, chain_reason),
+        )
+
     # Phase 2: Accountant (risk / payout normalization)
     accountant_payload = {
         "bounty": bounty,
@@ -730,7 +925,22 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         }
         poc_code = simulation_poc
     else:
-        agent_id, specialist_name, specialist_run = select_specialist_agent(bounty)
+        agent_id, specialist_name, specialist_run = \
+            select_specialist_agent(bounty, target)
+        if specialist_run is None:
+            na_reason = (
+                f"Not applicable: asset class {asset_class or 'unknown'} "
+                "— no EVM specialist applies to this target")
+            return await _stage_denied(
+                comms, bounty, target, na_reason,
+                poc_code=_not_applicable_artifact(na_reason, bounty),
+                cycle_index=cycle_index, attempt_count=attempt_count,
+                analysis=analysis, source_analysis=analysis,
+                trial_results=[],
+                trial_results_reason="no trials ran: not applicable "
+                                     "(no specialist for asset class)",
+                root_cause=_root_cause_chain(target, analysis, na_reason),
+            )
         print(f"[PIPELINE] Specialist: Agent {agent_id} ({specialist_name})")
         specialist_payload = {
             "bounty_title": bounty_title,
@@ -962,10 +1172,8 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     finding = assess_finding_severity(
         analysis,
         trials_passed=boss_res.get("trials_passed", 0),
-        # Real trial total from the Boss; 0 when unreported (never a
-        # default of 3). NOTE: finding_severity.py itself still does
-        # `int(trials_total or 3)` — Agent A owns that file; flagging
-        # it here rather than editing outside my scope.
+        # Real trial total from the Boss; 0 when unreported and 0
+        # stays 0 in finding_severity (no fabricated default of 3).
         trials_total=boss_res.get("consensus_trials", boss_res.get("trials_passed", 0)),
         math_verified=math_verified,
         executable_onchain=bool(not simulation_poc and (analysis or {}).get("executable")),
@@ -975,6 +1183,29 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     bounty["finding_severity_basis"] = finding["basis"]
     bounty["severity"] = finding["severity"] or "UNKNOWN"
     print(f"[PIPELINE] Finding severity: {bounty['severity']} — {finding['basis']}")
+
+    # Gap 6 (bug-or-nothing): Boss consensus alone is not a bug
+    # report. Before formatting/staging, the attempt must name a bug
+    # (class + hypothesis), its file/function, its impact, a
+    # justified severity, and a runnable asserting PoC with a passed
+    # trial. Anything missing denies, listing every missing piece.
+    bug_ok, bug_missing = validate_bug_or_nothing(
+        analysis, poc_code, triple_run_results, finding)
+    if not bug_ok:
+        gate_reason = ("Bug-or-nothing gate failed — missing: "
+                       + "; ".join(bug_missing))
+        return await _stage_denied(
+            comms, bounty, target, gate_reason,
+            poc_code=poc_code, cycle_index=cycle_index,
+            attempt_count=attempt_count,
+            analysis=analysis, source_analysis=analysis,
+            trial_results=triple_run_results,
+            sandbox_build_hash=sandbox_build_hash,
+            sandbox_destruction_hash=sandbox_destruction_hash,
+            root_cause=_root_cause_chain(target, analysis, gate_reason),
+        )
+
+    header = program_header_fields(bounty, target, analysis)
 
     # Phase 7: Broadcaster (platform-specific markdown). Raises on
     # missing draft / PoC / hash / sandbox hashes — fail closed.
@@ -991,6 +1222,18 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "program_max_payout_usd": bounty.get("program_max_payout_usd"),
         "estimated_payout": None,
         "repo_url": bounty.get("repo_url"),
+        # Gap 4: header fields from the single source, so the
+        # formatted report shows the real program URL / date /
+        # target address / chain instead of N/A or a scope address
+        # that differs from the PoC target.
+        "program_url": header["program_url"],
+        "target_address": header["target_address"],
+        "chain": chain_label(target, analysis),
+        "chain_id": target.get("chain_id"),
+        "date": header["date_iso"],
+        "asset_class": target.get("asset_class"),
+        "source_fetch_status": target.get("source_fetch_status"),
+        "source_fetch_reason": target.get("source_fetch_reason"),
         "draft": specialist_res.get("draft") or boss_res.get("vulnerability_draft"),
         "poc_code": poc_code,
         "evidence": evidence_res,
@@ -1046,6 +1289,9 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "evidence": evidence_res,
         "boss": boss_res,
         "broadcaster": broadcaster_res,
+        # Gap 6: empty — the runner's bug-or-nothing gate passed;
+        # the Closer refuses if this is ever non-empty.
+        "bug_or_nothing_missing": bug_missing,
     }
     closer_res = await run_b2_closer(comms, closer_payload)
     if closer_res.get("error") or closer_res.get("status") != "PENDING_FLEET1_REVIEW":
@@ -1112,6 +1358,15 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             "source_analysis": analysis,
             "analysis": analysis,
             "prior_attempts": prior_attempts,
+            "program_url": header["program_url"],
+            "target_address": header["target_address"],
+            "chain": chain_label(target, analysis),
+            "chain_id": target.get("chain_id"),
+            "date": header["date_iso"],
+            "asset_class": target.get("asset_class"),
+            "source_fetch_status": target.get("source_fetch_status"),
+            "source_fetch_reason": target.get("source_fetch_reason"),
+            "bug_or_nothing_missing": bug_missing,
         },
     }
 

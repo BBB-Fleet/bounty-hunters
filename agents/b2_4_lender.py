@@ -4,7 +4,8 @@ BBB Fleet 2 'bounty-hunters' - Agent 4: B2 Lender Specialist
 
 Specialty: DeFi Lending & Price Oracle Vulnerability Analysis.
 Generates a standalone Proof-of-Concept Python script that queries real on-chain
-state on Base Mainnet via Alchemy JSON-RPC HTTPS endpoints, asserting against reality
+state on the target's named EVM chain via JSON-RPC HTTPS endpoints,
+asserting against reality
 without invented synthetic constants.
 """
 
@@ -35,27 +36,22 @@ AGENT_NAME = "B2 Lender Specialist"
 
 try:
     from agents.b2_3_bridge import (extract_specialist_context,
-                                    honest_no_target_poc, pick_structural_function)
+                                    honest_no_target_poc, pick_structural_function,
+                                    resolve_evm_chain, honest_not_applicable_poc,
+                                    evm_rpc_poc_block, strip_internal_residue,
+                                    rpc_url_for_chain_info)
 except ImportError:
     from b2_3_bridge import (extract_specialist_context,
-                             honest_no_target_poc, pick_structural_function)
+                             honest_no_target_poc, pick_structural_function,
+                             resolve_evm_chain, honest_not_applicable_poc,
+                                    evm_rpc_poc_block, strip_internal_residue,
+                                    rpc_url_for_chain_info)
 
 
-def get_alchemy_url() -> str:
-    """
-    Retrieves the Alchemy Base mainnet HTTPS RPC URL using ALCHEMY_API_KEY
-    or fallback environment variables (ALCHEMY_API_KEY_1/2/3).
-    """
-    keys = [
-        os.environ.get("ALCHEMY_API_KEY"),
-        os.environ.get("ALCHEMY_API_KEY_1"),
-        os.environ.get("ALCHEMY_API_KEY_2"),
-        os.environ.get("ALCHEMY_API_KEY_3"),
-    ]
-    for key in keys:
-        if key and key.strip():
-            return f"https://base-mainnet.g.alchemy.com/v2/{key.strip()}"
-    return ""
+def get_alchemy_url(chain_info: dict = None) -> str:
+    """RPC URL for a resolved chain (resolve_evm_chain); '' if unresolved.
+    Never defaults to Base or any other chain."""
+    return rpc_url_for_chain_info(chain_info)
 
 
 def simulate_liquidation_math(
@@ -118,14 +114,17 @@ def generate_defi_poc(
     target_function: str = "",
     function_selector: str = "",
     picked: dict = None,
+    chain_info: dict = None,
 ) -> str:
     """
     Generates a STANDALONE Python script string that Agent 8 Watchdog writes to sandbox
     and executes via subprocess.
 
     Requirements enforced in the generated PoC:
-    1. Uses Alchemy JSON-RPC over HTTPS (Base mainnet: https://base-mainnet.g.alchemy.com/v2/<KEY>)
-       checking ALCHEMY_API_KEY with fallbacks ALCHEMY_API_KEY_1/2/3.
+    1. Resolves the named chain's RPC at runtime (Alchemy subdomain +
+       ALCHEMY_API_KEY when available, else the chain's public RPC) and
+       grounds on eth_chainId + eth_getCode before observations. Without a
+       resolved chain, returns the honest not-applicable artifact.
     2. Uses stdlib (urllib.request + json) with zero external dependencies.
     3. Confirms deployed bytecode via `eth_getCode`.
     4. Queries real on-chain pool/oracle state via `eth_call` and `eth_getStorageAt`.
@@ -144,6 +143,14 @@ def generate_defi_poc(
     8. When the source analysis grounded a target function (fix #9),
        calls its real selector and logs the integer result.
     """
+    if not chain_info or not chain_info.get("ok"):
+        return honest_not_applicable_poc(
+            AGENT_NAME,
+            (chain_info or {}).get("reason")
+            or "chain unknown/not EVM: no resolved chain supplied",
+            picked)
+    _rpc_block = evm_rpc_poc_block(chain_info)
+    _chain = chain_info["chain"]
     poc_script = f'''#!/usr/bin/env python3
 """
 Standalone DeFi Lending / Oracle Vulnerability Proof-of-Concept
@@ -151,7 +158,7 @@ Target File: {target_file or "N/A"}
 Target Address: {contract_address or "N/A"}
 
 Executed by Agent 8 Watchdog in sandbox environment.
-Fetches real on-chain state via Alchemy Base Mainnet RPC and verifies potential vulnerabilities.
+Fetches real on-chain state on chain {_chain} via JSON-RPC and verifies potential vulnerabilities.
 Exits 0 ONLY if vulnerability condition holds on real chain state; exits 1 otherwise.
 """
 
@@ -169,19 +176,8 @@ TARGET_FUNCTION = {json.dumps(target_function)}
 FUNCTION_SELECTOR = {json.dumps(function_selector or (picked or {}).get("selector", ""))}
 FUNCTION_CALLDATA = {json.dumps((picked or {}).get("calldata", ""))}
 
-def get_alchemy_url() -> str:
-    keys = [
-        os.environ.get("ALCHEMY_API_KEY"),
-        os.environ.get("ALCHEMY_API_KEY_1"),
-        os.environ.get("ALCHEMY_API_KEY_2"),
-        os.environ.get("ALCHEMY_API_KEY_3"),
-    ]
-    for key in keys:
-        if key and key.strip():
-            return f"https://base-mainnet.g.alchemy.com/v2/{{key.strip()}}"
-    return ""
-
-def rpc_call(alchemy_url: str, method: str, params: list) -> dict:
+{_rpc_block}
+def rpc_call(rpc_url: str, method: str, params: list) -> dict:
     payload = json.dumps({{
         "jsonrpc": "2.0",
         "id": 1,
@@ -190,9 +186,9 @@ def rpc_call(alchemy_url: str, method: str, params: list) -> dict:
     }}).encode('utf-8')
     
     req = urllib.request.Request(
-        alchemy_url,
+        rpc_url,
         data=payload,
-        headers={{"Content-Type": "application/json", "User-Agent": "Base44-LenderPoC/1.0"}}
+        headers={{"Content-Type": "application/json", "User-Agent": "PoC-Verifier/1.0"}}
     )
     
     try:
@@ -222,9 +218,9 @@ def decode_uint256(hex_str: str) -> int:
 def main():
     print("[*] Agent 4 Lender PoC: Fetching real on-chain state...")
     
-    alchemy_url = get_alchemy_url()
-    if not alchemy_url:
-        print("[!] ERROR: No Alchemy API key found in environment (ALCHEMY_API_KEY / 1 / 2 / 3).")
+    rpc_url = rpc_url_for_chain()
+    if not rpc_url:
+        print("[!] ERROR: No RPC endpoint available for the named chain.")
         sys.exit(1)
         
     contract_addr = TARGET_CONTRACT_ADDRESS or os.environ.get("TARGET_CONTRACT_ADDRESS", "")
@@ -233,19 +229,15 @@ def main():
         sys.exit(1)
         
     print(f"[*] Target Contract: {{contract_addr}}")
-    print(f"[*] Connecting to Base Mainnet RPC...")
+    print(f"[*] Connecting to {{CHAIN}} RPC...")
     
-    # 1. Verify contract code deployed on-chain via eth_getCode
+    # 0. Ground on the named chain before any observation.
     try:
-        code = rpc_call(alchemy_url, "eth_getCode", [contract_addr, "latest"])
+        code = assert_chain_grounding(rpc_url, contract_addr)
     except Exception as e:
-        print(f"[!] RPC Connection failed: {{e}}")
+        print(f"[!] ERROR: chain grounding failed: {{e}}")
         sys.exit(1)
-        
-    if not code or code in ("0x", "0x0", "") or len(code) <= 2:
-        print(f"[!] ERROR: Target address {{contract_addr}} has no deployed bytecode on Base mainnet.")
-        sys.exit(1)
-        
+
     assert len(code) > 2, "target has no deployed bytecode"
     bytecode_size = (len(code) - 2) // 2
     print(f"[+] Confirmed contract deployed on-chain (bytecode size: {{bytecode_size}} bytes).")
@@ -259,7 +251,7 @@ def main():
     oracle_address = ""
     for selector in ["0x7dc0d1d0", "0x2630c12f", "0x833b1fce"]:
         try:
-            res = rpc_call(alchemy_url, "eth_call", [{{"to": contract_addr, "data": selector}}, "latest"])
+            res = rpc_call(rpc_url, "eth_call", [{{"to": contract_addr, "data": selector}}, "latest"])
             if res and res != "0x" and len(res) >= 66:
                 addr = decode_address(res)
                 if addr and addr != "0x0000000000000000000000000000000000000000":
@@ -280,7 +272,7 @@ def main():
     borrow_reserve = 0
     try:
         # getReserves() selector 0x0902f1ac
-        reserves_raw = rpc_call(alchemy_url, "eth_call", [{{"to": contract_addr, "data": "0x0902f1ac"}}, "latest"])
+        reserves_raw = rpc_call(rpc_url, "eth_call", [{{"to": contract_addr, "data": "0x0902f1ac"}}, "latest"])
         if reserves_raw and len(reserves_raw) >= 130:
             collateral_reserve = decode_uint256("0x" + reserves_raw[2:66])
             borrow_reserve = decode_uint256("0x" + reserves_raw[66:130])
@@ -299,7 +291,7 @@ def main():
     # integer result. A revert/empty result is "no signal", not a pass.
     if FUNCTION_SELECTOR:
         try:
-            fn_res = rpc_call(alchemy_url, "eth_call", [{{"to": contract_addr, "data": FUNCTION_CALLDATA or FUNCTION_SELECTOR}}, "latest"])
+            fn_res = rpc_call(rpc_url, "eth_call", [{{"to": contract_addr, "data": FUNCTION_CALLDATA or FUNCTION_SELECTOR}}, "latest"])
             print("STRUCTURAL_PROBE " + json.dumps({{"function": TARGET_FUNCTION, "calldata": FUNCTION_CALLDATA or FUNCTION_SELECTOR, "result": fn_res if isinstance(fn_res, str) else None, "outcome": "returned" if isinstance(fn_res, str) and fn_res != "0x" else "reverted_or_empty"}}))
             fn_int = decode_uint256(fn_res) if fn_res and len(fn_res) >= 66 else 0
             # True unit: a raw uint256 return value, NOT wei (fix #11 A-M4).
@@ -319,7 +311,7 @@ def main():
     if oracle_address:
         for p_sel in ["0x98d5fdca", "0x50d25bcd", "0xfeaf968c"]:
             try:
-                p_res = rpc_call(alchemy_url, "eth_call", [{{"to": oracle_address, "data": p_sel}}, "latest"])
+                p_res = rpc_call(rpc_url, "eth_call", [{{"to": oracle_address, "data": p_sel}}, "latest"])
                 if p_res and p_res != "0x":
                     val = decode_uint256(p_res[:66] if len(p_res) >= 66 else p_res)
                     if val > 0:
@@ -336,7 +328,7 @@ def main():
 if __name__ == "__main__":
     main()
 '''
-    return poc_script
+    return strip_internal_residue(poc_script)
 
 
 def generate_draft_writeup(
@@ -375,7 +367,7 @@ def generate_draft_writeup(
 
 ## Executive Summary
 This report describes the on-chain checks the PoC will perform on the target lending pool and price oracle infrastructure; nothing here is verified until the PoC exits 0.
-Synthetic estimates and fake figures have been replaced with direct HTTPS JSON-RPC queries against the chain above using Alchemy.
+Synthetic estimates and fake figures have been replaced with direct HTTPS JSON-RPC queries against the chain above.
 
 ## Verification Methodology
 The PoC probes the real function named above (from function_inventory/fetched
@@ -414,7 +406,23 @@ async def run(
     target_file = target.get("target_file", "") or analysis.get("target_file", "") \
         or (picked or {}).get("file", "")
     contract_address = ctx["contract_address"]
-    chain = ctx["chain"] or "unknown"
+    chain_info = resolve_evm_chain(ctx)
+    chain = chain_info["chain"] or ctx["chain"] or "unknown"
+    if not chain_info["ok"]:
+        reason = chain_info["reason"]
+        return {
+            "agent": AGENT_NAME, "agent_name": AGENT_NAME, "error": reason,
+            "poc_code": honest_not_applicable_poc(
+                AGENT_NAME, reason, picked, len(source_files or [])),
+            "draft": f"Lender attempt not applicable: {reason}.",
+            "target_file": target_file,
+            "target_function": (picked or {}).get("signature", ""),
+            "chain": chain_info["chain"] or str(chain_info["raw_chain"] or ""),
+            "chain_id": chain_info["chain_id"],
+            "asset_class": chain_info["asset_class"],
+            "not_applicable": True, "structural_attempt": True,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+        }
     if not contract_address:
         reason = ("No in-scope target contract address provided"
                   + (f"; real function {picked['signature']} from "
@@ -437,7 +445,7 @@ async def run(
         source_files=source_files,
         target_function=(picked or {}).get("signature") or analysis.get("target_function", ""),
         function_selector=analysis.get("function_selector", ""),
-        picked=picked,
+        picked=picked, chain_info=chain_info,
     )
 
     # Generate writeup draft
@@ -463,6 +471,8 @@ async def run(
         "target_file": target_file,
         "target_function": (picked or {}).get("signature", ""),
         "function_selector": (picked or {}).get("selector", ""),
+        "chain": chain_info["chain"], "chain_id": chain_info["chain_id"],
+        "asset_class": chain_info["asset_class"],
         "structural_attempt": True,
         "timestamp": timestamp,
     }

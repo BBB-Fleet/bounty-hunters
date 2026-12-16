@@ -21,23 +21,30 @@ AGENT_NAME = "B2 Minter Specialist"
 
 try:
     from agents.b2_3_bridge import (extract_specialist_context,
-                                    honest_no_target_poc, pick_structural_function)
+                                    honest_no_target_poc, pick_structural_function,
+                                    resolve_evm_chain, honest_not_applicable_poc,
+                                    evm_rpc_poc_block, strip_internal_residue)
 except ImportError:  # standalone module execution
     from b2_3_bridge import (extract_specialist_context,
-                             honest_no_target_poc, pick_structural_function)
+                             honest_no_target_poc, pick_structural_function,
+                             resolve_evm_chain, honest_not_applicable_poc,
+                                    evm_rpc_poc_block, strip_internal_residue)
 
 
 def _generate_executable_python_poc(target_address: str, title: str, repo_url: str,
                                     target_function: str = "",
                                     function_selector: str = "",
-                                    target_file: str = "", picked: dict = None) -> str:
+                                    target_file: str = "", picked: dict = None,
+                                    chain_info: dict = None) -> str:
     """
     Generates a STANDALONE python script string that verifies on-chain EVM target state
     via Alchemy JSON-RPC HTTPS (stdlib only: urllib.request + json).
 
     The returned script:
-    1. Reads ALCHEMY_API_KEY (with fallbacks _1, _2, _3)
-    2. Calls eth_getCode to verify contract deployment (exit 1 if missing or '0x')
+    1. Resolves the named chain's RPC at runtime (Alchemy subdomain +
+       ALCHEMY_API_KEY when available, else the chain's public RPC);
+       without a resolved chain, returns the not-applicable artifact.
+    2. Grounds on eth_chainId + eth_getCode (exit 1 on mismatch/no code)
     3. Performs on-chain reads (eth_call / eth_getStorageAt) to verify target state
     4. Logs every observed on-chain value with its TRUE unit (fix #11
        A-M4): a storage-slot word is a raw uint256 and a probed
@@ -62,9 +69,18 @@ def _generate_executable_python_poc(target_address: str, title: str, repo_url: s
        This PoC therefore reports its observations and exits 1 unless
        a future version demonstrates an unauthorized state change.
     """
+    if not chain_info or not chain_info.get("ok"):
+        return honest_not_applicable_poc(
+            AGENT_NAME,
+            (chain_info or {}).get("reason")
+            or "chain unknown/not EVM: no resolved chain supplied",
+            picked)
+    _rpc_block = evm_rpc_poc_block(chain_info)
+    _chain = chain_info["chain"]
     script = f'''#!/usr/bin/env python3
 """
 On-Chain Vulnerability Verification PoC for Target: {target_address}
+Chain: {_chain}
 Title: {title}
 Repo: {repo_url}
 Target File: {target_file or "N/A"}
@@ -83,18 +99,7 @@ TARGET_FUNCTION = {json.dumps(target_function)}
 FUNCTION_SELECTOR = {json.dumps(function_selector or (picked or {}).get("selector", ""))}
 FUNCTION_CALLDATA = {json.dumps((picked or {}).get("calldata", ""))}
 
-def get_alchemy_url():
-    key = (
-        os.environ.get("ALCHEMY_API_KEY")
-        or os.environ.get("ALCHEMY_API_KEY_1")
-        or os.environ.get("ALCHEMY_API_KEY_2")
-        or os.environ.get("ALCHEMY_API_KEY_3")
-    )
-    if not key:
-        print("[!] Error: No ALCHEMY_API_KEY or fallback keys found in environment.")
-        return None
-    return f"https://base-mainnet.g.alchemy.com/v2/{{key}}"
-
+{_rpc_block}
 def rpc_call(url, method, params):
     payload = json.dumps({{
         "jsonrpc": "2.0",
@@ -105,7 +110,7 @@ def rpc_call(url, method, params):
     req = urllib.request.Request(
         url,
         data=payload,
-        headers={{"Content-Type": "application/json", "User-Agent": "B2-Minter-Verifier/1.0"}}
+        headers={{"Content-Type": "application/json", "User-Agent": "PoC-Verifier/1.0"}}
     )
     try:
         with urllib.request.urlopen(req, timeout=15) as resp:
@@ -135,16 +140,18 @@ def verify():
         print(f"[!] Failure: Invalid or missing target address: '{{TARGET_ADDRESS}}'")
         sys.exit(1)
 
-    url = get_alchemy_url()
+    url = rpc_url_for_chain()
     if not url:
+        print("[!] Failure: No RPC endpoint available for the named chain.")
         sys.exit(1)
 
     print(f"[*] Target Contract: {{TARGET_ADDRESS}}")
-    print(f"[*] Checking on-chain deployment via Alchemy Base Mainnet...")
+    print(f"[*] Checking on-chain deployment on {{CHAIN}}...")
 
-    code = rpc_call(url, "eth_getCode", [TARGET_ADDRESS, "latest"])
-    if not code or code == "0x" or code == "0x0":
-        print(f"[!] Failure: Target address {{TARGET_ADDRESS}} is NOT a deployed contract on-chain.")
+    try:
+        code = assert_chain_grounding(url, TARGET_ADDRESS)
+    except Exception as e:
+        print(f"[!] Failure: chain grounding failed: {{e}}")
         sys.exit(1)
 
     assert len(code) > 2, "target has no deployed bytecode"
@@ -199,10 +206,10 @@ def verify():
 if __name__ == "__main__":
     verify()
 '''
-    return script
+    return strip_internal_residue(script)
 
 
-def generate_dynamic_poc_and_draft(target_title: str, repo_url: str, contract_address: str = "", source_files: list = None, analysis: dict = None, picked: dict = None) -> tuple[str, str, str]:
+def generate_dynamic_poc_and_draft(target_title: str, repo_url: str, contract_address: str = "", source_files: list = None, analysis: dict = None, picked: dict = None, chain_info: dict = None) -> tuple[str, str, str]:
     """
     Generates (target_file, vulnerability_draft, executable_python_poc).
 
@@ -262,7 +269,7 @@ def generate_dynamic_poc_and_draft(target_title: str, repo_url: str, contract_ad
         "No grounded hypothesis: this is a structural attempt on the real "
         "function above. "
         "It is NOT evidence of a vulnerability. The executable PoC verifies on-chain "
-        "state via Alchemy with read-only calls only: it observes state and "
+        "state via JSON-RPC with read-only calls only: it observes state and "
         "exits 1 unless an unauthorized state change is demonstrated. "
         "A zero storage slot or a zero owner() is NOT a vulnerability "
         "(renounced ownership); anything else exits 1 and this finding "
@@ -307,7 +314,7 @@ def generate_dynamic_poc_and_draft(target_title: str, repo_url: str, contract_ad
         target_addr, target_title, repo_url,
         target_function=(picked or {}).get("signature") or analysis.get("target_function", ""),
         function_selector=analysis.get("function_selector", ""),
-        target_file=target_file, picked=picked,
+        target_file=target_file, picked=picked, chain_info=chain_info,
     )
     return target_file, draft, poc_code
 
@@ -325,6 +332,24 @@ async def run(comms=None, context: dict = None) -> dict:
     picked = pick_structural_function(
         ctx, keywords=("mint", "withdraw", "deposit", "transfer", "approve",
                        "claim", "burn", "redeem", "execute"))
+    chain_info = resolve_evm_chain(ctx)
+    if not chain_info["ok"]:
+        reason = chain_info["reason"]
+        print(f"[{AGENT_NAME}] ❌ {reason}.")
+        return {
+            "agent_id": AGENT_ID, "agent_name": AGENT_NAME, "agent": AGENT_NAME,
+            "phase": "specialist_triage", "error": reason,
+            "poc_code": honest_not_applicable_poc(
+                AGENT_NAME, reason, picked, len(source_files or [])),
+            "draft": f"Minter attempt not applicable: {reason}.",
+            "target_file": (picked or {}).get("file", ""),
+            "target_function": (picked or {}).get("signature", ""),
+            "chain": chain_info["chain"] or str(chain_info["raw_chain"] or ""),
+            "chain_id": chain_info["chain_id"],
+            "asset_class": chain_info["asset_class"],
+            "not_applicable": True, "structural_attempt": True,
+            "timestamp": datetime.utcnow().isoformat(),
+        }
     if not contract_address:
         reason = ("No in-scope target contract address provided"
                   + (f"; real function {picked['signature']} from "
@@ -347,7 +372,7 @@ async def run(comms=None, context: dict = None) -> dict:
         repo_url=repo_url,
         contract_address=contract_address,
         source_files=source_files,
-        analysis=analysis, picked=picked,
+        analysis=analysis, picked=picked, chain_info=chain_info,
     )
 
     timestamp = datetime.utcnow().isoformat()
@@ -364,6 +389,8 @@ async def run(comms=None, context: dict = None) -> dict:
         "draft": draft_text,
         "target_function": (picked or {}).get("signature", ""),
         "function_selector": (picked or {}).get("selector", ""),
+        "chain": chain_info["chain"], "chain_id": chain_info["chain_id"],
+        "asset_class": chain_info["asset_class"],
         "structural_attempt": True,
         "timestamp": timestamp,
     }
@@ -389,7 +416,7 @@ async def main():
         "bounty_title": "[Sherlock] ERC-4337 Paymaster Signature Bypass (TEST ONLY — not a real finding)",
         "repo_url": "https://github.com/sherlock-audit/2026-08-paymaster-contest",
         "target": {
-            "contract_address": "0x4730870191295c52c78a06e98b7f80509424c16a"
+            "contract_address": "0x4730870191295c52c78a06e98b7f80509424c16a", "chain": "ethereum"
         }
     }
 

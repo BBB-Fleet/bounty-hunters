@@ -15,9 +15,10 @@ Phase 4 agent. Manages isolated execution sandboxes.
 
 Network rules (fix #6): a PoC is LLM-generated, untrusted code. It runs
 with a SCRUBBED environment (no NEON_CONNECTION_STRING, no GROQ_API_KEY,
-no GITHUB_TOKEN — only ALCHEMY_API_KEY, which the on-chain PoCs need)
-and a sitecustomize that blocks every network host except the Alchemy
-RPC endpoints the PoCs legitimately use. This stops credential
+no GITHUB_TOKEN — only ALCHEMY_API_KEY, which the on-chain PoCs may use;
+without it they fall back to the named chain's public RPC endpoint)
+and a sitecustomize that blocks every network host except the RPC
+endpoints (chain_registry.allowed_rpc_hosts()) the PoCs legitimately use. This stops credential
 exfiltration and arbitrary network access; it is NOT a kernel-level
 sandbox (a PoC can still read local files), which is a known limitation
 — full container isolation is a follow-up, not claimed here.
@@ -41,26 +42,63 @@ from datetime import datetime
 AGENT_ID = 8
 AGENT_NAME = "B2 Watchdog"
 
-# The only hosts a sandboxed PoC may reach: the Alchemy RPC endpoints
-# the specialist PoCs query for on-chain state. Everything else is blocked.
-ALLOWED_NETWORK_HOSTS = frozenset({
+# The only hosts a sandboxed PoC may reach: the RPC endpoints (Alchemy
+# subdomains + public RPC hosts) for every chain in core.chain_registry.
+# Everything else is blocked. If the registry is unavailable, fall back
+# to the previous base/solana Alchemy set.
+_FALLBACK_ALLOWED_HOSTS = frozenset({
     "base-mainnet.g.alchemy.com",
     "solana-mainnet.g.alchemy.com",
 })
 
+
+def _allowed_network_hosts():
+    """Allowlisted RPC hosts from chain_registry.allowed_rpc_hosts(),
+    unioned with the fallback Alchemy hosts; fallback alone if the
+    registry is unavailable or returns nothing usable."""
+    hosts = set()
+    mod = sys.modules.get("core.chain_registry")
+    if mod is None:
+        for _name in ("core.chain_registry", "chain_registry"):
+            try:
+                __import__(_name)
+                mod = sys.modules[_name]
+                break
+            except Exception:
+                mod = None
+    if mod is not None and hasattr(mod, "allowed_rpc_hosts"):
+        try:
+            for h in mod.allowed_rpc_hosts() or []:
+                h = str(h).strip().lower()
+                # Accept bare hosts or URLs.
+                h = h.split("://", 1)[-1].split("/", 1)[0].split(":", 1)[0]
+                if h:
+                    hosts.add(h)
+        except Exception:
+            hosts = set()
+    if not hosts:
+        return set(_FALLBACK_ALLOWED_HOSTS)
+    return hosts | set(_FALLBACK_ALLOWED_HOSTS)
+
+
+ALLOWED_NETWORK_HOSTS = frozenset(_allowed_network_hosts())
+
 # sitecustomize installed into the sandbox so the PoC interpreter blocks
 # non-allowlisted network access at the socket layer (stdlib urllib
 # goes through socket.create_connection / getaddrinfo).
-_SITECUSTOMIZE = '''\
-"""Watchdog sandbox network guard (installed by Agent 8).
+def _sitecustomize_source(allowed_hosts=None):
+    """Sandbox network-guard source with the CURRENT allowlist baked in."""
+    allowed = sorted(allowed_hosts or _allowed_network_hosts())
+    return '''"""
+Watchdog sandbox network guard (installed by Agent 8).
 
-Blocks every network host except the Alchemy RPC endpoints the
-specialist PoCs legitimately use. Imported automatically at interpreter
-startup because the sandbox directory is on PYTHONPATH.
+Blocks every network host except the RPC endpoints the specialist PoCs
+legitimately use. Imported automatically at interpreter startup because
+the sandbox directory is on PYTHONPATH.
 """
 import socket
 
-_ALLOWED = {"base-mainnet.g.alchemy.com", "solana-mainnet.g.alchemy.com"}
+_ALLOWED = %r
 
 _orig_getaddrinfo = socket.getaddrinfo
 
@@ -84,7 +122,11 @@ def _guarded_create_connection(address, *args, **kwargs):
 
 
 socket.create_connection = _guarded_create_connection
-'''
+''' % (set(allowed),)
+
+
+_SITECUSTOMIZE = _sitecustomize_source()
+
 
 TRIAL_TIMEOUT_SECONDS = 30
 TRIAL_COUNT = 3
@@ -125,17 +167,17 @@ def initialize_isolated_sandbox(repo_url: str) -> tuple[str, str]:
         f.write("FIREWALL_ACTIVE: STRICT_NO_LEAKAGE\n")
         f.write(f"CREATED_AT: {datetime.utcnow().isoformat()}\n")
         f.write(f"TARGET: {repo_url}\n")
-        f.write(f"ALLOWED_HOSTS: {','.join(sorted(ALLOWED_NETWORK_HOSTS))}\n")
+        f.write(f"ALLOWED_HOSTS: {','.join(sorted(_allowed_network_hosts()))}\n")
 
     # Network guard: blocks non-allowlisted hosts for any PoC run here.
     with open(os.path.join(sandbox_path, "sitecustomize.py"), "w") as f:
-        f.write(_SITECUSTOMIZE)
+        f.write(_sitecustomize_source())
 
     build_proof_raw = f"{sandbox_id}:{sandbox_path}:{repo_url}:{datetime.utcnow().isoformat()}"
     build_proof_hash = hashlib.sha256(build_proof_raw.encode()).hexdigest()
 
     print(f"[{AGENT_NAME}] 🛡️ Private Sandbox Built: {sandbox_path}")
-    print(f"[{AGENT_NAME}] 🔒 Network guard active: only allowlisted Alchemy hosts are reachable; no egress check runs, so no leakage claim is made.")
+    print(f"[{AGENT_NAME}] 🔒 Network guard active: only allowlisted RPC hosts are reachable; no egress check runs, so no leakage claim is made.")
     print(f"[{AGENT_NAME}] 🔑 Sandbox created (record hash, not a proof of isolation): {build_proof_hash[:16]}...")
 
     return sandbox_path, build_proof_hash
@@ -345,7 +387,7 @@ async def run(comms=None, context: dict = None) -> dict:
         "execution_results": exec_results,
         "triple_run_results": exec_results.get("triple_run_results", []),
         "trials_passed": exec_results.get("trials_passed", 0),
-        "network_allowed_hosts": sorted(ALLOWED_NETWORK_HOSTS),
+        "network_allowed_hosts": sorted(_allowed_network_hosts()),
         # Fix #11 (A-M5): no `data_leakage_prevented` key — no egress
         # check runs, so nothing here claims leakage was prevented.
         # The network guard (allowlisted Alchemy hosts, scrubbed env)

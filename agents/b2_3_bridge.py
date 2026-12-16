@@ -3,13 +3,17 @@ BBB Fleet 2: Bounty Hunters — Agent 3: Bridge (Cross-Chain Specialist)
 ========================================================================
 Phase 3 agent. Domain specialist for multi-chain bridges. Validates 
 cross-chain messaging payloads, EIP-55 checksumming, and bridge contracts.
-Generates PoC scripts targeting live Base mainnet via Alchemy JSON-RPC.
+Generates PoC scripts targeting the target's named EVM chain via JSON-RPC.
+Chain resolution comes from core.chain_registry; an unknown/non-EVM chain
+or a non-contract asset class yields an honest not-applicable artifact,
+never a default-chain (e.g. Base) template.
 """
 
 import asyncio
 import json
 import os
 import re
+import sys
 import urllib.request
 from datetime import datetime
 
@@ -449,10 +453,302 @@ assert TARGET_ADDRESS, "no real in-scope target address was provided; nothing de
 sys.exit(1)
 '''
 
+# ==============================================================================
+# Chain resolution + asset-class guard (six-gap fix, workstream B)
+# core.chain_registry (parallel workstream) interface:
+#   normalize_chain(name), public_rpc_url(chain),
+#   rpc_url_for_chain(chain, env=None), allowed_rpc_hosts(),
+#   EVM_CHAINS, CHAINS[chain] has chain_id.
+# Imported dynamically so a registry that appears after import (or a test
+# stub in sys.modules) is picked up. If it is unavailable, every chain is
+# honestly unknown -- there is NO default chain.
+# ==============================================================================
 
-def generate_bridge_poc(contract_address: str, bounty_title: str = "", picked: dict = None) -> str:
+# Alchemy subdomain per chain, for chains Alchemy serves. A chain absent
+# here (e.g. Rootstock/RSK) uses its public RPC endpoint only.
+_ALCHEMY_SUBDOMAINS = {
+    "ethereum": "eth-mainnet", "base": "base-mainnet",
+    "arbitrum": "arb-mainnet", "optimism": "opt-mainnet",
+    "polygon": "polygon-mainnet", "bnb": "bnb-mainnet",
+    "avalanche": "avax-mainnet", "linea": "linea-mainnet",
+    "scroll": "scroll-mainnet", "blast": "blast-mainnet",
+    "zksync": "zksync-mainnet", "celo": "celo-mainnet",
+    "solana": "solana-mainnet",
+}
+_NON_CONTRACT_ASSET_CLASSES = ("website_app", "node_software")
+
+
+def _chain_registry():
+    """core.chain_registry module, or None if unavailable."""
+    mod = sys.modules.get("core.chain_registry")
+    if mod is not None:
+        return mod
+    for name in ("core.chain_registry", "chain_registry"):
+        try:
+            __import__(name)
+            return sys.modules[name]
+        except Exception:
+            continue
+    return None
+
+
+def _registry_chain_entry(reg, chain):
+    chains = getattr(reg, "CHAINS", None) or {}
+    try:
+        return chains.get(chain)
+    except Exception:
+        return None
+
+
+def _entry_field(entry, *names):
+    for n in names:
+        if isinstance(entry, dict) and entry.get(n) not in (None, ""):
+            return entry.get(n)
+        if entry is not None and not isinstance(entry, dict):
+            v = getattr(entry, n, None)
+            if v not in (None, ""):
+                return v
+    return None
+
+
+def normalize_chain_name(raw):
+    """Canonical chain name via the registry; '' if unknown/unavailable."""
+    if not raw or not isinstance(raw, (str, int)):
+        return ""
+    reg = _chain_registry()
+    if reg is None or not hasattr(reg, "normalize_chain"):
+        return ""
+    try:
+        out = reg.normalize_chain(raw)
+    except Exception:
+        return ""
+    if isinstance(out, dict):
+        out = out.get("chain") or out.get("name") or ""
+    if isinstance(out, (list, tuple)) and out:
+        out = out[0]
+    return str(out).strip().lower() if out else ""
+
+
+def _has_source_suffix(source_files, suffixes):
+    for f in source_files or []:
+        if isinstance(f, str):
+            path = f
+        elif isinstance(f, dict):
+            path = str(f.get("path") or f.get("name") or "")
+        else:
+            continue
+        if path.lower().endswith(suffixes):
+            return True
+    return False
+
+
+def resolve_evm_chain(ctx):
+    """Resolve the target's EVM chain; never defaults to any chain.
+
+    Chain comes from target.chain, falling back to analysis.chain.
+    Returns a dict: ok, chain, raw_chain, chain_id, public_rpc_url,
+    alchemy_subdomain, asset_class, reason (when not ok).
     """
-    Generates a Python/JSON-RPC PoC script that queries live Base mainnet state via Alchemy.
+    ctx = ctx or {}
+    target = ctx.get("target") if isinstance(ctx.get("target"), dict) else {}
+    analysis = ctx.get("analysis") if isinstance(ctx.get("analysis"), dict) else {}
+    raw = target.get("chain") or analysis.get("chain") or ""
+    asset_class = str(target.get("asset_class")
+                      or analysis.get("asset_class") or "").strip().lower()
+    info = {"ok": False, "chain": "", "raw_chain": raw, "chain_id": None,
+            "public_rpc_url": "", "alchemy_subdomain": "",
+            "asset_class": asset_class, "reason": ""}
+    status = str(target.get("chain_status") or "").strip().lower()
+    if status in ("unknown", "unresolved", "not_evm", "unsupported"):
+        info["reason"] = (f"chain unknown/not EVM: target chain_status="
+                          f"{status!r} (chain={raw!r}); no EVM PoC template emitted")
+        return info
+    chain = normalize_chain_name(raw)
+    reg = _chain_registry()
+    evm_chains = set()
+    if reg is not None:
+        try:
+            evm_chains = {str(c).strip().lower()
+                          for c in (getattr(reg, "EVM_CHAINS", None) or [])}
+        except Exception:
+            evm_chains = set()
+    if not chain or chain not in evm_chains:
+        info["chain"] = chain
+        info["reason"] = (f"chain unknown/not EVM: {raw!r} does not resolve "
+                          f"to a known EVM chain; no EVM PoC template emitted "
+                          f"for an unknown chain")
+        return info
+    entry = _registry_chain_entry(reg, chain)
+    chain_id = _entry_field(entry, "chain_id", "id")
+    if chain_id is None:
+        chain_id = target.get("chain_id") or analysis.get("chain_id")
+    try:
+        chain_id = int(chain_id) if chain_id is not None else None
+    except (TypeError, ValueError):
+        chain_id = None
+    if not chain_id:
+        info.update(chain=chain, reason=(
+            f"chain unknown/not EVM: no chain_id known for chain "
+            f"{chain!r}; cannot ground a PoC on it"))
+        return info
+    public_rpc = str(target.get("rpc_url") or "").strip()
+    if not public_rpc and reg is not None and hasattr(reg, "public_rpc_url"):
+        try:
+            public_rpc = str(reg.public_rpc_url(chain) or "").strip()
+        except Exception:
+            public_rpc = ""
+    if not public_rpc:
+        public_rpc = str(_entry_field(entry, "public_rpc_url", "rpc_url")
+                         or "").strip()
+    subdomain = str(_entry_field(entry, "alchemy_subdomain", "subdomain")
+                    or _ALCHEMY_SUBDOMAINS.get(chain, "")).strip()
+    if not public_rpc and not subdomain:
+        info.update(chain=chain, chain_id=chain_id, reason=(
+            f"chain unknown/not EVM: no RPC endpoint known for chain "
+            f"{chain!r} (chain_id {chain_id}); no PoC template emitted"))
+        return info
+    if asset_class in _NON_CONTRACT_ASSET_CLASSES and not _has_source_suffix(
+            ctx.get("source_files"), (".sol",)):
+        info.update(chain=chain, chain_id=chain_id, public_rpc_url=public_rpc,
+                    alchemy_subdomain=subdomain, reason=(
+                        f"not applicable: asset_class={asset_class!r} with no "
+                        f"Solidity (.sol) contract source; an EVM contract "
+                        f"template does not apply to this asset"))
+        return info
+    info.update(ok=True, chain=chain, chain_id=chain_id,
+                public_rpc_url=public_rpc, alchemy_subdomain=subdomain)
+    return info
+
+
+def rpc_url_for_chain_info(info, env=None):
+    """Agent-side RPC URL for a resolved chain (Alchemy if key+subdomain)."""
+    if not info or not info.get("ok"):
+        return ""
+    env = os.environ if env is None else env
+    key = ""
+    for name in ("ALCHEMY_API_KEY", "ALCHEMY_API_KEY_1",
+                 "ALCHEMY_API_KEY_2", "ALCHEMY_API_KEY_3"):
+        key = str(env.get(name) or "").strip()
+        if key:
+            break
+    if key and not key.startswith(("http://", "https://")) \
+            and info.get("alchemy_subdomain"):
+        return f"https://{info['alchemy_subdomain']}.g.alchemy.com/v2/{key}"
+    return info.get("public_rpc_url") or ""
+
+
+def honest_not_applicable_poc(agent_name, reason, picked=None, source_count=0):
+    """Honest not-applicable artifact: names the problem, asserts False.
+
+    Stored and trial-run like any PoC; it always exits nonzero, so trials
+    fail honestly and it can never pass. Contains no RPC endpoint/template.
+    """
+    fn = (picked or {}).get("signature") or (picked or {}).get("name") or ""
+    fn_file = (picked or {}).get("file") or ""
+    return f'''#!/usr/bin/env python3
+"""Not-applicable PoC artifact.
+Reason: {reason}
+Real function from fetched source/inventory: {fn or "none available"}
+Source file: {fn_file or "none available"}
+Fetched source files: {source_count}
+No vulnerability is demonstrated; this exits nonzero by design.
+"""
+import json
+import sys
+
+print("NOT_APPLICABLE " + json.dumps({{
+    "agent": {json.dumps(agent_name)}, "outcome": "not_applicable",
+    "target_function": {json.dumps(fn)} or None,
+    "reason": {json.dumps(reason)},
+}}))
+assert False, {json.dumps(reason)}
+sys.exit(1)
+'''
+
+
+def strip_internal_residue(poc_code):
+    """Strip internal fix-number comments / template residue from a
+    GENERATED PoC (agent source comments are unaffected)."""
+    out = poc_code or ""
+    out = re.sub(r"\s*\(fix #\d+[^)]*\)", "", out)
+    out = re.sub(r"\bfix #\d+\s*[A-Z]-\w+\s*[:\-—]?", "", out, flags=re.I)
+    out = re.sub(r"\bfix #\d+\b\s*[:\-—]?", "", out, flags=re.I)
+    for ua in ("B2-Minter-Verifier/1.0", "BBB-Bridge-PoC/1.0",
+               "Base44-LenderPoC/1.0", "BBB-Fleet2-GasPoC/1.0",
+               "BBB-Fleet2-GasRequester/1.0"):
+        out = out.replace(ua, "PoC-Verifier/1.0")
+    out = out.replace("Generated by B2 Solana Ghost for Target Program",
+                      "Target Program")
+    return out
+
+
+def evm_rpc_poc_block(info):
+    """Standalone RPC resolver + chain grounding to embed in a PoC.
+
+    The PoC resolves its RPC at runtime: Alchemy (env ALCHEMY_API_KEY,
+    per-chain subdomain) when both exist, else the target chain's public
+    RPC URL embedded as a literal. Only THIS chain's subdomain is embedded.
+    """
+    return f'''CHAIN = {json.dumps(info["chain"])}
+EXPECTED_CHAIN_ID = {int(info["chain_id"])}
+PUBLIC_RPC_URL = {json.dumps(info.get("public_rpc_url") or "")}
+ALCHEMY_SUBDOMAIN = {json.dumps(info.get("alchemy_subdomain") or "")}
+
+
+def rpc_url_for_chain():
+    """RPC URL for CHAIN: Alchemy if a key and subdomain exist, else public."""
+    key = ""
+    for _name in ("ALCHEMY_API_KEY", "ALCHEMY_API_KEY_1",
+                  "ALCHEMY_API_KEY_2", "ALCHEMY_API_KEY_3"):
+        key = (os.environ.get(_name) or "").strip()
+        if key:
+            break
+    if key and ALCHEMY_SUBDOMAIN and not key.startswith(("http://", "https://")):
+        return "https://" + ALCHEMY_SUBDOMAIN + ".g.alchemy.com/v2/" + key
+    return PUBLIC_RPC_URL
+
+
+def _grounding_rpc(url, method, params):
+    payload = json.dumps({{"jsonrpc": "2.0", "id": 1, "method": method,
+                           "params": params}}).encode("utf-8")
+    req = urllib.request.Request(
+        url, data=payload,
+        headers={{"Content-Type": "application/json",
+                  "User-Agent": "PoC-Verifier/1.0"}})
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        res = json.loads(resp.read().decode("utf-8"))
+    if "error" in res:
+        raise RuntimeError("RPC error: " + json.dumps(res["error"]))
+    return res.get("result")
+
+
+def assert_chain_grounding(url, target):
+    """Ground on the named chain before any observation: the endpoint must
+    report EXPECTED_CHAIN_ID and the target must have code there."""
+    chain_id_hex = _grounding_rpc(url, "eth_chainId", [])
+    actual_chain_id = int(chain_id_hex, 16)
+    print("RPC_VALUE " + json.dumps({{"method": "eth_chainId",
+                                      "kind": "chain_id",
+                                      "value": actual_chain_id}}))
+    assert actual_chain_id == EXPECTED_CHAIN_ID, (
+        "RPC endpoint chain_id %s != expected %s for chain %s"
+        % (actual_chain_id, EXPECTED_CHAIN_ID, CHAIN))
+    code = _grounding_rpc(url, "eth_getCode", [target, "latest"])
+    assert code and code not in ("0x", "0x0") and len(code) > 2, (
+        "target has no deployed bytecode on chain %s (chain_id %s)"
+        % (CHAIN, EXPECTED_CHAIN_ID))
+    print("[+] Grounded on chain %s (chain_id %s): target bytecode present"
+          % (CHAIN, EXPECTED_CHAIN_ID))
+    return code
+
+'''
+
+
+def generate_bridge_poc(contract_address: str, bounty_title: str = "", picked: dict = None, chain_info: dict = None) -> str:
+    """
+    Generates a Python/JSON-RPC PoC script that queries live state on the
+    target's named EVM chain (chain_info from resolve_evm_chain). Without a
+    resolved chain it returns the honest not-applicable artifact.
     The PoC performs REAL on-chain assertions (code exists, balance/storage checks) and
     exits 0 ONLY on a demonstrated unauthorized state change. Read-only
     observations (a zero storage slot, a balance) are never a pass
@@ -461,11 +757,19 @@ def generate_bridge_poc(contract_address: str, bounty_title: str = "", picked: d
     an unauthorized state change.
     Exits 1 otherwise or if contract address is missing.
     """
+    if not chain_info or not chain_info.get("ok"):
+        return honest_not_applicable_poc(
+            AGENT_NAME,
+            (chain_info or {}).get("reason")
+            or "chain unknown/not EVM: no resolved chain supplied",
+            picked)
     _picked = picked or {}
+    _rpc_block = evm_rpc_poc_block(chain_info)
+    _chain = chain_info["chain"]
     _sig = json.dumps(_picked.get("signature", ""))
     _file = json.dumps(_picked.get("file", ""))
     _calldata = json.dumps(_picked.get("calldata", ""))
-    return f"""# Sandbox Bridge Exploit PoC — Live Chain Verification
+    return strip_internal_residue(f"""# Bridge PoC — live chain verification on chain: {_chain}
 # Target Contract: {contract_address or 'MISSING'}
 # Bounty: {bounty_title or 'unknown (not provided)'}
 
@@ -479,21 +783,7 @@ TARGET_FUNCTION = {_sig}
 TARGET_FUNCTION_FILE = {_file}
 FUNCTION_CALLDATA = {_calldata}
 
-def get_alchemy_rpc_url() -> str:
-    \"\"\"Resolves Base Mainnet Alchemy RPC URL from environment variables.\"\"\"
-    keys = [
-        os.getenv("ALCHEMY_API_KEY"),
-        os.getenv("ALCHEMY_API_KEY_1"),
-        os.getenv("ALCHEMY_API_KEY_2"),
-        os.getenv("ALCHEMY_API_KEY_3"),
-    ]
-    key = next((k for k in keys if k), None)
-    if not key:
-        print("[!] ERROR: ALCHEMY_API_KEY not found in environment.")
-        return ""
-    return f"https://base-mainnet.g.alchemy.com/v2/{{key}}"
-
-
+{_rpc_block}
 def json_rpc_call(url: str, method: str, params: list):
     \"\"\"Executes raw JSON-RPC call over HTTPS using urllib.\"\"\"
     payload = json.dumps({{
@@ -506,7 +796,7 @@ def json_rpc_call(url: str, method: str, params: list):
     req = urllib.request.Request(
         url,
         data=payload,
-        headers={{"Content-Type": "application/json", "User-Agent": "BBB-Bridge-PoC/1.0"}}
+        headers={{"Content-Type": "application/json", "User-Agent": "PoC-Verifier/1.0"}}
     )
     
     try:
@@ -523,7 +813,8 @@ def json_rpc_call(url: str, method: str, params: list):
 
 def verify_bridge_vulnerability() -> bool:
     \"\"\"
-    Fetches real Base mainnet contract state via Alchemy JSON-RPC:
+    Fetches real contract state on the named chain via JSON-RPC:
+    0. Grounds on the named chain (eth_chainId + eth_getCode asserts).
     1. Verifies contract bytecode (eth_getCode != '0x').
     2. Reads on-chain ETH balance (eth_getBalance).
     3. Reads contract storage slot 0 for bridge pause / owner state (eth_getStorageAt).
@@ -533,17 +824,18 @@ def verify_bridge_vulnerability() -> bool:
         print("[!] ERROR: Missing or invalid TARGET_CONTRACT address. Cannot verify.")
         return False
 
-    rpc_url = get_alchemy_rpc_url()
+    rpc_url = rpc_url_for_chain()
     if not rpc_url:
-        print("[!] ERROR: Could not resolve Alchemy RPC endpoint.")
+        print("[!] ERROR: No RPC endpoint available for the named chain.")
         return False
 
-    print(f"[*] Connecting to Base Mainnet RPC for contract: {{TARGET_CONTRACT}}")
+    print(f"[*] Connecting to {{CHAIN}} RPC for contract: {{TARGET_CONTRACT}}")
 
-    # 1. Fetch Bytecode to confirm contract deployment
-    code = json_rpc_call(rpc_url, "eth_getCode", [TARGET_CONTRACT, "latest"])
-    if not code or code in ("0x", "0x0"):
-        print(f"[!] FAIL: Target address {{TARGET_CONTRACT}} has no contract bytecode on Base.")
+    # 0. Ground on the named chain before any observation.
+    try:
+        code = assert_chain_grounding(rpc_url, TARGET_CONTRACT)
+    except Exception as e:
+        print(f"[!] FAIL: chain grounding failed: {{e}}")
         return False
     print(f"[+] Bytecode confirmed (len={{len(code)}} chars)")
 
@@ -570,7 +862,7 @@ def verify_bridge_vulnerability() -> bool:
     print(f"[+] Storage Slot 0: {{storage_slot_0}}")
 
     # 4. On-chain Invariant & Vulnerability Assertions against REALITY
-    # Invariant A: Contract MUST have deployed bytecode on Base
+    # Invariant A: Contract MUST have deployed bytecode on the named chain
     assert code != "0x" and len(code) > 2, "Contract has no deployed bytecode"
 
     # No read-only pass condition exists (fix #11 A-H3): storage slot 0
@@ -610,7 +902,7 @@ if __name__ == "__main__":
     except Exception as e:
         print(f"[!] Exception during PoC execution: {{e}}")
         sys.exit(1)
-"""
+""")
 
 
 async def run(comms=None, context: dict = None) -> dict:
@@ -630,6 +922,23 @@ async def run(comms=None, context: dict = None) -> dict:
     picked = pick_structural_function(
         ctx, keywords=("bridge", "relay", "message", "deposit", "withdraw",
                        "lock", "unlock", "mint", "burn", "send", "receive"))
+    chain_info = resolve_evm_chain(ctx)
+    if not chain_info["ok"]:
+        reason = chain_info["reason"]
+        print(f"[{AGENT_NAME}] ❌ {reason}.")
+        return {
+            "agent_id": AGENT_ID, "agent_name": AGENT_NAME, "error": reason,
+            "poc_code": honest_not_applicable_poc(
+                AGENT_NAME, reason, picked, len(ctx["source_files"] or [])),
+            "draft": f"Bridge attempt not applicable: {reason}.",
+            "target_file": (picked or {}).get("file", ""),
+            "target_function": (picked or {}).get("signature", ""),
+            "chain": chain_info["chain"] or str(chain_info["raw_chain"] or ""),
+            "chain_id": chain_info["chain_id"],
+            "asset_class": chain_info["asset_class"],
+            "not_applicable": True, "structural_attempt": True,
+            "timestamp": datetime.utcnow().isoformat(),
+        }
     # Every attempt writes a PoC (fix #12): with no real address, return
     # an honest error PLUS the artifact, aimed at the real picked
     # function when source supplied one. Nothing is invented.
@@ -656,7 +965,7 @@ async def run(comms=None, context: dict = None) -> dict:
         "eip55_compliant": is_checksummed,
         "validated": bool(contract_address),
     }
-    poc_code = generate_bridge_poc(contract_address, bounty_title, picked)
+    poc_code = generate_bridge_poc(contract_address, bounty_title, picked, chain_info)
     vulnerability_draft = (
         f"### Phase 3 Bridge Structural Attempt: {bounty_title}\n\n"
         f"**Target Contract**: `{contract_address}`\n"
@@ -674,6 +983,8 @@ async def run(comms=None, context: dict = None) -> dict:
         "target_file": (picked or {}).get("file", ""),
         "target_function": (picked or {}).get("signature", ""),
         "function_selector": (picked or {}).get("selector", ""),
+        "chain": chain_info["chain"], "chain_id": chain_info["chain_id"],
+        "asset_class": chain_info["asset_class"],
         "structural_attempt": True,
         "timestamp": datetime.utcnow().isoformat(),
     }
@@ -697,7 +1008,7 @@ async def main():
         "bounty": {"bounty_title": "Test Base Bridge Vulnerability (TEST ONLY — not a real finding)"},
         "repo_url": "https://github.com/test/bridge",
         "vulnerability_type": "cross-chain_bridge",
-        "target": {"contract_address": "0x4200000000000000000000000000000000000010"}
+        "target": {"contract_address": "0x4200000000000000000000000000000000000010", "chain": "base"}
     }
     result = await run(comms, context)
     print(f" -> Bridge PoC generated: {len(result.get('poc_code', ''))} bytes")

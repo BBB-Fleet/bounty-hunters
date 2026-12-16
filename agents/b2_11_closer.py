@@ -194,6 +194,20 @@ async def run(comms, context: dict = None) -> dict:
     print(f"[{AGENT_NAME}] Phase 8: FINAL GATEKEEPER REVIEW for {bounty_id}")
     print(f"[{AGENT_NAME}] Current State: {current_state}")
 
+    # Gap 6 (bug-or-nothing): the runner's gate result travels in the
+    # payload; a non-empty missing list refuses here too, so a package
+    # with no named bug / impact / asserting PoC can never stage even
+    # if it reaches the Closer by another path.
+    bug_missing = payload.get("bug_or_nothing_missing")
+    if bug_missing:
+        missing_text = "; ".join(str(m) for m in bug_missing) \
+            if isinstance(bug_missing, (list, tuple)) else str(bug_missing)
+        print(f"[{AGENT_NAME}] ❌ FATAL: Bug-or-nothing gate failed — missing: {missing_text}")
+        return {"error": f"Bug-or-nothing gate failed — missing: {missing_text}",
+                "scope_valid": False,
+                "bug_or_nothing_missing": list(bug_missing)
+                if isinstance(bug_missing, (list, tuple)) else bug_missing}
+
     verified_hash = _extract_verified_hash(payload)
     if not verified_hash:
         print(f"[{AGENT_NAME}] ❌ FATAL: Missing Boss 3-Trial Verified Hash. Rejecting package.")

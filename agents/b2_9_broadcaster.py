@@ -27,7 +27,9 @@ unless a real finding-level estimate was supplied.
 
 import asyncio
 import json
-from datetime import datetime
+from datetime import datetime, timezone
+
+from core.report_text import strip_internal_comments
 
 AGENT_ID = 9
 AGENT_NAME = "B2 Broadcaster"
@@ -180,6 +182,55 @@ def _program_max_line(payload: dict) -> str:
     return f"${program_max:,.2f} (program maximum — not a finding estimate)"
 
 
+def _header_block(payload: dict) -> str:
+    """Program URL / date / target address / chain header (gap 4).
+
+    Values come from the runner's single-source header keys
+    (program_url / target_address / chain / date), falling back to
+    the older payload fields. A field the payload carries is never
+    rendered "N/A"; a field it does not carry is omitted rather
+    than invented (date falls back to the formatting time, UTC).
+    """
+    target = payload.get("target") or {}
+    if not isinstance(target, dict):
+        target = {}
+    program_url = (payload.get("program_url") or payload.get("platform_url")
+                   or payload.get("bounty_url") or "")
+    date = (payload.get("date") or payload.get("date_iso")
+            or datetime.now(timezone.utc).isoformat())
+    target_address = (payload.get("target_address")
+                      or payload.get("contract_address")
+                      or target.get("contract_address") or "")
+    chain = payload.get("chain") or target.get("chain") or ""
+    chain_id = payload.get("chain_id", target.get("chain_id"))
+    if chain and chain_id not in (None, "", 0) \
+            and f"chain {chain_id}" not in str(chain):
+        chain = f"{chain} (chain {chain_id})"
+    elif not chain and chain_id not in (None, "", 0):
+        chain = f"chain {chain_id}"
+    lines = []
+    if program_url:
+        lines.append(f"**Program URL:** {program_url}  ")
+    lines.append(f"**Date:** {date}  ")
+    if target_address:
+        lines.append(f"**Target address:** `{target_address}`  ")
+    if chain:
+        lines.append(f"**Chain:** {chain}  ")
+    asset_class = payload.get("asset_class") or target.get("asset_class")
+    if asset_class:
+        lines.append(f"**Asset class:** {asset_class}  ")
+    fetch_status = (payload.get("source_fetch_status")
+                    or target.get("source_fetch_status"))
+    fetch_reason = (payload.get("source_fetch_reason")
+                    or target.get("source_fetch_reason"))
+    if fetch_status or fetch_reason:
+        fetch = str(fetch_status or "unknown")
+        if fetch_reason:
+            fetch += f" — {fetch_reason}"
+        lines.append(f"**Source fetch:** {fetch}  ")
+    return "\n".join(lines) + "\n"
+
+
 def format_platform_submission(payload: dict) -> str:
     """
     Formats the submission body matching official platform layouts for PDF generation.
@@ -232,6 +283,11 @@ def format_platform_submission(payload: dict) -> str:
         raise ValueError("Broadcaster requires real Watchdog sandbox build/destruction hashes; none were provided.")
 
     draft, poc = _extract_draft_and_poc(payload)
+    # Gap 4: internal fix-number comments / agent-template UA residue
+    # never reach the rendered submission, PoC block included.
+    draft = strip_internal_comments(draft)
+    poc = strip_internal_comments(poc)
+    header_block = _header_block(payload)
     consensus_line = _consensus_line(payload)
 
     # 1. Immunefi Standard Submission Format
@@ -246,9 +302,9 @@ def format_platform_submission(payload: dict) -> str:
             f"\n---\n\n## 4. Remediation\n{remediation}\n"
             if remediation else ""
         )
-        return f"""# Bug Bounty Report: {title}
+        rendered = f"""# Bug Bounty Report: {title}
 
-{simulation_header}**Target Protocol / Repository:** `{repo_url}`  
+{simulation_header}{header_block}**Target Protocol / Repository:** `{repo_url}`  
 **Finding Severity:** `{severity}`  {severity_basis_line}
 **Program Maximum Payout:** `{program_max_line}`  
 **Estimated Payout (finding-level):** `{finding_payout_line}`  
@@ -277,6 +333,7 @@ The following PoC was executed 3 separate times in an isolated Watchdog sandbox:
 {poc}
 ````
 {remediation_section}"""
+        return strip_internal_comments(rendered)
 
     # 2. Code4rena / Sherlock Format
     elif "code4rena" in platform or "sherlock" in platform:
@@ -284,9 +341,9 @@ The following PoC was executed 3 separate times in an isolated Watchdog sandbox:
             f"\n### Mitigation\n{remediation}\n"
             if remediation else ""
         )
-        return f"""## {title}
+        rendered = f"""## {title}
 
-{simulation_header}**Finding Severity:** {severity}  
+{simulation_header}{header_block}**Finding Severity:** {severity}  
 **Program Maximum Payout:** {program_max_line}  
 **Estimated Payout (finding-level):** {finding_payout_line}  
 **Target:** {repo_url}
@@ -302,12 +359,13 @@ The following PoC was executed 3 separate times in an isolated Watchdog sandbox:
 ### Boss 3-Trial Consensus
 {consensus_line}
 {mitigation_section}"""
+        return strip_internal_comments(rendered)
 
     # 3. Default format
     else:
-        return f"""# {title}
+        rendered = f"""# {title}
 
-{simulation_header}**Platform:** {platform}  
+{simulation_header}{header_block}**Platform:** {platform}  
 **Finding Severity:** {severity}  
 **Program Maximum Payout:** {program_max_line}  
 **Estimated Payout (finding-level):** {finding_payout_line}  
@@ -327,6 +385,7 @@ The following PoC was executed 3 separate times in an isolated Watchdog sandbox:
 - Hash: {evidence_hash[:16]}...
 - Boss 3-Trial Consensus: {consensus_line}
 """
+        return strip_internal_comments(rendered)
 
 
 async def run(comms=None, context: dict = None) -> dict:

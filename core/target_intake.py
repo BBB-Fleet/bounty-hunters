@@ -35,6 +35,7 @@ import urllib.error
 from typing import Dict, List, Optional
 
 from core.bounty_shared_config import GITHUB_TOKEN
+from core import chain_registry
 
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 ADDRESS_RE = re.compile(r"0x[a-fA-F0-9]{40}")
@@ -44,7 +45,15 @@ BASE58_RE = re.compile(r"[1-9A-HJ-NP-Za-km-z]{32,44}")
 MAX_SOURCE_FILES = 8
 MAX_FILE_BYTES = 12 * 1024
 MAX_TOTAL_BYTES = 96 * 1024
-SOURCE_EXTENSIONS = (".sol", ".rs", ".py", ".ts", ".js", ".move", ".cairo", ".vy")
+# Dec 16 2026 (RootstockLabs gap 2): node-software languages included —
+# powpeg-node is Java; with no .java here its repo fetched zero files
+# and the attempt silently degraded to a template.
+SOURCE_EXTENSIONS = (".sol", ".rs", ".py", ".ts", ".js", ".move", ".cairo", ".vy",
+                     ".java", ".go", ".cpp", ".cc", ".h", ".hpp", ".cs",
+                     ".rb", ".php", ".kt", ".scala")
+CONTRACT_EXTENSIONS = (".sol", ".vy")
+NODE_EXTENSIONS = (".java", ".go", ".cpp", ".cc", ".cs", ".rb", ".php",
+                   ".kt", ".scala")
 HTTP_TIMEOUT = 15
 
 IMMUNEFI_API_URL = "https://immunefi.com/public-api/bounties.json"
@@ -73,20 +82,15 @@ CURATED_PROGRAM_REPOS = {
     "disclose:0x": "https://github.com/0xProject/0x-monorepo",
 }
 
-# Asset-URL host -> chain. The Watchdog sandbox can only reach the
-# Alchemy endpoints for base and solana, so only those two chains are
-# executable on-chain; everything else is source-analysis only.
-CHAIN_HOSTS = {
-    "basescan.org": "base",
-    "arbiscan.io": "arbitrum",
-    "etherscan.io": "ethereum",
-    "polygonscan.com": "polygon",
-    "bscscan.com": "bsc",
-    "optimistic.etherscan.io": "optimism",
-    "solscan.io": "solana",
-    "explorer.solana.com": "solana",
-}
-EXECUTABLE_CHAINS = ("base", "solana")
+# Asset-URL host -> chain, from the chain registry (Dec 16 2026):
+# explorer hosts for every registered chain incl. Rootstock/RSK.
+# Executable = any resolved chain; the sandbox RPC is per-chain now.
+# Unknown chain is never executable and never defaults to Base.
+CHAIN_HOSTS = {}
+for _cname, _cinfo in chain_registry.CHAINS.items():
+    for _host in _cinfo["explorer_hosts"]:
+        CHAIN_HOSTS[_host] = _cname
+EXECUTABLE_CHAINS = tuple(chain_registry.CHAINS.keys())
 
 
 def _http_get_json(url: str, headers: Optional[dict] = None):
@@ -177,15 +181,7 @@ def _repo_url_from_link(url: str) -> str:
 
 def _chain_from_url(url: str) -> str:
     """Chain implied by an asset URL's explorer host, or ''."""
-    if not url:
-        return ""
-    m = re.match(r"https?://([^/\s]+)", url.strip().lower())
-    if not m:
-        return ""
-    host = m.group(1)
-    if host.startswith("www."):
-        host = host[4:]
-    return CHAIN_HOSTS.get(host, "")
+    return chain_registry.chain_from_url(url)
 
 
 def _extract_addresses(text: str) -> List[str]:
@@ -231,45 +227,85 @@ def _get_immunefi_entry(slug: str) -> Optional[dict]:
     return None
 
 
+def _http_get_json_retry(url, headers=None, attempts=2):
+    """GET JSON with one retry — a transient GitHub failure must not
+    silently become 'no source' (gap 2)."""
+    for _ in range(attempts):
+        data = _http_get_json(url, headers)
+        if data is not None:
+            return data
+    return None
+
+
+def _fetch_file_content(owner, repo, branch, path, headers):
+    """Raw file via raw.githubusercontent, falling back to the
+    contents API (Accept: raw) — alternate fetch path (gap 2)."""
+    raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{path}"
+    content = _http_get_text(raw_url)
+    if content is not None:
+        return content
+    alt_headers = dict(headers)
+    alt_headers["Accept"] = "application/vnd.github.raw+json"
+    return _http_get_text(
+        f"https://api.github.com/repos/{owner}/{repo}/contents/{path}"
+        f"?ref={branch}", alt_headers)
+
+
 def _fetch_repo_source_files(repo_url: str, notes: List[str]):
     """
     Fetch a bounded set of source files from a public GitHub repo.
-    Returns (source_files, head_commit_sha). source_files entries are
-    {"path": ..., "content": ...} — the shape specialists already read
-    at intel.repo_data.source_files.
+    Returns (source_files, head_commit_sha, fetch_info) where
+    fetch_info = {"status", "reason", "extensions"}:
+      status: fetched | fetch_failed | no_supported_source
+      reason: explicit whenever source_files is empty (gap 2 — a
+        resolvable repo with empty source must say why, never be
+        silent template fodder)
+      extensions: top file-extension counts from the repo tree
     """
+    info = {"status": "fetch_failed", "reason": "", "extensions": {}}
     owner, repo = _parse_github_repo(repo_url)
     if not owner:
-        notes.append(f"repo_url is not a github.com URL: {repo_url}")
-        return [], ""
+        info["reason"] = f"repo_url is not a github.com URL: {repo_url}"
+        notes.append(info["reason"])
+        return [], "", info
 
     headers = _github_headers()
-    repo_meta = _http_get_json(
-        f"https://api.github.com/repos/{owner}/{repo}", headers
-    )
+    repo_meta = _http_get_json_retry(
+        f"https://api.github.com/repos/{owner}/{repo}", headers)
     if not isinstance(repo_meta, dict):
-        notes.append(f"GitHub API could not read repo {owner}/{repo}")
-        return [], ""
+        info["reason"] = (f"GitHub API could not read repo {owner}/{repo} "
+                          f"after retry")
+        notes.append(info["reason"])
+        return [], "", info
     default_branch = repo_meta.get("default_branch") or "main"
 
     head_sha = ""
     commit_meta = _http_get_json(
         f"https://api.github.com/repos/{owner}/{repo}/commits/{default_branch}",
-        headers,
-    )
+        headers)
     if isinstance(commit_meta, dict) and commit_meta.get("sha"):
         head_sha = commit_meta["sha"]
 
-    tree = _http_get_json(
-        f"https://api.github.com/repos/{owner}/{repo}/git/trees/{default_branch}?recursive=1",
-        headers,
-    )
+    tree = _http_get_json_retry(
+        f"https://api.github.com/repos/{owner}/{repo}/git/trees/"
+        f"{default_branch}?recursive=1", headers)
     if not isinstance(tree, dict) or not isinstance(tree.get("tree"), list):
-        notes.append(f"GitHub API could not list repo tree for {owner}/{repo}")
-        return [], head_sha
+        info["reason"] = (f"GitHub API could not list repo tree for "
+                          f"{owner}/{repo} after retry")
+        notes.append(info["reason"])
+        return [], head_sha, info
+
+    ext_counts: Dict[str, int] = {}
+    for e in tree["tree"]:
+        if e.get("type") == "blob" and isinstance(e.get("path"), str):
+            name = e["path"].rsplit("/", 1)[-1]
+            if "." in name:
+                ext = "." + name.rsplit(".", 1)[-1].lower()
+                ext_counts[ext] = ext_counts.get(ext, 0) + 1
+    info["extensions"] = dict(
+        sorted(ext_counts.items(), key=lambda kv: -kv[1])[:12])
 
     def _priority(path: str) -> int:
-        # contracts/ and src/ first; test/mocks/script last.
         low = path.lower()
         if "/test" in low or low.startswith("test"):
             return 3
@@ -280,23 +316,31 @@ def _fetch_repo_source_files(repo_url: str, notes: List[str]):
         return 2
 
     candidates = [
-        e["path"]
-        for e in tree["tree"]
-        if e.get("type") == "blob"
-        and isinstance(e.get("path"), str)
+        e["path"] for e in tree["tree"]
+        if e.get("type") == "blob" and isinstance(e.get("path"), str)
         and e["path"].lower().endswith(SOURCE_EXTENSIONS)
         and e.get("size", 0) > 0
     ]
+    if not candidates:
+        top = ", ".join(f"{k}×{v}" for k, v in
+                        list(info["extensions"].items())[:6]) or "none"
+        info["status"] = "no_supported_source"
+        info["reason"] = (
+            f"repo {owner}/{repo} has no files with supported source "
+            f"extensions {SOURCE_EXTENSIONS}; tree extensions: {top}")
+        notes.append(info["reason"])
+        return [], head_sha, info
     candidates.sort(key=lambda p: (_priority(p), p))
     candidates = candidates[:MAX_SOURCE_FILES]
 
     source_files = []
     total = 0
+    failures = []
     for path in candidates:
-        raw_url = f"https://raw.githubusercontent.com/{owner}/{repo}/{default_branch}/{path}"
-        content = _http_get_text(raw_url)
+        content = _fetch_file_content(owner, repo, default_branch, path, headers)
         if content is None:
-            notes.append(f"could not fetch raw file {path}")
+            failures.append(path)
+            notes.append(f"could not fetch {path} (raw + contents API)")
             continue
         content = content[:MAX_FILE_BYTES]
         total += len(content)
@@ -304,9 +348,17 @@ def _fetch_repo_source_files(repo_url: str, notes: List[str]):
             break
         source_files.append({"path": path, "content": content})
 
-    if not source_files:
-        notes.append(f"no source files fetched from {owner}/{repo}")
-    return source_files, head_sha
+    if source_files:
+        info["status"] = "fetched"
+        info["reason"] = ""
+    else:
+        info["status"] = "fetch_failed"
+        info["reason"] = (
+            f"all {len(candidates)} candidate source files from "
+            f"{owner}/{repo} failed to fetch via raw and contents API: "
+            f"{', '.join(failures[:4])}")
+        notes.append(info["reason"])
+    return source_files, head_sha, info
 
 
 # Function-inventory patterns for non-Python source (fix #12 Phase 3
@@ -332,6 +384,27 @@ _FUNCTION_PATTERNS = {
     ),
     ".js": re.compile(
         r"^\s*(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*\("
+    ),
+    # Node-software methods (gap 2/3): definition lines only —
+    # modifiers/return type + name + '(' + ... + '{' or end of line.
+    ".java": re.compile(
+        r"^\s*(?:public|private|protected)\s+(?:static\s+|final\s+|"
+        r"synchronized\s+|abstract\s+)*[\w<>\[\],.?]+\s+"
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*(?:throws[^{]*)?\{?\s*$"
+    ),
+    ".kt": re.compile(r"^\s*(?:public\s+|private\s+|protected\s+|internal\s+)?fun\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("),
+    ".scala": re.compile(r"^\s*(?:public\s+|private\s+|protected\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*[\[(]"),
+    ".go": re.compile(r"^func\s+(?:\([^)]*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\("),
+    ".cpp": re.compile(r"^[\w:<>,*&\s]+?\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*(?:const\s*)?\{\s*$"),
+    ".cc": re.compile(r"^[\w:<>,*&\s]+?\b([A-Za-z_][A-Za-z0-9_]*)\s*\([^;]*\)\s*(?:const\s*)?\{\s*$"),
+    ".cs": re.compile(
+        r"^\s*(?:public|private|protected|internal)\s+(?:static\s+|virtual\s+|"
+        r"override\s+|async\s+)*[\w<>\[\],.?]+\s+([A-Za-z_][A-Za-z0-9_]*)\s*\("
+    ),
+    ".rb": re.compile(r"^\s*def\s+(?:self\.)?([A-Za-z_][A-Za-z0-9_]*[!?=]?)\b"),
+    ".php": re.compile(
+        r"^\s*(?:public|private|protected)\s+(?:static\s+)?function\s+"
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*\("
     ),
 }
 MAX_FUNCTION_INVENTORY = 500
@@ -393,6 +466,30 @@ def _function_inventory(source_files) -> List[dict]:
     return inventory[:MAX_FUNCTION_INVENTORY]
 
 
+def _eth_get_code_present(rpc_url: str, address: str):
+    """True/False: address has code on this RPC's chain.
+    'unknown' on any RPC failure — never claimed either way."""
+    if not rpc_url or not address:
+        return "unknown"
+    payload = json.dumps({
+        "jsonrpc": "2.0", "id": 1, "method": "eth_getCode",
+        "params": [address, "latest"],
+    }).encode()
+    req = urllib.request.Request(
+        rpc_url, data=payload, method="POST",
+        headers={"Content-Type": "application/json",
+                 "User-Agent": "BBB-Fleet2-TargetIntake/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return "unknown"
+    result = data.get("result") if isinstance(data, dict) else None
+    if not isinstance(result, str):
+        return "unknown"
+    return result not in ("0x", "0x0", "")
+
+
 def resolve_target(bounty: dict) -> dict:
     """
     Resolve real target data for one normalized bounty dict.
@@ -422,6 +519,8 @@ def resolve_target(bounty: dict) -> dict:
     source_files: List[dict] = []
     repo_commit = ""
     addr_chain: Dict[str, str] = {}
+    asset_types: List[str] = []
+    fetch_info = {"status": "no_repo", "reason": "", "extensions": {}}
 
     # --- Immunefi: addresses + scope straight from the program entry ---
     if platform == "immunefi" and bounty_id.startswith("immunefi:"):
@@ -444,6 +543,9 @@ def resolve_target(bounty: dict) -> dict:
                 if not isinstance(asset, dict):
                     continue
                 url = asset.get("url") or ""
+                atype = str(asset.get("type") or "").strip()
+                if atype and atype not in asset_types:
+                    asset_types.append(atype)
                 if asset.get("type") == "smart_contract":
                     # A github.com in-scope asset IS the program's repo
                     # (Sky's assets point at blob URLs in sky-ecosystem/dss).
@@ -494,13 +596,13 @@ def resolve_target(bounty: dict) -> dict:
 
     # --- GitHub repo: actually fetched source code + HEAD commit ---
     if repo_url:
-        source_files, repo_commit = _fetch_repo_source_files(repo_url, notes)
+        source_files, repo_commit, fetch_info = _fetch_repo_source_files(repo_url, notes)
         if not source_files and bounty_id in CURATED_PROGRAM_REPOS:
             mapped = CURATED_PROGRAM_REPOS[bounty_id]
             if mapped != repo_url:
                 owner, repo = _parse_github_repo(mapped)
                 if _github_repo_exists(owner or "", repo or ""):
-                    alt_files, alt_commit = _fetch_repo_source_files(mapped, notes)
+                    alt_files, alt_commit, alt_info = _fetch_repo_source_files(mapped, notes)
                     if alt_files:
                         notes.append(
                             f"resolved repo {repo_url} yielded no source; "
@@ -509,6 +611,7 @@ def resolve_target(bounty: dict) -> dict:
                         repo_url = mapped
                         repo_source = "curated_mapping"
                         source_files, repo_commit = alt_files, alt_commit
+                        fetch_info = alt_info
         in_scope_lower = {a.lower() for a in in_scope_addresses}
         _noted_out_of_scope = set()
         for f in source_files:
@@ -532,23 +635,77 @@ def resolve_target(bounty: dict) -> dict:
                         f"in-scope addresses; not adopted as a target"
                     )
     else:
-        notes.append("bounty carries no repo_url; no source fetched")
+        fetch_info = {"status": "no_repo",
+                      "reason": "bounty carries no repo_url; no source fetched",
+                      "extensions": {}}
+        notes.append(fetch_info["reason"])
 
     resolvable = bool(contract_addresses or program_ids or source_files)
 
-    # --- Chain: from the in-scope asset hosts (deterministic) ---
+    # --- Chain (gap 1): asset explorer host first, then an
+    # unambiguous chain keyword in the program slug/title, else
+    # UNKNOWN. Never a default: unknown chain = no on-chain PoC,
+    # explicit in chain_status, instead of a wrong-chain template.
     chain = ""
-    executable_chain = ""
+    chain_source = "unknown"
     for addr in in_scope_addresses:
         c = addr_chain.get(addr.lower(), "")
-        if c and not chain:
-            chain = c
-        if c in EXECUTABLE_CHAINS and not executable_chain:
-            executable_chain = c
-    if program_ids and not chain:
-        chain = "solana"
-        if not executable_chain:
-            executable_chain = "solana"
+        if c:
+            chain, chain_source = c, "asset_host"
+            break
+    if not chain and program_ids:
+        chain, chain_source = "solana", "asset_host"
+    if not chain:
+        named = chain_registry.chain_from_program_text(
+            bounty_id, bounty.get("bounty_title") or bounty.get("title") or "")
+        if named:
+            chain, chain_source = named, "program_name"
+            notes.append(f"chain resolved from program name: {chain}")
+    chain_status = "resolved" if chain else "unknown"
+    if not chain:
+        notes.append("chain unknown: no asset explorer host and no "
+                     "unambiguous chain name in program slug/title; "
+                     "on-chain PoC refused rather than defaulting")
+    executable_chain = chain if chain in EXECUTABLE_CHAINS else ""
+
+    # --- Grounding (gap 1): does the in-scope address actually have
+    # code on the NAMED chain? Bounded eth_getCode on the public RPC.
+    code_on_chain: Dict[str, object] = {}
+    if chain in chain_registry.EVM_CHAINS and in_scope_addresses:
+        rpc = chain_registry.public_rpc_url(chain)
+        for addr in in_scope_addresses[:3]:
+            code_on_chain[addr] = _eth_get_code_present(rpc, addr)
+            if code_on_chain[addr] is False:
+                notes.append(
+                    f"address {addr} has NO code on {chain} "
+                    f"(chain_id {chain_registry.chain_id(chain)}); "
+                    f"not an executable target on the named chain")
+        primary = contract_addresses[0] if contract_addresses else ""
+        if primary and code_on_chain.get(primary) is False:
+            executable_chain = ""
+
+    # --- Asset class (gap 3): what is actually being attacked?
+    fetched_exts = ["." + f.get("path", "").rsplit(".", 1)[-1].lower()
+                    for f in source_files if "." in f.get("path", "")]
+    has_contract_source = any(e in CONTRACT_EXTENSIONS for e in fetched_exts)
+    tree_exts = fetch_info.get("extensions") or {}
+    node_files = sum(tree_exts.get(e, 0) for e in NODE_EXTENSIONS)
+    contract_files = sum(tree_exts.get(e, 0) for e in CONTRACT_EXTENSIONS)
+    if program_ids:
+        asset_class = "solana_program"
+    elif has_contract_source or contract_files > node_files:
+        asset_class = "smart_contract"
+    elif node_files > 0 and contract_files == 0:
+        asset_class = "node_software"
+    elif asset_types and all(t == "websites_and_applications"
+                             for t in asset_types):
+        asset_class = "website_app"
+    elif "smart_contract" in asset_types or contract_addresses:
+        asset_class = "smart_contract"
+    elif "websites_and_applications" in asset_types:
+        asset_class = "website_app"
+    else:
+        asset_class = "unknown"
 
     if resolvable:
         availability = "AVAILABLE"
@@ -560,6 +717,8 @@ def resolve_target(bounty: dict) -> dict:
             "and no in-scope contract address or program ID was published; "
             "there is nothing to audit"
         )
+        if fetch_info.get("reason"):
+            unavailable_reason += f"; source fetch: {fetch_info['reason']}"
         notes.append(f"target UNAVAILABLE: {unavailable_reason}")
 
     return {
@@ -575,6 +734,19 @@ def resolve_target(bounty: dict) -> dict:
         "in_scope_addresses": in_scope_addresses,
         "program_rules": program_rules,
         "chain": chain,
+        "chain_id": chain_registry.chain_id(chain),
+        # Public endpoint only — safe to store; Alchemy URLs embed
+        # the key and are built at PoC runtime, never stored.
+        "rpc_url": chain_registry.public_rpc_url(chain),
+        "chain_source": chain_source,
+        "chain_status": chain_status,
+        "address_chains": dict(addr_chain),
+        "code_on_chain": code_on_chain,
+        "asset_types": asset_types,
+        "asset_class": asset_class,
+        "source_fetch_status": fetch_info.get("status", ""),
+        "source_fetch_reason": fetch_info.get("reason", ""),
+        "repo_extensions": fetch_info.get("extensions", {}),
         "executable_chain": executable_chain,
         "resolvable": resolvable,
         "availability": availability,

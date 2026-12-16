@@ -64,8 +64,11 @@ MAX_RULES_CHARS = 1200
 ANALYSIS_MAX_TOKENS = 2000
 ANALYSIS_TEMPERATURE = 0.2
 
-# Chains the Watchdog sandbox can actually reach (its Alchemy allowlist).
-EXECUTABLE_CHAINS = ("base", "solana")
+# Chains the Watchdog sandbox can reach: every registered chain —
+# RPC is per-chain now (public endpoint or Alchemy where served).
+# Unknown chain is never executable and never defaults (gap 1).
+from core import chain_registry as _chain_registry
+EXECUTABLE_CHAINS = tuple(_chain_registry.CHAINS.keys())
 
 # Descriptive classes the LLM may claim. Anything else is normalized
 # to "other" — the class is descriptive, never load-bearing.
@@ -119,6 +122,7 @@ SYSTEM_PROMPT = (
 _ANALYSIS_SCHEMA = """{
   "vulnerability_class": "reentrancy|access_control|oracle_manipulation|arithmetic|flash_loan|unchecked_call|dos|logic_error|other",
   "hypothesis": "one paragraph, specific to the target function below",
+  "impact": "concrete impact if exploited (funds/state/access), or empty",
   "target_file": "exact path from the source list, or empty",
   "target_function": "function name only, or empty",
   "line_start": 0,
@@ -216,9 +220,10 @@ def _build_prompt(target: dict, bounty: dict, prior_attempts=None) -> str:
         f"{bounty.get('vulnerability_type') or 'smart_contract_audit'})",
         f"Repository: {target.get('repo_url') or 'none'} "
         f"@ {target.get('repo_commit') or 'unknown commit'}",
-        f"Target chain (from the program's own asset hosts): {chain}. "
+        f"Asset class: {target.get('asset_class') or 'unknown'}. "
+        f"Target chain: {chain}. "
         f"On-chain execution is available: "
-        f"{'YES on ' + executable if executable else 'NO — no reachable deployment in the sandbox'}.",
+        f"{'YES on ' + executable if executable else 'NO — chain unknown or no reachable deployment; never assume a chain'}.",
         f"In-scope contract addresses: {', '.join(in_scope) if in_scope else 'none published'}",
     ]
     if rules:
@@ -353,8 +358,16 @@ def _find_function_lines(content: str, function_name: str) -> Optional[tuple]:
     into the contract's closing brace or the next function.
     """
     lines = content.splitlines()
+    # Java/C#/C++/Go method definitions: modifiers/return type or
+    # func receiver, then name(...) — anchored at line start with
+    # a type/modifier prefix so call sites do not match.
     pattern = re.compile(
-        r"(?:^|\b)(?:function|def)\s+" + re.escape(function_name) + r"\s*\("
+        r"(?:^|\b)(?:function|def|fun)\s+" + re.escape(function_name) + r"\s*\("
+        r"|^\s*(?:public|private|protected|internal|static|final|"
+        r"synchronized|abstract|virtual|override|async|\w[\w<>\[\],.?*&]*)"
+        r"(?:\s+\w[\w<>\[\],.?*&]*)*\s+" + re.escape(function_name)
+        + r"\s*\([^;]*\)\s*(?:throws[^{]*)?\{?\s*$"
+        r"|^func\s+(?:\([^)]*\)\s+)?" + re.escape(function_name) + r"\s*\("
     )
     start = None
     for i, line in enumerate(lines, 1):
@@ -620,6 +633,7 @@ def _not_grounded(reason: str, notes: Optional[List[str]] = None) -> dict:
         "target_address": "",
         "vulnerability_class": "other",
         "hypothesis": "",
+        "impact": "",
         "poc_plan": "",
         "simulation_poc": "",
         "confidence": 0.0,
@@ -700,6 +714,7 @@ async def _analyze_source_impl(
         )
         result["confidence"] = confidence
         result["hypothesis"] = str(parsed.get("hypothesis") or "").strip()[:2000]
+        result["impact"] = str(parsed.get("impact") or "").strip()[:2000]
         vuln_class = str(parsed.get("vulnerability_class") or "other").strip().lower()
         result["vulnerability_class"] = (
             vuln_class if vuln_class in VULNERABILITY_CLASSES else "other"
@@ -713,6 +728,7 @@ async def _analyze_source_impl(
         vuln_class if vuln_class in VULNERABILITY_CLASSES else "other"
     )
     result["hypothesis"] = str(parsed.get("hypothesis") or "").strip()[:2000]
+    result["impact"] = str(parsed.get("impact") or "").strip()[:2000]
     result["poc_plan"] = str(parsed.get("poc_plan") or "").strip()[:2000]
     if not result["hypothesis"]:
         return _not_grounded("LLM gave no hypothesis")
@@ -829,12 +845,19 @@ async def _analyze_source_impl(
     chain = (target.get("chain") or "unknown").lower()
     result["chain"] = chain
     executable_chain = (target.get("executable_chain") or "").lower()
+    code_map = target.get("code_on_chain") or {}
+    code_present = code_map.get(address, code_map.get(address.lower(), "unknown")) \
+        if address else "unknown"
     result["executable"] = bool(
         executable_chain in EXECUTABLE_CHAINS
         and executable_chain == chain
+        and chain != "unknown"
         and address
         and address.lower() in in_scope
+        and code_present is not False
     )
+    if code_present is False:
+        notes.append(f"target address has no code on {chain}; not executable")
     if not result["executable"]:
         if not address:
             notes.append("no in-scope target address for on-chain execution")
