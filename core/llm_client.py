@@ -231,12 +231,63 @@ def _provider_chain():
     names = [s["name"] for s in specs]
     if primary in names:
         specs.sort(key=lambda s: 0 if s["name"] == primary else 1)
-    chain = [s for s in specs if s["key"]]
-    skipped = [
-        {"provider": s["name"], "skipped": f"{s['key_env']} not set"}
-        for s in specs if not s["key"]
-    ]
+    # Blade (Dec 16-17, 2026): skip Gemini ("a whole list of other
+    # problems"). It stays OUT of the chain even when GEMINI_API_KEY
+    # is present in the workflow env, unless explicitly re-enabled
+    # with FLEET_LLM_ENABLE_GEMINI=1. Chain is NIM -> Groq.
+    gemini_enabled = os.environ.get(
+        "FLEET_LLM_ENABLE_GEMINI", "").strip().lower() in ("1", "true", "yes")
+    chain = []
+    skipped = []
+    for s in specs:
+        if s["name"] == "gemini" and not gemini_enabled:
+            skipped.append({"provider": "gemini",
+                            "skipped": "disabled (Blade: skip Gemini; "
+                                       "FLEET_LLM_ENABLE_GEMINI=1 to enable)"})
+        elif s["key"]:
+            chain.append(s)
+        else:
+            skipped.append({"provider": s["name"],
+                            "skipped": f"{s['key_env']} not set"})
     return chain, skipped
+
+
+def _build_payload(provider, model, prompt, system_prompt, temperature,
+                   max_tokens):
+    """Provider-shaped chat payload.
+
+    Dec 17, 2026 diagnosis (Neon ledger 574): NIM GLM was NOT
+    missing its key — rows record `nvidia: 200` in the chain-failure
+    summary, i.e. HTTP 200 with empty/null `content`, after which
+    the chain silently fell through to Groq gpt-oss-20b (which then
+    returned empty or 413). GLM on NIM is a reasoning model: without
+    chat_template_kwargs it spends the whole max_tokens budget on
+    reasoning_content and returns no answer. Thinking OFF is the
+    fix for strict-JSON analysis; NVIDIA_ENABLE_THINKING=1 restores
+    it. Groq gpt-oss is likewise a reasoning model — reasoning_effort
+    low keeps the fallback from returning empty content too.
+    """
+    payload = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+    }
+    if provider["name"] == "nvidia":
+        thinking = os.environ.get(
+            "NVIDIA_ENABLE_THINKING", "").strip().lower() in (
+                "1", "true", "yes")
+        payload["chat_template_kwargs"] = {
+            "enable_thinking": thinking,
+            "clear_thinking": True,
+        }
+    elif provider["name"] == "groq":
+        payload["reasoning_effort"] = os.environ.get(
+            "GROQ_REASONING_EFFORT", "low")
+    return payload
 
 
 async def _pace():
@@ -287,21 +338,18 @@ async def _call_provider(provider, prompt, system_prompt, temperature,
         "Authorization": f"Bearer {provider['key']}",
         "Content-Type": "application/json",
     }
-    payload = {
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": sized_prompt},
-        ],
-        "temperature": temperature,
-        "max_tokens": sized_max,
-    }
+    payload = _build_payload(provider, model, sized_prompt, system_prompt,
+                             temperature, sized_max)
     attempt["request_bytes"] = len(json.dumps(payload).encode("utf-8"))
 
     # Two tries per provider: a 429/5xx/timeout gets one short
     # backoff, then the chain moves on — sleeping a full minute per
     # provider (old Groq-only behavior) would stall every attempt
-    # when a daily cap is simply gone.
+    # when a daily cap is simply gone. An HTTP 200 with EMPTY content
+    # (reasoning model spent its budget thinking — the Dec 17 NIM
+    # failure) also gets one retry, with max_tokens doubled within
+    # the provider budget, before the chain falls through; the empty
+    # outcome is recorded by name, never as a bare "200".
     for try_index in range(2):
         try:
             await _pace()
@@ -323,7 +371,34 @@ async def _call_provider(provider, prompt, system_prompt, temperature,
                     attempt["prompt_tokens"] = usage.get("prompt_tokens")
                     attempt["completion_tokens"] = usage.get("completion_tokens")
                     attempt["total_tokens"] = usage.get("total_tokens")
-                    content = data["choices"][0]["message"]["content"]
+                    choice = (data.get("choices") or [{}])[0]
+                    message = choice.get("message") or {}
+                    content = message.get("content")
+                    if not (isinstance(content, str) and content.strip()):
+                        reasoning = (message.get("reasoning_content")
+                                     or message.get("reasoning") or "")
+                        attempt["error"] = (
+                            "empty content on HTTP 200 "
+                            f"(finish_reason={choice.get('finish_reason')}, "
+                            f"reasoning_chars={len(reasoning or '')}, "
+                            f"max_tokens={payload['max_tokens']})")
+                        attempt["empty_content"] = True
+                        if try_index == 0:
+                            room = provider["budget"] - attempt[
+                                "estimated_input_tokens"]
+                            doubled = min(payload["max_tokens"] * 2,
+                                          max(room, payload["max_tokens"]))
+                            if doubled > payload["max_tokens"]:
+                                payload = _build_payload(
+                                    provider, model, sized_prompt,
+                                    system_prompt, temperature, doubled)
+                                attempt["max_tokens"] = doubled
+                                attempt["request_bytes"] = len(
+                                    json.dumps(payload).encode("utf-8"))
+                            await asyncio.sleep(2.0)
+                            continue
+                        return None, attempt
+                    attempt["error"] = None
                     return content, attempt
         except Exception as e:
             attempt["error"] = str(e)[:200]

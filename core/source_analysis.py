@@ -61,7 +61,11 @@ MAX_RULES_CHARS = 1200
 # core/llm_client.py enforces pre-flight. llm_client still sizes the
 # request down before sending if a prompt ever exceeds it — an
 # oversize request is never sent.
-ANALYSIS_MAX_TOKENS = 3000
+# Dec 17, 2026: 3000 -> 6000. The serving model is now NVIDIA NIM
+# GLM-5.3-Flash (32K request budget), not Groq free; 3000 truncated
+# hypothesis+simulation_poc JSON. On the Groq fallback llm_client
+# still sizes the request down to its 8K budget before sending.
+ANALYSIS_MAX_TOKENS = 6000
 ANALYSIS_TEMPERATURE = 0.2
 
 # Chains the Watchdog sandbox can reach: every registered chain —
