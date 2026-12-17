@@ -160,11 +160,12 @@ def strip_internal_comments(text) -> str:
     return "\n".join(out)
 
 
-def program_header_fields(bounty, target, analysis) -> dict:
+def program_header_fields(bounty, target, analysis, date_iso=None) -> dict:
     """Single source for report header fields (gap 4).
 
     ``program_url`` from the payload's platform/bounty URL (never
-    dropped to N/A when present), ``date_iso`` = now (UTC),
+    dropped to N/A when present), ``date_iso`` = the attempt start
+    when the caller supplies it (else now, UTC),
     ``target_address`` = the analysis target address when set, else
     the intake contract address — the same address the PoC targets,
     so header and PoC can never disagree.
@@ -185,9 +186,21 @@ def program_header_fields(bounty, target, analysis) -> dict:
         or target.get("contract_address")
         or ""
     )
+    if analysis.get("target_address"):
+        provenance = "analysis-chosen in-scope target"
+    elif target_address:
+        provenance = (target.get("target_address_provenance")
+                      or "first in-scope asset (program order), "
+                         "no hypothesis attached")
+    elif target.get("program_id"):
+        target_address = target["program_id"]
+        provenance = "solana program id from program scope"
+    else:
+        provenance = ""
     return {
+        "target_address_provenance": provenance,
         "program_url": program_url,
-        "date_iso": datetime.now(timezone.utc).isoformat(),
+        "date_iso": date_iso or datetime.now(timezone.utc).isoformat(),
         "target_address": target_address,
     }
 

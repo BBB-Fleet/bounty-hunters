@@ -431,7 +431,7 @@ def honest_no_target_poc(agent_name, reason, picked=None, source_count=0):
     fn = (picked or {}).get("signature") or ""
     fn_file = (picked or {}).get("file") or ""
     return f'''#!/usr/bin/env python3
-"""Honest no-target PoC artifact ({agent_name}).
+"""NO REAL POC — honest no-target artifact ({agent_name}).
 Reason: {reason}
 Real function from fetched source/inventory: {fn or "none available"}
 Source file: {fn_file or "none available"}
@@ -646,7 +646,7 @@ def honest_not_applicable_poc(agent_name, reason, picked=None, source_count=0):
     fn = (picked or {}).get("signature") or (picked or {}).get("name") or ""
     fn_file = (picked or {}).get("file") or ""
     return f'''#!/usr/bin/env python3
-"""Not-applicable PoC artifact.
+"""NO REAL POC — not-applicable artifact.
 Reason: {reason}
 Real function from fetched source/inventory: {fn or "none available"}
 Source file: {fn_file or "none available"}
@@ -664,6 +664,112 @@ print("NOT_APPLICABLE " + json.dumps({{
 assert False, {json.dumps(reason)}
 sys.exit(1)
 '''
+
+
+def no_real_poc_artifact(agent_name, reason, picked=None, source_count=0,
+                         what_tried=None):
+    """Honest NO REAL POC denied artifact (Blade, Dec 17 2026).
+
+    The observation/sample template PoC is retired: read-only probes
+    (slot0/owner/balance, exit 1 by design) are not attempts at a bug
+    and must never be stored as a PoC. When source analysis did not
+    ground a real bug with a demonstrable PoC, this artifact is the
+    stored record instead: it says plainly that no real PoC exists,
+    why, and what was actually tried. It claims no vulnerability and
+    exits nonzero; the runner stages it as a denial without burning
+    Watchdog trials or the math gate on it.
+    """
+    fn = (picked or {}).get("signature") or (picked or {}).get("name") or ""
+    fn_file = (picked or {}).get("file") or ""
+    tried_lines = "\n".join(
+        f"- {step}" for step in (what_tried or []) if step) or "- (nothing recorded)"
+    return f'''#!/usr/bin/env python3
+"""NO REAL POC — DENIED ATTEMPT ARTIFACT (NOT A FINDING, NOT A SAMPLE)
+Agent: {agent_name}
+Reason no real PoC was produced: {reason}
+Real function from fetched source/inventory: {fn or "none available"}
+Source file: {fn_file or "none available"}
+Fetched source files: {source_count}
+What was tried:
+{tried_lines}
+No exploit code was attempted and no vulnerability is claimed. A
+read-only observation template is not a PoC and is never substituted
+for one.
+"""
+import json
+import sys
+
+print("NO_REAL_POC " + json.dumps({{
+    "agent": {json.dumps(agent_name)}, "outcome": "no_real_poc",
+    "target_function": {json.dumps(fn)} or None,
+    "reason": {json.dumps(reason)},
+}}))
+assert False, {json.dumps(reason)}
+sys.exit(1)
+'''
+
+
+def specialist_grounded_poc(ctx, agent_name, picked=None):
+    """Gate every specialist on a grounded, demonstrable bug.
+
+    Returns (poc_code_or_None, reason, what_tried). The ONLY PoC a
+    specialist may emit is the source analysis's vetted simulation
+    PoC for a grounded hypothesis (real file/function/lines): that
+    script reimplements the vulnerable function from the fetched
+    source and asserts the invariant break. Ungrounded analysis, or
+    a grounded hypothesis with no valid simulation, yields None plus
+    an honest reason — the caller stores no_real_poc_artifact()
+    instead of an observation template.
+    """
+    ctx = ctx or {}
+    analysis = ctx.get("analysis") if isinstance(ctx.get("analysis"), dict) else {}
+    source_files = ctx.get("source_files") or []
+    what_tried = []
+    if source_files:
+        paths = [str(f.get("path") or "") for f in source_files
+                 if isinstance(f, dict) and f.get("path")]
+        what_tried.append(
+            f"fetched source: {len(source_files)} file(s)"
+            + (f" ({', '.join(paths[:8])})" if paths else ""))
+    else:
+        what_tried.append("fetched source: none")
+    notes = "; ".join(
+        str(n) for n in (analysis.get("validation_notes") or []) if n)
+    what_tried.append(
+        "source analysis: grounded=%s confidence=%s%s%s" % (
+            bool(analysis.get("grounded")),
+            analysis.get("confidence", 0.0),
+            f" provider={analysis.get('llm_provider')}"
+            if analysis.get("llm_provider") else "",
+            f" notes: {notes}" if notes else ""))
+    if picked:
+        what_tried.append(
+            f"real function available from source/inventory: "
+            f"{picked.get('signature') or picked.get('name')}"
+            f" in {picked.get('file') or 'unknown file'}")
+    prior = ctx.get("prior_attempts") or []
+    if prior:
+        what_tried.append(
+            f"prior attempts on this bounty: {len(prior)} (denied)")
+    if not analysis.get("grounded"):
+        return None, (
+            "source analysis did not ground a real bug in the fetched "
+            "source, so no real PoC can be written; refusing to "
+            "substitute a sample/observation template"), what_tried
+    sim = str(analysis.get("simulation_poc") or "").strip()
+    if not sim:
+        return None, (
+            f"source analysis grounded a hypothesis in "
+            f"{analysis.get('target_file') or 'fetched source'} "
+            f"{analysis.get('target_function') or ''}() but produced no "
+            f"valid simulation PoC demonstrating it; refusing to "
+            f"substitute a read-only observation template"), what_tried
+    what_tried.append(
+        f"grounded hypothesis: {analysis.get('vulnerability_class')} in "
+        f"{analysis.get('target_file')} {analysis.get('target_function')}() "
+        f"lines {analysis.get('line_start')}-{analysis.get('line_end')}; "
+        f"simulation PoC demonstrates the invariant break")
+    return sim, "", what_tried
 
 
 def strip_internal_residue(poc_code):
@@ -727,9 +833,12 @@ def assert_chain_grounding(url, target):
     report EXPECTED_CHAIN_ID and the target must have code there."""
     chain_id_hex = _grounding_rpc(url, "eth_chainId", [])
     actual_chain_id = int(chain_id_hex, 16)
-    print("RPC_VALUE " + json.dumps({{"method": "eth_chainId",
-                                      "kind": "chain_id",
-                                      "value": actual_chain_id}}))
+    # Chain id is grounding, not an amount: it must never ride an
+    # RPC_VALUE typed-amount line (the Accountant math gate rightly
+    # rejects unknown amount kinds). CHAIN_GROUNDING is its own line.
+    print("CHAIN_GROUNDING " + json.dumps({{"method": "eth_chainId",
+                                            "chain": CHAIN,
+                                            "chain_id": actual_chain_id}}))
     assert actual_chain_id == EXPECTED_CHAIN_ID, (
         "RPC endpoint chain_id %s != expected %s for chain %s"
         % (actual_chain_id, EXPECTED_CHAIN_ID, CHAIN))
@@ -744,165 +853,21 @@ def assert_chain_grounding(url, target):
 '''
 
 
-def generate_bridge_poc(contract_address: str, bounty_title: str = "", picked: dict = None, chain_info: dict = None) -> str:
+
+def generate_bridge_poc(contract_address: str, bounty_title: str = "", picked: dict = None, chain_info: dict = None, analysis: dict = None) -> str:
+    """RETIRED observation template — never emits a sample PoC.
+
+    Read-only probes (slot0/owner/balance/gas/account reads, exit 1
+    by design) are not attempts at a bug. The only PoC this fleet
+    emits is a grounded simulation PoC from source analysis (see
+    specialist_grounded_poc); anything else is this honest
+    NO REAL POC artifact.
     """
-    Generates a Python/JSON-RPC PoC script that queries live state on the
-    target's named EVM chain (chain_info from resolve_evm_chain). Without a
-    resolved chain it returns the honest not-applicable artifact.
-    The PoC performs REAL on-chain assertions (code exists, balance/storage checks) and
-    exits 0 ONLY on a demonstrated unauthorized state change. Read-only
-    observations (a zero storage slot, a balance) are never a pass
-    (fix #11 A-H3 — the slot-0-zero pass is deleted): this PoC reports
-    what it observed and exits 1 unless a future version demonstrates
-    an unauthorized state change.
-    Exits 1 otherwise or if contract address is missing.
-    """
-    if not chain_info or not chain_info.get("ok"):
-        return honest_not_applicable_poc(
-            AGENT_NAME,
-            (chain_info or {}).get("reason")
-            or "chain unknown/not EVM: no resolved chain supplied",
-            picked)
-    _picked = picked or {}
-    _rpc_block = evm_rpc_poc_block(chain_info)
-    _chain = chain_info["chain"]
-    _sig = json.dumps(_picked.get("signature", ""))
-    _file = json.dumps(_picked.get("file", ""))
-    _calldata = json.dumps(_picked.get("calldata", ""))
-    return strip_internal_residue(f"""# Bridge PoC — live chain verification on chain: {_chain}
-# Target Contract: {contract_address or 'MISSING'}
-# Bounty: {bounty_title or 'unknown (not provided)'}
-
-import os
-import sys
-import json
-import urllib.request
-
-TARGET_CONTRACT = "{contract_address}"
-TARGET_FUNCTION = {_sig}
-TARGET_FUNCTION_FILE = {_file}
-FUNCTION_CALLDATA = {_calldata}
-
-{_rpc_block}
-def json_rpc_call(url: str, method: str, params: list):
-    \"\"\"Executes raw JSON-RPC call over HTTPS using urllib.\"\"\"
-    payload = json.dumps({{
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": method,
-        "params": params
-    }}).encode("utf-8")
-    
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        headers={{"Content-Type": "application/json", "User-Agent": "PoC-Verifier/1.0"}}
-    )
-    
-    try:
-        with urllib.request.urlopen(req, timeout=15) as response:
-            res = json.loads(response.read().decode("utf-8"))
-            if "error" in res:
-                print(f"[!] RPC Error: {{res['error']}}")
-                return None
-            return res.get("result")
-    except Exception as e:
-        print(f"[!] HTTP/RPC Request failed: {{e}}")
-        return None
-
-
-def verify_bridge_vulnerability() -> bool:
-    \"\"\"
-    Fetches real contract state on the named chain via JSON-RPC:
-    0. Grounds on the named chain (eth_chainId + eth_getCode asserts).
-    1. Verifies contract bytecode (eth_getCode != '0x').
-    2. Reads on-chain ETH balance (eth_getBalance).
-    3. Reads contract storage slot 0 for bridge pause / owner state (eth_getStorageAt).
-    Asserts real vulnerability condition without hardcoded values.
-    \"\"\"
-    if not TARGET_CONTRACT or len(TARGET_CONTRACT) != 42 or not TARGET_CONTRACT.startswith("0x"):
-        print("[!] ERROR: Missing or invalid TARGET_CONTRACT address. Cannot verify.")
-        return False
-
-    rpc_url = rpc_url_for_chain()
-    if not rpc_url:
-        print("[!] ERROR: No RPC endpoint available for the named chain.")
-        return False
-
-    print(f"[*] Connecting to {{CHAIN}} RPC for contract: {{TARGET_CONTRACT}}")
-
-    # 0. Ground on the named chain before any observation.
-    try:
-        code = assert_chain_grounding(rpc_url, TARGET_CONTRACT)
-    except Exception as e:
-        print(f"[!] FAIL: chain grounding failed: {{e}}")
-        return False
-    print(f"[+] Bytecode confirmed (len={{len(code)}} chars)")
-
-    # 2. Fetch real ETH balance on-chain
-    balance_hex = json_rpc_call(rpc_url, "eth_getBalance", [TARGET_CONTRACT, "latest"])
-    if balance_hex is None:
-        print("[!] FAIL: Could not query ETH balance.")
-        return False
-    
-    balance_wei = int(balance_hex, 16)
-    # Integer wei only (fix #11 A-M10): the old `:.6f` ETH rendering
-    # guaranteed a decimal in the log, which the math gate then read as
-    # a non-integer wei amount and failed on every Bridge PoC. The
-    # balance is genuinely wei, so it is logged as an integer wei
-    # amount plus a structured RPC_VALUE line for the math gate.
-    print(f"[+] Live Contract ETH Balance: {{balance_wei}} wei")
-    print("RPC_VALUE " + json.dumps({{"method": "eth_getBalance", "kind": "wei", "value": balance_wei}}))
-
-    # 3. Read Storage Slot 0 for Access Control / State Flags
-    storage_slot_0 = json_rpc_call(rpc_url, "eth_getStorageAt", [TARGET_CONTRACT, "0x0", "latest"])
-    if storage_slot_0 is None:
-        print("[!] FAIL: Could not read storage slot 0.")
-        return False
-    print(f"[+] Storage Slot 0: {{storage_slot_0}}")
-
-    # 4. On-chain Invariant & Vulnerability Assertions against REALITY
-    # Invariant A: Contract MUST have deployed bytecode on the named chain
-    assert code != "0x" and len(code) > 2, "Contract has no deployed bytecode"
-
-    # No read-only pass condition exists (fix #11 A-H3): storage slot 0
-    # being all zeros — with no owner() check at all — is not a
-    # vulnerability. Any contract whose first storage slot happens to
-    # be zero would have passed. A pass requires a demonstrated
-    # unauthorized state change, which read-only RPC calls cannot show.
-    # Report the observation and exit 1.
-    # Structural probe (fix #12): call the REAL function picked from
-    # function_inventory/fetched source on the real target, log the
-    # outcome honestly. eth_call success/revert alone is NOT a
-    # vulnerability (permissionless functions exist by design).
-    if FUNCTION_CALLDATA:
-        probe = json_rpc_call(rpc_url, "eth_call",
-                              [{{"to": TARGET_CONTRACT, "data": FUNCTION_CALLDATA}}, "latest"])
-        print("STRUCTURAL_PROBE " + json.dumps({{
-            "function": TARGET_FUNCTION, "file": TARGET_FUNCTION_FILE,
-            "calldata": FUNCTION_CALLDATA,
-            "result": probe if isinstance(probe, str) else None,
-            "outcome": "returned" if isinstance(probe, str) and probe != "0x" else "reverted_or_empty",
-        }}))
-        if isinstance(probe, str) and len(probe) == 66:
-            print("RPC_VALUE " + json.dumps({{"method": "eth_call", "kind": "raw_uint256",
-                                              "value": int(probe, 16)}}))
-    else:
-        print("[*] No real function/calldata from source or inventory to probe.")
-
-    print(f"[*] Analysis: StorageSlot0={{storage_slot_0}}, Balance={{balance_wei}} wei")
-    print("[!] FAIL: Invariants held; no unauthorized state change demonstrated.")
-    return False
-
-
-if __name__ == "__main__":
-    try:
-        success = verify_bridge_vulnerability()
-        sys.exit(0 if success else 1)
-    except Exception as e:
-        print(f"[!] Exception during PoC execution: {{e}}")
-        sys.exit(1)
-""")
+    ctx = {"analysis": analysis or {}, "source_files": []}
+    poc, reason, what_tried = specialist_grounded_poc(ctx, AGENT_NAME, picked)
+    if poc:
+        return poc
+    return no_real_poc_artifact(AGENT_NAME, reason, picked, 0, what_tried)
 
 
 async def run(comms=None, context: dict = None) -> dict:
@@ -923,7 +888,7 @@ async def run(comms=None, context: dict = None) -> dict:
         ctx, keywords=("bridge", "relay", "message", "deposit", "withdraw",
                        "lock", "unlock", "mint", "burn", "send", "receive"))
     chain_info = resolve_evm_chain(ctx)
-    if not chain_info["ok"]:
+    if not chain_info["ok"] and not (ctx["analysis"].get("grounded") and ctx["analysis"].get("simulation_poc")):
         reason = chain_info["reason"]
         print(f"[{AGENT_NAME}] ❌ {reason}.")
         return {
@@ -936,45 +901,51 @@ async def run(comms=None, context: dict = None) -> dict:
             "chain": chain_info["chain"] or str(chain_info["raw_chain"] or ""),
             "chain_id": chain_info["chain_id"],
             "asset_class": chain_info["asset_class"],
-            "not_applicable": True, "structural_attempt": True,
+            "not_applicable": True, "outcome_kind": "not_applicable",
+            "structural_attempt": False,
             "timestamp": datetime.utcnow().isoformat(),
         }
-    # Every attempt writes a PoC (fix #12): with no real address, return
-    # an honest error PLUS the artifact, aimed at the real picked
-    # function when source supplied one. Nothing is invented.
-    if not contract_address:
-        reason = ("No in-scope target contract address provided"
-                  + (f"; real function {picked['signature']} from "
-                     f"{picked['file'] or picked['origin']} could not be probed"
-                     if picked else "; no source function available either"))
-        print(f"[{AGENT_NAME}] ❌ {reason}.")
+    # Grounded-bug gate (Blade, Dec 17): the only PoC emitted is the
+    # vetted simulation for a grounded hypothesis. Ungrounded (or no
+    # valid simulation) is an honest NO REAL POC denial with what was
+    # tried — never an observation template probing an arbitrary
+    # address. A grounded simulation needs no contract address.
+    poc_code, no_poc_reason, what_tried = specialist_grounded_poc(
+        ctx, AGENT_NAME, picked)
+    if not poc_code:
+        print(f"[{AGENT_NAME}] NO REAL POC: {no_poc_reason}.")
         return {
-            "agent_id": AGENT_ID, "agent_name": AGENT_NAME, "error": reason,
-            "poc_code": honest_no_target_poc(AGENT_NAME, reason, picked,
-                                             len(ctx["source_files"] or [])),
-            "draft": f"Bridge structural attempt not executed: {reason}.",
+            "agent_id": AGENT_ID, "agent_name": AGENT_NAME, "agent": AGENT_NAME,
+            "error": no_poc_reason,
+            "poc_code": no_real_poc_artifact(
+                AGENT_NAME, no_poc_reason, picked,
+                len(ctx["source_files"] or []), what_tried),
+            "draft": f"Bridge NO REAL POC: {no_poc_reason}.",
             "target_file": (picked or {}).get("file", ""),
             "target_function": (picked or {}).get("signature", ""),
-            "structural_attempt": True,
+            "chain": chain_info["chain"], "chain_id": chain_info["chain_id"],
+            "asset_class": chain_info["asset_class"],
+            "no_real_poc": True, "outcome_kind": "no_real_poc",
+            "what_tried": what_tried, "structural_attempt": False,
             "timestamp": datetime.utcnow().isoformat(),
         }
-    is_checksummed = validate_eip55_checksum(contract_address)
+    is_checksummed = validate_eip55_checksum(contract_address) if contract_address else False
     bridge_validation = {
         "is_cross_chain": "bridge" in vulnerability_type.lower() or "cross-chain" in vulnerability_type.lower(),
         "target_contract": contract_address,
         "eip55_compliant": is_checksummed,
         "validated": bool(contract_address),
     }
-    poc_code = generate_bridge_poc(contract_address, bounty_title, picked, chain_info)
+    _analysis = ctx["analysis"]
     vulnerability_draft = (
-        f"### Phase 3 Bridge Structural Attempt: {bounty_title}\n\n"
-        f"**Target Contract**: `{contract_address}`\n"
+        f"### Grounded bridge finding draft (UNVERIFIED until gates pass)\n\n"
+        f"**Target Contract**: `{contract_address or 'none published'}`\n"
         f"**Repository**: {repo_url or 'not provided'}\n"
-        f"**Real function probed**: `{(picked or {}).get('signature') or 'none from source/inventory'}`"
-        f" in `{(picked or {}).get('file') or 'unknown file'}` "
-        f"(analysis grounded: {bool(ctx['analysis'].get('grounded'))})\n\n"
-        f"Read-only observations are never a pass: no vulnerability is claimed "
-        f"beyond what the PoC demonstrates, and a zero storage slot is not a vulnerability."
+        f"**Target file/function**: `{_analysis.get('target_file')}` "
+        f"`{_analysis.get('target_function')}()` lines "
+        f"{_analysis.get('line_start')}-{_analysis.get('line_end')}\n"
+        f"**Hypothesis**: {_analysis.get('hypothesis')}\n"
+        f"**Impact**: {_analysis.get('impact')}\n"
     )
     result = {
         "agent_id": AGENT_ID, "agent_name": AGENT_NAME,
@@ -985,7 +956,8 @@ async def run(comms=None, context: dict = None) -> dict:
         "function_selector": (picked or {}).get("selector", ""),
         "chain": chain_info["chain"], "chain_id": chain_info["chain_id"],
         "asset_class": chain_info["asset_class"],
-        "structural_attempt": True,
+        "structural_attempt": False, "grounded": True,
+        "what_tried": what_tried,
         "timestamp": datetime.utcnow().isoformat(),
     }
     if comms:

@@ -37,13 +37,15 @@ AGENT_NAME = "B2 Lender Specialist"
 try:
     from agents.b2_3_bridge import (extract_specialist_context,
                                     honest_no_target_poc, pick_structural_function,
-                                    resolve_evm_chain, honest_not_applicable_poc,
+                                    resolve_evm_chain, honest_not_applicable_poc, no_real_poc_artifact,
+                                    specialist_grounded_poc,
                                     evm_rpc_poc_block, strip_internal_residue,
                                     rpc_url_for_chain_info)
 except ImportError:
     from b2_3_bridge import (extract_specialist_context,
                              honest_no_target_poc, pick_structural_function,
-                             resolve_evm_chain, honest_not_applicable_poc,
+                             resolve_evm_chain, honest_not_applicable_poc, no_real_poc_artifact,
+                                    specialist_grounded_poc,
                                     evm_rpc_poc_block, strip_internal_residue,
                                     rpc_url_for_chain_info)
 
@@ -107,228 +109,26 @@ def simulate_liquidation_math(
     }
 
 
-def generate_defi_poc(
-    target_file: str = "",
-    contract_address: str = "",
-    source_files: Optional[List[Dict[str, Any]]] = None,
-    target_function: str = "",
-    function_selector: str = "",
-    picked: dict = None,
-    chain_info: dict = None,
-) -> str:
+
+def generate_defi_poc(target_file: str = "", contract_address: str = "",
+                      source_files=None, target_function: str = "",
+                      function_selector: str = "", picked: dict = None,
+                      chain_info: dict = None, analysis: dict = None) -> str:
+    """RETIRED observation template — never emits a sample PoC.
+
+    Read-only probes (slot0/owner/balance/gas/account reads, exit 1
+    by design) are not attempts at a bug. The only PoC this fleet
+    emits is a grounded simulation PoC from source analysis (see
+    specialist_grounded_poc); anything else is this honest
+    NO REAL POC artifact.
     """
-    Generates a STANDALONE Python script string that Agent 8 Watchdog writes to sandbox
-    and executes via subprocess.
-
-    Requirements enforced in the generated PoC:
-    1. Resolves the named chain's RPC at runtime (Alchemy subdomain +
-       ALCHEMY_API_KEY when available, else the chain's public RPC) and
-       grounds on eth_chainId + eth_getCode before observations. Without a
-       resolved chain, returns the honest not-applicable artifact.
-    2. Uses stdlib (urllib.request + json) with zero external dependencies.
-    3. Confirms deployed bytecode via `eth_getCode`.
-    4. Queries real on-chain pool/oracle state via `eth_call` and `eth_getStorageAt`.
-    5. Asserts against real on-chain conditions (a liquidatable health
-       factor computed from fetched reserves and a real oracle price).
-       No other pass exists: an unreadable price is NO SIGNAL (exit 1),
-       never a vulnerability (fix #11 A-H4).
-    6. Exits 0 ONLY if a real vulnerability condition holds; exits 1 otherwise or if target data is missing.
-    7. Logs every observed value with its TRUE unit (fix #11 A-M4):
-       reserves are token units, an oracle price is in feed decimals,
-       a grounded function's return is a raw uint256 — none of these
-       is a wei transfer and none is labelled "wei". Values obtained
-       from RPC are also emitted as structured `RPC_VALUE` lines so
-       the Accountant's math gate can validate them as typed values
-       (fix #11 A-M3); free-text amounts are never evidence.
-    8. When the source analysis grounded a target function (fix #9),
-       calls its real selector and logs the integer result.
-    """
-    if not chain_info or not chain_info.get("ok"):
-        return honest_not_applicable_poc(
-            AGENT_NAME,
-            (chain_info or {}).get("reason")
-            or "chain unknown/not EVM: no resolved chain supplied",
-            picked)
-    _rpc_block = evm_rpc_poc_block(chain_info)
-    _chain = chain_info["chain"]
-    poc_script = f'''#!/usr/bin/env python3
-"""
-Standalone DeFi Lending / Oracle Vulnerability Proof-of-Concept
-Target File: {target_file or "N/A"}
-Target Address: {contract_address or "N/A"}
-
-Executed by Agent 8 Watchdog in sandbox environment.
-Fetches real on-chain state on chain {_chain} via JSON-RPC and verifies potential vulnerabilities.
-Exits 0 ONLY if vulnerability condition holds on real chain state; exits 1 otherwise.
-"""
-
-import os
-import sys
-import json
-import re
-import urllib.request
-import urllib.error
-from datetime import datetime, timezone
-
-TARGET_FILE = {json.dumps(target_file)}
-TARGET_CONTRACT_ADDRESS = {json.dumps(contract_address)}
-TARGET_FUNCTION = {json.dumps(target_function)}
-FUNCTION_SELECTOR = {json.dumps(function_selector or (picked or {}).get("selector", ""))}
-FUNCTION_CALLDATA = {json.dumps((picked or {}).get("calldata", ""))}
-
-{_rpc_block}
-def rpc_call(rpc_url: str, method: str, params: list) -> dict:
-    payload = json.dumps({{
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": method,
-        "params": params
-    }}).encode('utf-8')
-    
-    req = urllib.request.Request(
-        rpc_url,
-        data=payload,
-        headers={{"Content-Type": "application/json", "User-Agent": "PoC-Verifier/1.0"}}
-    )
-    
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            body = resp.read().decode('utf-8')
-            res = json.loads(body)
-            if "error" in res:
-                raise RuntimeError(f"RPC Error: {{res['error']}}")
-            return res.get("result")
-    except Exception as e:
-        raise RuntimeError(f"HTTP/RPC call failed: {{e}}")
-
-def decode_address(hex_str: str) -> str:
-    if not hex_str or hex_str == "0x" or len(hex_str) < 42:
-        return ""
-    clean = hex_str.replace("0x", "")
-    return "0x" + clean[-40:]
-
-def decode_uint256(hex_str: str) -> int:
-    if not hex_str or hex_str == "0x":
-        return 0
-    try:
-        return int(hex_str, 16)
-    except ValueError:
-        return 0
-
-def main():
-    print("[*] Agent 4 Lender PoC: Fetching real on-chain state...")
-    
-    rpc_url = rpc_url_for_chain()
-    if not rpc_url:
-        print("[!] ERROR: No RPC endpoint available for the named chain.")
-        sys.exit(1)
-        
-    contract_addr = TARGET_CONTRACT_ADDRESS or os.environ.get("TARGET_CONTRACT_ADDRESS", "")
-    if not contract_addr or not re.match(r"^0x[a-fA-F0-9]{{40}}$", contract_addr):
-        print(f"[!] ERROR: Target contract address missing or invalid EVM address format: '{{contract_addr}}'")
-        sys.exit(1)
-        
-    print(f"[*] Target Contract: {{contract_addr}}")
-    print(f"[*] Connecting to {{CHAIN}} RPC...")
-    
-    # 0. Ground on the named chain before any observation.
-    try:
-        code = assert_chain_grounding(rpc_url, contract_addr)
-    except Exception as e:
-        print(f"[!] ERROR: chain grounding failed: {{e}}")
-        sys.exit(1)
-
-    assert len(code) > 2, "target has no deployed bytecode"
-    bytecode_size = (len(code) - 2) // 2
-    print(f"[+] Confirmed contract deployed on-chain (bytecode size: {{bytecode_size}} bytes).")
-    
-    # 2. Read oracle / pool state (eth_getStorageAt reads were removed
-    # with the storage-slot oracle fallback, fix #11 A-H4: nothing in
-    # this PoC consumes storage slots anymore).
-            
-    # Query common oracle view functions via eth_call
-    # oracle(): 0x7dc0d1d0, priceOracle(): 0x2630c12f, getOracle(): 0x833b1fce
-    oracle_address = ""
-    for selector in ["0x7dc0d1d0", "0x2630c12f", "0x833b1fce"]:
-        try:
-            res = rpc_call(rpc_url, "eth_call", [{{"to": contract_addr, "data": selector}}, "latest"])
-            if res and res != "0x" and len(res) >= 66:
-                addr = decode_address(res)
-                if addr and addr != "0x0000000000000000000000000000000000000000":
-                    oracle_address = addr
-                    break
-        except Exception:
-            pass
-            
-    # Fix #11 (A-H4): the old storage-slot fallback is deleted here —
-    # the first address sitting in slots 0–4 may be an owner, an
-    # implementation, a token, or any stored address, not an oracle.
-    # No getter answer -> no oracle -> no signal (exit 1 below).
-
-    print(f"[*] Identified Oracle Address: {{oracle_address or 'None'}}")
-    
-    # 3. Read reserves / price metrics via eth_call
-    collateral_reserve = 0
-    borrow_reserve = 0
-    try:
-        # getReserves() selector 0x0902f1ac
-        reserves_raw = rpc_call(rpc_url, "eth_call", [{{"to": contract_addr, "data": "0x0902f1ac"}}, "latest"])
-        if reserves_raw and len(reserves_raw) >= 130:
-            collateral_reserve = decode_uint256("0x" + reserves_raw[2:66])
-            borrow_reserve = decode_uint256("0x" + reserves_raw[66:130])
-    except Exception:
-        pass
-
-    # True units (fix #11 A-M4): reserves are token units, not wei.
-    # Structured RPC_VALUE lines carry the typed values for the math gate.
-    print(f"[*] collateral reserve (token units): {{collateral_reserve}}")
-    print("RPC_VALUE " + json.dumps({{"method": "eth_call", "kind": "token_units", "value": collateral_reserve}}))
-    print(f"[*] borrow reserve (token units): {{borrow_reserve}}")
-    print("RPC_VALUE " + json.dumps({{"method": "eth_call", "kind": "token_units", "value": borrow_reserve}}))
-
-    # Grounded function call (fix #9): the source analysis identified a
-    # real function in the fetched source; call its selector and log the
-    # integer result. A revert/empty result is "no signal", not a pass.
-    if FUNCTION_SELECTOR:
-        try:
-            fn_res = rpc_call(rpc_url, "eth_call", [{{"to": contract_addr, "data": FUNCTION_CALLDATA or FUNCTION_SELECTOR}}, "latest"])
-            print("STRUCTURAL_PROBE " + json.dumps({{"function": TARGET_FUNCTION, "calldata": FUNCTION_CALLDATA or FUNCTION_SELECTOR, "result": fn_res if isinstance(fn_res, str) else None, "outcome": "returned" if isinstance(fn_res, str) and fn_res != "0x" else "reverted_or_empty"}}))
-            fn_int = decode_uint256(fn_res) if fn_res and len(fn_res) >= 66 else 0
-            # True unit: a raw uint256 return value, NOT wei (fix #11 A-M4).
-            print(f"[*] Function {{TARGET_FUNCTION}}() returned raw uint256 value: {{fn_int}}")
-            print("RPC_VALUE " + json.dumps({{"method": "eth_call", "kind": "raw_uint256", "value": fn_int}}))
-        except Exception:
-            pass
-
-    # No pass condition from read-only data (fix #12): the old PoC
-    # computed a "health factor" from pool reserves with an ASSUMED
-    # 0.8 liquidation threshold, assumed 1e18 reserve decimals and a
-    # guessed price scaling, then exited 0 as a confirmed liquidation
-    # vulnerability. Reserves are not a borrower position and none of
-    # those constants came from the target. Oracle/price/reserve reads
-    # above are observations; without a real position + protocol
-    # threshold from source, nothing is demonstrated. Exit 1.
-    if oracle_address:
-        for p_sel in ["0x98d5fdca", "0x50d25bcd", "0xfeaf968c"]:
-            try:
-                p_res = rpc_call(rpc_url, "eth_call", [{{"to": oracle_address, "data": p_sel}}, "latest"])
-                if p_res and p_res != "0x":
-                    val = decode_uint256(p_res[:66] if len(p_res) >= 66 else p_res)
-                    if val > 0:
-                        print(f"[*] oracle price observation (feed decimals, scale unknown): {{val}}")
-                        print("RPC_VALUE " + json.dumps({{"method": "eth_call", "kind": "price_feed", "value": val}}))
-                        break
-            except Exception:
-                pass
-    else:
-        print("[!] No oracle getter answered: no oracle established, no signal.")
-    print("[-] FAIL: no oracle/lending vulnerability demonstrated (read-only observations only).")
-    sys.exit(1)
-
-if __name__ == "__main__":
-    main()
-'''
-    return strip_internal_residue(poc_script)
+    ctx = {"analysis": analysis or {},
+           "source_files": source_files or []}
+    poc, reason, what_tried = specialist_grounded_poc(ctx, AGENT_NAME, picked)
+    if poc:
+        return poc
+    return no_real_poc_artifact(
+        AGENT_NAME, reason, picked, len(source_files or []), what_tried)
 
 
 def generate_draft_writeup(
@@ -408,7 +208,7 @@ async def run(
     contract_address = ctx["contract_address"]
     chain_info = resolve_evm_chain(ctx)
     chain = chain_info["chain"] or ctx["chain"] or "unknown"
-    if not chain_info["ok"]:
+    if not chain_info["ok"] and not (analysis.get("grounded") and analysis.get("simulation_poc")):
         reason = chain_info["reason"]
         return {
             "agent": AGENT_NAME, "agent_name": AGENT_NAME, "error": reason,
@@ -420,35 +220,28 @@ async def run(
             "chain": chain_info["chain"] or str(chain_info["raw_chain"] or ""),
             "chain_id": chain_info["chain_id"],
             "asset_class": chain_info["asset_class"],
-            "not_applicable": True, "structural_attempt": True,
+            "not_applicable": True, "outcome_kind": "not_applicable",
+            "structural_attempt": False,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
-    if not contract_address:
-        reason = ("No in-scope target contract address provided"
-                  + (f"; real function {picked['signature']} from "
-                     f"{picked['file'] or picked['origin']} could not be probed"
-                     if picked else "; no source function available either"))
+    poc_code, no_poc_reason, what_tried = specialist_grounded_poc(
+        ctx, AGENT_NAME, picked)
+    if not poc_code:
         return {
-            "agent": AGENT_NAME, "agent_name": AGENT_NAME, "error": reason,
-            "poc_code": honest_no_target_poc(AGENT_NAME, reason, picked,
-                                             len(source_files or [])),
-            "draft": f"Lender structural attempt not executed: {reason}.",
+            "agent": AGENT_NAME, "agent_name": AGENT_NAME,
+            "error": no_poc_reason,
+            "poc_code": no_real_poc_artifact(
+                AGENT_NAME, no_poc_reason, picked,
+                len(source_files or []), what_tried),
+            "draft": f"Lender NO REAL POC: {no_poc_reason}.",
             "target_file": target_file,
             "target_function": (picked or {}).get("signature", ""),
-            "structural_attempt": True,
+            "chain": chain_info["chain"], "chain_id": chain_info["chain_id"],
+            "asset_class": chain_info["asset_class"],
+            "no_real_poc": True, "outcome_kind": "no_real_poc",
+            "what_tried": what_tried, "structural_attempt": False,
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
-    # Generate standalone PoC script string (exits 1 if target is missing)
-    poc_code = generate_defi_poc(
-        target_file=target_file,
-        contract_address=contract_address,
-        source_files=source_files,
-        target_function=(picked or {}).get("signature") or analysis.get("target_function", ""),
-        function_selector=analysis.get("function_selector", ""),
-        picked=picked, chain_info=chain_info,
-    )
-
-    # Generate writeup draft
     draft = generate_draft_writeup(
         target_file=target_file,
         contract_address=contract_address,
@@ -456,8 +249,7 @@ async def run(
         analysis=analysis,
         chain=chain,
     )
-
-    log_msg = f"Generated DeFi lending/oracle PoC for target file: '{target_file}' (Address: '{contract_address}')"
+    log_msg = f"Grounded DeFi lending/oracle PoC for target file: '{target_file}'"
     if comms and hasattr(comms, "save_pipeline_log"):
         await comms.save_pipeline_log("phase_3_lender", log_msg)
 
@@ -473,7 +265,8 @@ async def run(
         "function_selector": (picked or {}).get("selector", ""),
         "chain": chain_info["chain"], "chain_id": chain_info["chain_id"],
         "asset_class": chain_info["asset_class"],
-        "structural_attempt": True,
+        "structural_attempt": False, "grounded": True,
+        "what_tried": what_tried,
         "timestamp": timestamp,
     }
 

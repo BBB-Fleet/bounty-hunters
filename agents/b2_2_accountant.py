@@ -53,6 +53,12 @@ _SIM_VALUE_RE = re.compile(r"^\s*SIM_VALUE\s+(\{.*\})\s*$")
 # are raw on-chain uint256 reads labelled with their true unit (fix #11
 # A-M4 — never relabelled "wei").
 _TYPED_KINDS = {"wei", "lamports", "token_units", "price_feed", "raw_uint256"}
+# Non-amount kinds that may appear on legacy RPC_VALUE lines: chain
+# grounding is not an amount, so it is skipped (noted by omission
+# from `amounts`), never a math-gate failure. New PoCs emit a
+# dedicated CHAIN_GROUNDING line instead, which this parser ignores
+# as free text.
+_NON_AMOUNT_KINDS = {"chain_id"}
 
 
 def _parse_typed_value(line: str):
@@ -72,6 +78,8 @@ def _parse_typed_value(line: str):
     if not isinstance(data, dict):
         return None, None, None, "Malformed structured value line in execution log."
     kind = data.get("kind")
+    if kind in _NON_AMOUNT_KINDS:
+        return None, None, None, None
     if kind not in _TYPED_KINDS:
         return None, None, None, f"Unknown typed value kind in execution log: {kind!r}."
     value = data.get("value")

@@ -22,13 +22,15 @@ AGENT_NAME = "B2 Gas Requester"
 try:
     from agents.b2_3_bridge import (extract_specialist_context,
                                     honest_no_target_poc, pick_structural_function,
-                                    resolve_evm_chain, honest_not_applicable_poc,
+                                    resolve_evm_chain, honest_not_applicable_poc, no_real_poc_artifact,
+                                    specialist_grounded_poc,
                                     evm_rpc_poc_block, strip_internal_residue,
                                     rpc_url_for_chain_info)
 except ImportError:
     from b2_3_bridge import (extract_specialist_context,
                              honest_no_target_poc, pick_structural_function,
-                             resolve_evm_chain, honest_not_applicable_poc,
+                             resolve_evm_chain, honest_not_applicable_poc, no_real_poc_artifact,
+                                    specialist_grounded_poc,
                                     evm_rpc_poc_block, strip_internal_residue,
                                     rpc_url_for_chain_info)
 
@@ -195,172 +197,27 @@ def calculate_simulated_gas_costs(
     )
 
 
-def generate_gas_poc(
-    target_address: str = "",
-    calldata: str = "0x",
-    target_function: str = "",
-    value: str = "0x0",
-    from_address: str = "",
-    chain_info: dict = None,
-    picked: dict = None,
-) -> str:
+
+def generate_gas_poc(target_address: str = "", calldata: str = "0x",
+                     target_function: str = "", value: str = "0x0",
+                     from_address: str = "", chain_info: dict = None,
+                     picked: dict = None, analysis: dict = None,
+                     source_files=None) -> str:
+    """RETIRED observation template — never emits a sample PoC.
+
+    Read-only probes (slot0/owner/balance/gas/account reads, exit 1
+    by design) are not attempts at a bug. The only PoC this fleet
+    emits is a grounded simulation PoC from source analysis (see
+    specialist_grounded_poc); anything else is this honest
+    NO REAL POC artifact.
     """
-    Generates a STANDALONE Python PoC script STRING that Agent 8 (Watchdog) executes.
-
-    The generated script:
-    1. Resolves the named chain's RPC at runtime, grounds on eth_chainId +
-       eth_getCode, then fetches the live block gas limit. Without a resolved
-       chain, returns the honest not-applicable artifact.
-    2. Measures real gas for target call via eth_estimateGas.
-    3. Exits 0 ONLY if a SUCCESSFUL eth_estimateGas exceeds the live
-       block gas limit (true DoS/griefing), asserted on the RPC-obtained
-       values. ANY estimateGas error is no-signal (exit 1) — error text
-       is never proof of a gas vulnerability (fix #11 A-M12).
-    4. Exits 1 otherwise, or if target address is missing/invalid.
-    5. Logs the target's genuinely wei-denominated balance as an
-       integer wei amount plus a structured RPC_VALUE line, so the
-       math gate has a typed value to validate (fix #11 A-M10).
-    """
-    if not chain_info or not chain_info.get("ok"):
-        return honest_not_applicable_poc(
-            AGENT_NAME,
-            (chain_info or {}).get("reason")
-            or "chain unknown/not EVM: no resolved chain supplied",
-            picked)
-    if target_address and not target_address.startswith("0x"):
-        target_address = ""
-    _rpc_block = evm_rpc_poc_block(chain_info)
-    _chain = chain_info["chain"]
-
-    poc_script = f'''# Standalone Gas DoS & Real Gas Estimation PoC Script
-# Queries the live block gas limit on chain {_chain} and measures real gas usage via JSON-RPC.
-
-import os
-import sys
-import json
-import urllib.request
-import urllib.error
-
-TARGET_ADDRESS = "{target_address}"
-CALLDATA = "{calldata}"
-VALUE = "{value}"
-FROM_ADDRESS = "{from_address}"
-TARGET_FUNCTION = {json.dumps(target_function)}
-
-{_rpc_block}
-def rpc_call(url, method, params):
-    payload = json.dumps({{
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": method,
-        "params": params
-    }}).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=payload,
-        headers={{"Content-Type": "application/json", "User-Agent": "PoC-Verifier/1.0"}},
-        method="POST"
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            return json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        try:
-            return json.loads(e.read().decode("utf-8"))
-        except Exception:
-            return {{"error": {{"code": e.code, "message": str(e)}}}}
-    except Exception as e:
-        return {{"error": {{"code": -32603, "message": str(e)}}}}
-
-def run_gas_poc():
-    if not TARGET_ADDRESS or not TARGET_ADDRESS.startswith("0x") or len(TARGET_ADDRESS) != 42:
-        print(f"[-] Error: Target contract address missing or invalid. Target: '{{TARGET_ADDRESS}}'")
-        sys.exit(1)
-
-    rpc_url = rpc_url_for_chain()
-    if not rpc_url:
-        print("[-] Error: No RPC endpoint available for the named chain.")
-        sys.exit(1)
-
-    # Ground on the named chain before any observation.
-    try:
-        assert_chain_grounding(rpc_url, TARGET_ADDRESS)
-    except Exception as e:
-        print(f"[-] Error: chain grounding failed: {{e}}")
-        sys.exit(1)
-
-    print(f"[i] Fetching live block gas limit from {{CHAIN}}...")
-    block_resp = rpc_call(rpc_url, "eth_getBlockByNumber", ["latest", False])
-    if "error" in block_resp or "result" not in block_resp or not block_resp["result"]:
-        err_msg = block_resp.get("error", {{}}).get("message", "Unknown error fetching block")
-        print(f"[-] Error fetching latest block: {{err_msg}}")
-        sys.exit(1)
-
-    block_gas_limit_hex = block_resp["result"].get("gasLimit")
-    if not block_gas_limit_hex:
-        print("[-] Error: gasLimit missing from block response.")
-        sys.exit(1)
-
-    block_gas_limit = int(block_gas_limit_hex, 16)
-    # Block number omitted: volatile stdout breaks trial determinism.
-    print(f"[+] Live Block Gas Limit: {{block_gas_limit:,}} gas")
-    print("STRUCTURAL_PROBE " + json.dumps({{"function": TARGET_FUNCTION or None,
-        "calldata": CALLDATA, "method": "eth_estimateGas"}}))
-
-    # Genuinely wei-denominated balance (fix #11 A-M10): an integer wei
-    # amount plus a structured RPC_VALUE line, so the math gate has a
-    # typed value to validate. A balance is not volatile enough to break
-    # determinism here — it is only logged, never a pass condition.
-    balance_resp = rpc_call(rpc_url, "eth_getBalance", [TARGET_ADDRESS, "latest"])
-    balance_hex = balance_resp.get("result") if isinstance(balance_resp, dict) else None
-    if isinstance(balance_hex, str) and balance_hex.startswith("0x"):
-        balance_wei = int(balance_hex, 16)
-        print(f"[+] Target ETH balance: {{balance_wei}} wei")
-        print("RPC_VALUE " + json.dumps({{"method": "eth_getBalance", "kind": "wei", "value": balance_wei}}))
-
-    print(f"[i] Measuring real gas via eth_estimateGas for target {{TARGET_ADDRESS}}...")
-    tx_params = {{
-        "to": TARGET_ADDRESS,
-        "data": CALLDATA,
-        "value": VALUE,
-    }}
-    if FROM_ADDRESS and FROM_ADDRESS.startswith("0x") and len(FROM_ADDRESS) == 42:
-        tx_params["from"] = FROM_ADDRESS
-
-    gas_resp = rpc_call(rpc_url, "eth_estimateGas", [tx_params])
-
-    if "result" in gas_resp and gas_resp["result"]:
-        estimated_gas = int(gas_resp["result"], 16)
-        print(f"[+] eth_estimateGas succeeded: {{estimated_gas:,}} gas")
-
-        if estimated_gas > block_gas_limit:
-            # Real assert on RPC-obtained values (fix #11 A-M10): the
-            # only DoS pass is a successful estimate above the live
-            # block gas limit.
-            assert estimated_gas > block_gas_limit, "estimated gas does not exceed the live block gas limit"
-            print(f"[+] VERIFIED GAS DOS / GRIEFING: Estimated gas ({{estimated_gas:,}}) > Block gas limit ({{block_gas_limit:,}})")
-            sys.exit(0)
-        else:
-            print(f"[-] Gas check failed: Estimated gas ({{estimated_gas:,}}) <= Block gas limit ({{block_gas_limit:,}})")
-            sys.exit(1)
-
-    elif "error" in gas_resp:
-        # ANY estimateGas error is NO SIGNAL (fix #11 A-M12): error
-        # text is never proof of an unbounded loop or a DoS. Exit 1.
-        err = gas_resp["error"]
-        err_code = err.get("code", 0)
-        err_msg = str(err.get("message", ""))
-        print(f"[!] eth_estimateGas returned error (code {{err_code}}): {{err_msg}} — no signal, not a vulnerability.")
-        print("[-] FAIL: no gas DoS demonstrated (estimateGas error is no-signal).")
-        sys.exit(1)
-    else:
-        print("[-] Unexpected JSON-RPC response.")
-        sys.exit(1)
-
-if __name__ == "__main__":
-    run_gas_poc()
-'''
-    return strip_internal_residue(poc_script)
+    ctx = {"analysis": analysis or {},
+           "source_files": source_files or []}
+    poc, reason, what_tried = specialist_grounded_poc(ctx, AGENT_NAME, picked)
+    if poc:
+        return poc
+    return no_real_poc_artifact(
+        AGENT_NAME, reason, picked, len(source_files or []), what_tried)
 
 
 async def run(comms=None, context: dict = None) -> dict:
@@ -380,7 +237,7 @@ async def run(comms=None, context: dict = None) -> dict:
         ctx, keywords=("loop", "batch", "process", "execute", "claim",
                        "distribute", "withdraw", "mint", "sweep"))
     chain_info = resolve_evm_chain(ctx)
-    if not chain_info["ok"]:
+    if not chain_info["ok"] and not (ctx["analysis"].get("grounded") and ctx["analysis"].get("simulation_poc")):
         reason = chain_info["reason"]
         print(f"[{AGENT_NAME}] ❌ {reason}.")
         return {
@@ -393,42 +250,38 @@ async def run(comms=None, context: dict = None) -> dict:
             "chain": chain_info["chain"] or str(chain_info["raw_chain"] or ""),
             "chain_id": chain_info["chain_id"],
             "asset_class": chain_info["asset_class"],
-            "not_applicable": True, "structural_attempt": True,
+            "not_applicable": True, "outcome_kind": "not_applicable",
+            "structural_attempt": False,
             "timestamp": timestamp_str,
         }
-    if not contract_address:
-        reason = ("No in-scope target contract address provided"
-                  + (f"; real function {picked['signature']} from "
-                     f"{picked['file'] or picked['origin']} could not be probed"
-                     if picked else "; no source function available either"))
-        print(f"[{AGENT_NAME}] ❌ {reason}.")
+    poc_code, no_poc_reason, what_tried = specialist_grounded_poc(
+        ctx, AGENT_NAME, picked)
+    if not poc_code:
+        print(f"[{AGENT_NAME}] NO REAL POC: {no_poc_reason}.")
         return {
-            "agent_id": AGENT_ID, "agent_name": AGENT_NAME, "error": reason,
-            "poc_code": honest_no_target_poc(AGENT_NAME, reason, picked,
-                                             len(ctx["source_files"] or [])),
-            "draft": f"Gas structural attempt not executed: {reason}.",
+            "agent_id": AGENT_ID, "agent_name": AGENT_NAME, "agent": AGENT_NAME,
+            "error": no_poc_reason,
+            "poc_code": no_real_poc_artifact(
+                AGENT_NAME, no_poc_reason, picked,
+                len(ctx["source_files"] or []), what_tried),
+            "draft": f"Gas NO REAL POC: {no_poc_reason}.",
             "target_file": (picked or {}).get("file", ""),
             "target_function": (picked or {}).get("signature", ""),
-            "structural_attempt": True, "timestamp": timestamp_str,
+            "chain": chain_info["chain"], "chain_id": chain_info["chain_id"],
+            "asset_class": chain_info["asset_class"],
+            "no_real_poc": True, "outcome_kind": "no_real_poc",
+            "what_tried": what_tried, "structural_attempt": False,
+            "timestamp": timestamp_str,
         }
     source_files = ctx["source_files"]
-    # Estimate gas for the REAL picked function calldata; bare "0x"
-    # (fallback/receive) is only used when no function was available,
-    # and the draft says so. No zero-address sender is invented.
-    calldata = (picked or {}).get("calldata") or "0x"
-    gas_analysis = calculate_simulated_gas_costs(
-        target_address=contract_address, calldata=calldata,
-        chain_info=chain_info)
-    poc_code = generate_gas_poc(
-        target_address=contract_address, calldata=calldata,
-        target_function=(picked or {}).get("signature", ""),
-        chain_info=chain_info, picked=picked)
+    _analysis = ctx["analysis"]
+    gas_analysis = {}
     draft = (
-        f"Gas Analysis for {bounty_title} ({contract_address}): "
-        f"Estimated Gas: {gas_analysis.get('gas_estimated', 'N/A')}, "
-        f"Block Limit: {gas_analysis.get('block_gas_limit', 'N/A')}, "
-        f"DoS Viable: {gas_analysis.get('is_dos_viable', False)}; "
-        f"Function: {(picked or {}).get('signature') or 'none from source/inventory (bare 0x calldata)'}"
+        f"Grounded gas/DoS finding draft for {bounty_title}: "
+        f"{_analysis.get('target_file')} {_analysis.get('target_function')}() "
+        f"lines {_analysis.get('line_start')}-{_analysis.get('line_end')}. "
+        f"Hypothesis: {_analysis.get('hypothesis')} "
+        f"Impact: {_analysis.get('impact')}"
     )
 
     result = {
@@ -439,23 +292,23 @@ async def run(comms=None, context: dict = None) -> dict:
         "timestamp": timestamp_str,
         "contract_address": contract_address,
         "gas_analysis": gas_analysis,
-        "is_dos_viable": gas_analysis.get("is_dos_viable", False),
-        "source_files": source_files,
+        "is_dos_viable": None,
         "target_file": (picked or {}).get("file", ""),
         "target_function": (picked or {}).get("signature", ""),
         "function_selector": (picked or {}).get("selector", ""),
         "chain": chain_info["chain"], "chain_id": chain_info["chain_id"],
         "asset_class": chain_info["asset_class"],
-        "structural_attempt": True,
+        "structural_attempt": False, "grounded": True,
+        "what_tried": what_tried,
     }
 
     if comms:
         await comms.save_pipeline_log(
             "phase_3_gas",
-            f"Gas specialist analysis complete for '{bounty_title}'. DoS Viable: {gas_analysis.get('is_dos_viable', False)}"
+            f"Gas specialist grounded PoC for '{bounty_title}'"
         )
 
-    print(f"[{AGENT_NAME}] Gas analysis complete.")
+    print(f"[{AGENT_NAME}] Gas grounded PoC ready.")
     return result
 
 

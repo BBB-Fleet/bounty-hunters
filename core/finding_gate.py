@@ -27,6 +27,7 @@ _ARTIFACT_MARKERS = (
     "NO-POC",
     "NOT APPLICABLE",
     "FAILED ATTEMPT ARTIFACT",
+    "NO REAL POC",
 )
 
 _ASSERT = re.compile(r"\bassert\w*\b")

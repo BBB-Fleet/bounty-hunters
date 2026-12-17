@@ -48,22 +48,16 @@ BUG_BOUNTY_DOCTRINE = """
     c) Executes the sequence of malicious calls / state transitions.
     d) Asserts mathematical proof of exploit e.g., Attacker balance increased, Vault drained.
 
-4. VALID PoC REFERENCE EXAMPLES (one language per example — never mix
-   Solidity and Python syntax in a single snippet):
-
-[FOUNDRY / SOLIDITY]:
-  1. State Setup: deploy/attach target contract & attacker contract
-  2. Invariant Check: uint256 initialVaultBalance = vault.balance();
-  3. Execution: attacker.triggerAttack{value: 1 ether}();
-  4. Final Proof: assert(vault.balance() == 0);
-     assert(attacker.balance() > initialAttackerBalance);
-
-[PYTHON / WEB3]:
-  1. State Setup: attach to target + attacker contracts via w3.eth.contract
-  2. Invariant Check: initial_vault_balance = vault.functions.balance().call()
-  3. Execution: attacker.functions.triggerAttack().transact({"value": w3.to_wei(1, "ether")})
-  4. Final Proof: assert vault.functions.balance().call() == 0
-     assert attacker_balance > initial_attacker_balance
+4. NO SAMPLE / TEMPLATE PoCs:
+- There is no reference-example PoC to copy. A PoC is valid only when
+  it is written for the specific grounded bug in the specific fetched
+  source (real file, function, lines, hypothesis, impact) and
+  demonstrates that bug with asserts on computed/observed values.
+- Read-only observation scripts (slot/owner/balance probes that exit
+  1 by design) are NOT PoCs and must never be stored as one. When no
+  grounded bug can be demonstrated, the honest output is a
+  NO REAL POC denied artifact stating what was tried — never a
+  sample, template, or placeholder dressed as an attempt.
 """
 
 # === Environment & Infrastructure Credentials ===

@@ -20,12 +20,14 @@ AGENT_NAME = "B2 Solana Ghost"
 try:
     from agents.b2_3_bridge import (extract_specialist_context,
                                     honest_no_target_poc, pick_structural_function,
-                                    honest_not_applicable_poc, strip_internal_residue,
+                                    honest_not_applicable_poc, no_real_poc_artifact,
+                                    specialist_grounded_poc, strip_internal_residue,
                                     normalize_chain_name, _has_source_suffix)
 except ImportError:
     from b2_3_bridge import (extract_specialist_context,
                              honest_no_target_poc, pick_structural_function,
-                             honest_not_applicable_poc, strip_internal_residue,
+                             honest_not_applicable_poc, no_real_poc_artifact,
+                                    specialist_grounded_poc, strip_internal_residue,
                              normalize_chain_name, _has_source_suffix)
 
 # Base58 alphabet (no 0, O, I, l). A Solana program ID is a base58
@@ -93,155 +95,24 @@ def calculate_repository_risk_score(repo_data: dict) -> dict:
     }
 
 
-def generate_solana_poc(program_id: str, picked: dict = None) -> str:
+
+def generate_solana_poc(program_id: str, picked: dict = None,
+                        analysis: dict = None, source_files=None) -> str:
+    """RETIRED observation template — never emits a sample PoC.
+
+    Read-only probes (slot0/owner/balance/gas/account reads, exit 1
+    by design) are not attempts at a bug. The only PoC this fleet
+    emits is a grounded simulation PoC from source analysis (see
+    specialist_grounded_poc); anything else is this honest
+    NO REAL POC artifact.
     """
-    Generates a Python PoC script querying Solana mainnet state via Alchemy RPC.
-    Uses stdlib urllib.request + json for getAccountInfo, getBalance, getProgramAccounts.
-    Exits 0 ONLY on a demonstrated unauthorized state-changing action.
-    Read-only observations are never a pass (fix #11 A-M2): an upgrade
-    authority is normal for upgradeable programs, and "the program has
-    accounts" is true of every live program — neither is a vulnerability.
-    This PoC therefore reports what it observed and exits 1 unless a
-    future version demonstrates an unauthorized action.
-    Exits 1 otherwise or when target program ID is missing.
-    """
-    clean_program_id = (program_id or "").strip()
-
-    # Fail closed on a missing/malformed program ID (fix #11 A-M1):
-    # never emit an empty-target template PoC.
-    if not is_valid_program_id(clean_program_id):
-        raise ValueError(
-            "generate_solana_poc requires a valid Solana program ID "
-            "(base58, 32-44 chars); got "
-            f"{clean_program_id!r}"
-        )
-
-    poc_script = f'''# Solana Mainnet Security Vulnerability PoC
-# Target Program: {clean_program_id}
-
-import os
-import sys
-import json
-import urllib.request
-
-TARGET_PROGRAM_ID = "{clean_program_id}"
-# Real instruction from fetched Rust source/inventory (fix #12). Anchor
-# discriminator = sha256("global:<name>")[:8]; logged as an observation.
-# Accounts are NOT invented, so no instruction is sent/simulated.
-TARGET_INSTRUCTION = {json.dumps((picked or {}).get("name", ""))}
-TARGET_INSTRUCTION_FILE = {json.dumps((picked or {}).get("file", ""))}
-
-def main():
-    if not TARGET_PROGRAM_ID:
-        print("[-] Error: Target program ID is missing.")
-        sys.exit(1)
-
-    api_key = (
-        os.environ.get("ALCHEMY_API_KEY")
-        or os.environ.get("ALCHEMY_API_KEY_1")
-        or os.environ.get("ALCHEMY_API_KEY_2")
-        or os.environ.get("ALCHEMY_API_KEY_3")
-        or ""
-    ).strip()
-    # Alchemy when a key exists, else the public Solana RPC endpoint.
-    if api_key and not api_key.startswith(("http://", "https://")):
-        rpc_url = f"https://solana-mainnet.g.alchemy.com/v2/{{api_key}}"
-    else:
-        rpc_url = "https://api.mainnet-beta.solana.com"
-
-    def call_rpc(method, params):
-        payload = json.dumps({{
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": method,
-            "params": params
-        }}).encode("utf-8")
-        req = urllib.request.Request(
-            rpc_url,
-            data=payload,
-            headers={{"Content-Type": "application/json", "User-Agent": "PoC-Verifier/1.0"}}
-        )
-        with urllib.request.urlopen(req) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-            if "error" in data:
-                raise RuntimeError(f"RPC Error: {{data['error']}}")
-            return data.get("result")
-
-    print(f"[*] Querying Solana mainnet state for program: {{TARGET_PROGRAM_ID}}")
-
-    # 1. getAccountInfo - Check target program account on mainnet
-    try:
-        acc_info = call_rpc("getAccountInfo", [TARGET_PROGRAM_ID, {{"encoding": "jsonParsed"}}])
-    except Exception as e:
-        print(f"[-] RPC call failed for getAccountInfo: {{e}}")
-        sys.exit(1)
-
-    if not acc_info or not acc_info.get("value"):
-        print(f"[-] Target account {{TARGET_PROGRAM_ID}} not found on Solana mainnet.")
-        sys.exit(1)
-
-    val = acc_info["value"]
-    is_executable = val.get("executable", False)
-    owner = val.get("owner", "")
-    lamports = val.get("lamports", 0)
-
-    print(f"[+] Account found: executable={{is_executable}}, owner={{owner}}, lamports={{lamports}}")
-
-    # 2. getBalance - Fetch on-chain balance
-    try:
-        bal_res = call_rpc("getBalance", [TARGET_PROGRAM_ID])
-        balance = bal_res.get("value", 0) if bal_res else 0
-        print(f"[+] On-chain balance: {{balance}} lamports")
-        # Integer lamports plus a structured RPC_VALUE line (fix #11
-        # A-M10): the balance is genuinely lamport-denominated, so it
-        # is logged with its true unit and a typed value for the math gate.
-        print("RPC_VALUE " + json.dumps({{"method": "getBalance", "kind": "lamports", "value": balance}}))
-    except Exception as e:
-        print(f"[*] getBalance query note: {{e}}")
-        balance = 0
-
-    # Real assert on an RPC-obtained value (fix #11 A-M10): the target
-    # account must be an executable program account for any further
-    # reasoning to apply. This is a precondition, not a vulnerability
-    # pass — it only guards the observations below.
-    assert is_executable, "target program account is not executable"
-
-    # No read-only pass condition exists (fix #11 A-M2). Deleted:
-    # (a) "an upgrade authority exists = confirmed vulnerability" —
-    # an upgrade authority is normal for upgradeable programs;
-    # (b) "the program has accounts = confirmed vulnerability" —
-    # every live program has accounts. The upgrade authority (when
-    # present) and the account count are OBSERVATIONS, recorded below.
-    if owner == "BPFLoaderUpgradeab1e11111111111111111111111":
-        parsed_data = val.get("data", {{}}).get("parsed", {{}})
-        info = parsed_data.get("info", {{}}) if isinstance(parsed_data, dict) else {{}}
-        program_data_addr = info.get("programData")
-        if program_data_addr:
-            try:
-                pdata_info = call_rpc("getAccountInfo", [program_data_addr, {{"encoding": "jsonParsed"}}])
-                if pdata_info and pdata_info.get("value"):
-                    pd_val = pdata_info["value"]
-                    pd_parsed = pd_val.get("data", {{}}).get("parsed", {{}})
-                    pd_info = pd_parsed.get("info", {{}}) if isinstance(pd_parsed, dict) else {{}}
-                    authority = pd_info.get("authority")
-                    print(f"[*] Program upgrade authority (observation only, not a vulnerability): {{authority}}")
-                else:
-                    print("[*] Program upgrade authority is immutable/frozen (null).")
-            except Exception as e:
-                print(f"[-] Error querying ProgramData {{program_data_addr}}: {{e}}")
-    if TARGET_INSTRUCTION:
-        import hashlib
-        disc = hashlib.sha256(f"global:{{TARGET_INSTRUCTION}}".encode()).hexdigest()[:16]
-        print("STRUCTURAL_PROBE " + json.dumps({{"instruction": TARGET_INSTRUCTION,
-            "file": TARGET_INSTRUCTION_FILE, "anchor_discriminator": disc,
-            "outcome": "not_sent_accounts_unknown"}}))
-    print("[-] Program on-chain state does not demonstrate an unauthorized action.")
-    sys.exit(1)
-
-if __name__ == "__main__":
-    main()
-'''
-    return strip_internal_residue(poc_script)
+    ctx = {"analysis": analysis or {},
+           "source_files": source_files or []}
+    poc, reason, what_tried = specialist_grounded_poc(ctx, AGENT_NAME, picked)
+    if poc:
+        return poc
+    return no_real_poc_artifact(
+        AGENT_NAME, reason, picked, len(source_files or []), what_tried)
 
 
 async def run(comms, context: dict = None) -> dict:
@@ -280,7 +151,7 @@ async def run(comms, context: dict = None) -> dict:
         _na_reason = (f"not applicable: asset_class={_asset!r} with no "
                       f"Rust/Solidity contract source; a Solana program "
                       f"template does not apply to this asset")
-    if _na_reason:
+    if _na_reason and not (_analysis.get("grounded") and _analysis.get("simulation_poc")):
         print(f"[{AGENT_NAME}] ❌ {_na_reason}.")
         return {
             "agent": AGENT_NAME, "agent_name": AGENT_NAME, "agent_id": AGENT_ID,
@@ -295,42 +166,40 @@ async def run(comms, context: dict = None) -> dict:
             "target_function": (picked or {}).get("name", ""),
             "chain": _chain or str(_raw_chain or ""),
             "asset_class": _asset,
-            "not_applicable": True, "structural_attempt": True,
+            "not_applicable": True, "outcome_kind": "not_applicable",
+            "structural_attempt": False,
             "timestamp": datetime.utcnow().isoformat(),
         }
-    if not program_id or not is_valid_program_id(program_id):
-        reason = (f"Invalid Solana program ID format: {program_id!r} (expected base58, 32-44 chars)"
-                  if program_id else
-                  "No Solana program ID provided"
-                  + (f"; real instruction {picked['name']} from "
-                     f"{picked['file'] or picked['origin']} could not be probed"
-                     if picked else "; no source instruction available either"))
-        print(f"[{AGENT_NAME}] ❌ {reason}.")
+    poc_code, no_poc_reason, what_tried = specialist_grounded_poc(
+        ctx, AGENT_NAME, picked)
+    if not poc_code:
+        print(f"[{AGENT_NAME}] NO REAL POC: {no_poc_reason}.")
         return {
             "agent": AGENT_NAME, "agent_name": AGENT_NAME, "agent_id": AGENT_ID,
-            "phase": "solana_security_assessment", "error": reason,
-            "poc_code": honest_no_target_poc(AGENT_NAME, reason, picked,
-                                             len(ctx["source_files"] or [])),
-            "draft": f"Solana structural attempt not executed: {reason}.",
+            "phase": "solana_security_assessment", "error": no_poc_reason,
+            "poc_code": no_real_poc_artifact(
+                AGENT_NAME, no_poc_reason, picked,
+                len(ctx["source_files"] or []), what_tried),
+            "draft": f"Solana NO REAL POC: {no_poc_reason}.",
             "risk_score": risk_assessment["score"],
             "risk_state": risk_assessment["state"],
             "flags": risk_assessment["flags"],
             "target_file": (picked or {}).get("file", ""),
             "target_function": (picked or {}).get("name", ""),
-            "structural_attempt": True,
+            "chain": _chain or str(_raw_chain or ""),
+            "asset_class": _asset,
+            "no_real_poc": True, "outcome_kind": "no_real_poc",
+            "what_tried": what_tried, "structural_attempt": False,
             "timestamp": datetime.utcnow().isoformat(),
         }
-    # Phase 3 PoC Generation
-    poc_code = generate_solana_poc(program_id, picked)
-
     draft = (
-        f"SOLANA / ANCHOR SECURITY ANALYSIS:\n"
-        f"Target Program ID: {program_id}\n"
-        f"Repository Safety Pre-Scan: Score={risk_assessment['score']}, State={risk_assessment['state']}\n"
-        f"Flags: {', '.join(risk_assessment['flags']) if risk_assessment['flags'] else 'None'}\n"
-        f"Real instruction aimed at: {(picked or {}).get('name') or 'none from source/inventory'} "
-        f"in {(picked or {}).get('file') or 'unknown file'} (observation only, accounts not invented). "
-        f"PoC queries Solana mainnet state via Alchemy RPC; read-only observations are never a pass."
+        f"SOLANA / ANCHOR GROUNDED FINDING DRAFT (UNVERIFIED until gates pass):\n"
+        f"Target Program ID: {program_id or 'none published'}\n"
+        f"Target file/function: {_analysis.get('target_file')} "
+        f"{_analysis.get('target_function')}() lines "
+        f"{_analysis.get('line_start')}-{_analysis.get('line_end')}\n"
+        f"Hypothesis: {_analysis.get('hypothesis')}\n"
+        f"Impact: {_analysis.get('impact')}\n"
     )
 
     result = {
@@ -345,13 +214,14 @@ async def run(comms, context: dict = None) -> dict:
         "draft": draft,
         "target_file": (picked or {}).get("file", ""),
         "target_function": (picked or {}).get("name", ""),
-        "structural_attempt": True,
+        "structural_attempt": False, "grounded": True,
+        "what_tried": what_tried,
         "timestamp": datetime.utcnow().isoformat()
     }
 
     if comms:
         await comms.save_pipeline_log("phase_2_risk", f"Assessed repository risk as {risk_assessment['state']}")
-        await comms.save_pipeline_log("phase_3_solana", f"Generated Solana PoC for program: {program_id or 'NONE'}")
+        await comms.save_pipeline_log("phase_3_solana", "Grounded Solana simulation PoC ready")
 
     return result
 

@@ -46,9 +46,9 @@ from core.bounty_shared_config import GROQ_MODEL_FAST
 
 # Bounds keep one analysis cheap AND inside Groq's per-request
 # budget (fix #12 §7): ~4 KiB of source in the prompt.
-MAX_EXCERPT_FILES = 3
-MAX_EXCERPT_BYTES_PER_FILE = 1536
-MAX_EXCERPT_TOTAL_BYTES = 4 * 1024
+MAX_EXCERPT_FILES = 6
+MAX_EXCERPT_BYTES_PER_FILE = 4096
+MAX_EXCERPT_TOTAL_BYTES = 16 * 1024
 MAX_RULES_CHARS = 1200
 # Dec 9 2026: 1200 -> 4000, because the model must also write a full
 # simulation_poc script inside the JSON when on-chain execution is
@@ -61,7 +61,7 @@ MAX_RULES_CHARS = 1200
 # core/llm_client.py enforces pre-flight. llm_client still sizes the
 # request down before sending if a prompt ever exceeds it — an
 # oversize request is never sent.
-ANALYSIS_MAX_TOKENS = 2000
+ANALYSIS_MAX_TOKENS = 3000
 ANALYSIS_TEMPERATURE = 0.2
 
 # Chains the Watchdog sandbox can reach: every registered chain —
@@ -206,7 +206,8 @@ def _prior_attempts_section(prior_attempts) -> str:
     )
 
 
-def _build_prompt(target: dict, bounty: dict, prior_attempts=None) -> str:
+def _build_prompt(target: dict, bounty: dict, prior_attempts=None,
+                  attempt_count: int = 1, repair_of: str = "") -> str:
     """Token-frugal prompt: rules + inventory + small numbered excerpts."""
     source_files = target.get("source_files") or []
     rules = (target.get("program_rules") or "")[:MAX_RULES_CHARS]
@@ -230,14 +231,25 @@ def _build_prompt(target: dict, bounty: dict, prior_attempts=None) -> str:
         parts.append(f"Program rules (excerpt):\n{rules}")
     inventory = [f.get("path", "") for f in source_files if isinstance(f, dict)]
     parts.append(f"Fetched source files ({len(inventory)}): {', '.join(inventory)}")
+    scope = target.get("scope") or bounty.get("scope") or []
+    if scope:
+        parts.append("Program scope (published):\n"
+                     + "\n".join(f"- {s}" for s in list(scope)[:20]))
+    # Excerpt window rotates per attempt: try N sees a different
+    # slice of the fetched files than try N-1, instead of re-running
+    # identical analysis on the same first files five times.
+    rotate = (max(1, int(attempt_count or 1)) - 1) % max(1, len(source_files))
+    window_files = list(source_files[rotate:]) + list(source_files[:rotate])
     # AST/function inventory from intake (fix #12 Phase 3 telemetry):
     # real extracted function names/lines, so the model picks a target
     # that exists instead of inventing one. Bounded like everything else.
     fn_inventory = target.get("function_inventory") or []
     if fn_inventory:
+        fn_start = ((max(1, int(attempt_count or 1)) - 1) * 60) % max(1, len(fn_inventory))
+        fn_window = list(fn_inventory[fn_start:]) + list(fn_inventory[:fn_start])
         fn_lines = [
             f"{entry.get('file', '')}:{entry.get('line', 0)} {entry.get('name', '')}"
-            for entry in fn_inventory[:60]
+            for entry in fn_window[:60]
             if isinstance(entry, dict) and entry.get("name")
         ]
         if fn_lines:
@@ -248,7 +260,7 @@ def _build_prompt(target: dict, bounty: dict, prior_attempts=None) -> str:
 
     total = 0
     excerpts = []
-    for f in source_files[:MAX_EXCERPT_FILES]:
+    for f in window_files[:MAX_EXCERPT_FILES]:
         if total >= MAX_EXCERPT_TOTAL_BYTES:
             break
         content = f.get("content", "") or ""
@@ -272,16 +284,22 @@ def _build_prompt(target: dict, bounty: dict, prior_attempts=None) -> str:
         "target_address must be from the in-scope list or the source; "
         "function_selector must be the 4-byte selector of the target "
         "function (empty if unsure). "
-        "If on-chain execution is NOT available, also write simulation_poc: "
-        "a pure-Python script (stdlib only, no network, no files, no "
-        "timestamps, no randomness) that reimplements the target function "
-        "with the source's real constants and demonstrates the invariant "
-        "break with integer wei amounts logged and asserted. Keep "
-        "simulation_poc compact (short script, no commentary) so the "
-        "whole JSON fits the output budget. "
-        "If on-chain execution IS available, leave simulation_poc empty — "
-        "the on-chain PoC is built from your target instead."
+        "ALWAYS write simulation_poc when you claim a bug: a pure-Python "
+        "script (stdlib only, no network, no files, no timestamps, no "
+        "randomness) that reimplements the target function with the "
+        "source's real constants and demonstrates the invariant break "
+        "with integer wei amounts logged (SIM_VALUE typed lines) and "
+        "asserted on computed values. This simulation is the PoC; a "
+        "read-only on-chain observation probe is not a PoC and is never "
+        "substituted. Keep simulation_poc compact (short script, no "
+        "commentary) so the whole JSON fits the output budget. If no "
+        "real bug is visible, confidence 0 and empty simulation_poc."
     )
+    if repair_of:
+        parts.append(
+            f"REPAIR: your previous response was {repair_of}. Return ONLY "
+            "one strict JSON object matching the schema above — no "
+            "markdown fences, no commentary before or after it.")
     return "\n\n".join(parts)
 
 
@@ -640,14 +658,22 @@ def _not_grounded(reason: str, notes: Optional[List[str]] = None) -> dict:
         "validation_notes": [reason] + (notes or []),
         "llm_error": "",
         "llm_raw_snippet": "",
+        "llm_provider": "",
+        "llm_model": "",
+        "llm_attempts": [],
+        "excerpt_files": [],
+        "excerpt_attempt": 1,
     }
 
 
-async def _analyze_source_impl(
+async def _analyze_source_once(
     target: dict,
     bounty: dict,
     query_llm: Optional[Callable] = None,
     prior_attempts=None,
+    attempt_count: int = 1,
+    repair_of: str = "",
+    meta_out: Optional[list] = None,
 ) -> dict:
     target = target or {}
     bounty = bounty or {}
@@ -660,7 +686,9 @@ async def _analyze_source_impl(
 
         query_llm = _default_query_llm
 
-    prompt = _build_prompt(target, bounty, prior_attempts=prior_attempts)
+    prompt = _build_prompt(target, bounty, prior_attempts=prior_attempts,
+                           attempt_count=attempt_count,
+                           repair_of=repair_of)
     try:
         raw = await query_llm(
             prompt,
@@ -670,11 +698,32 @@ async def _analyze_source_impl(
             model=GROQ_MODEL_FAST,
         )
     except Exception as e:  # LLM unavailable / transport error: fail closed.
+        if meta_out is not None:
+            meta_out.append({"outcome": "exception", "error": str(e)[:200],
+                             "repair_of": repair_of})
         result = _not_grounded("LLM call failed")
         result["llm_error"] = str(e)[:200]
         return result
+    if meta_out is not None:
+        provider = model = ""
+        try:
+            from core import llm_client as _llm_client
+            usage = getattr(_llm_client, "LAST_USAGE", None) or {}
+            if isinstance(usage, dict):
+                provider = str(usage.get("provider") or "")
+                model = str(usage.get("model") or "")
+        except Exception:
+            pass
+        meta_out.append({
+            "provider": provider, "model": model,
+            "repair_of": repair_of,
+            "outcome": ("none" if raw is None else
+                        "empty" if not (isinstance(raw, str) and raw.strip())
+                        else "response"),
+        })
     if raw is None:
-        # query_llm returns None when Groq 429s are exhausted: fail closed.
+        # query_llm returns None when the provider chain is cap-
+        # exhausted: fail closed, never retry into the cap.
         result = _not_grounded("LLM returned no response (rate limit exhausted)")
         result["llm_error"] = "query_llm returned None"
         return result
@@ -688,6 +737,8 @@ async def _analyze_source_impl(
         return result
 
     parsed = _parse_analysis_json(raw)
+    if parsed is None and meta_out:
+        meta_out[-1]["outcome"] = "unparseable"
     if parsed is None:
         # Keep a truncated copy of what the model actually returned:
         # run #387's try1/try2 failures were diagnosable only from the
@@ -864,24 +915,80 @@ async def _analyze_source_impl(
         elif chain not in EXECUTABLE_CHAINS:
             notes.append(f"chain {chain} has no reachable sandbox RPC endpoint")
 
-    # --- simulation PoC (only meaningful off-chain) ---
+    # --- simulation PoC: ALWAYS required for a claimed bug. It is
+    # the demonstrable PoC (reimplements the vulnerable function and
+    # asserts the invariant break); a read-only on-chain probe is
+    # not a PoC. Executable on-chain target info still travels in
+    # the report for Blade's manual submission.
     sim_ok = False
-    if not result["executable"]:
-        ok, sim_notes, cleaned = _validate_simulation_poc(
-            parsed.get("simulation_poc") or "", function_name
-        )
-        notes.extend(sim_notes)
-        if ok:
-            result["simulation_poc"] = cleaned
-            sim_ok = True
+    ok, sim_notes, cleaned = _validate_simulation_poc(
+        parsed.get("simulation_poc") or "", function_name
+    )
+    notes.extend(sim_notes)
+    if ok:
+        result["simulation_poc"] = cleaned
+        sim_ok = True
 
     result["grounded"] = True
     result["validation_notes"] = notes
-    if not result["executable"] and not sim_ok:
+    if not sim_ok:
         notes.append(
-            "grounded finding but no executable PoC "
-            "(no on-chain target and no valid simulation)"
+            "grounded hypothesis but no valid simulation PoC "
+            "demonstrating it — no real PoC can be stored"
         )
+    return result
+
+
+async def _analyze_source_impl(
+    target: dict,
+    bounty: dict,
+    query_llm: Optional[Callable] = None,
+    prior_attempts=None,
+    attempt_count: int = 1,
+) -> dict:
+    """One analysis, plus ONE repair retry on empty/unparseable.
+
+    Empty and unparseable responses were 10 of 19 fetched-source
+    failures in the Dec 17 batch; a single strict-JSON repair retry
+    is cheap yield. Cap exhaustion (raw None) and exceptions never
+    retry. Provider/model per call are recorded into the result so
+    denied payloads show which brain actually answered.
+    """
+    meta: list = []
+    result = await _analyze_source_once(
+        target, bounty, query_llm=query_llm,
+        prior_attempts=prior_attempts, attempt_count=attempt_count,
+        meta_out=meta)
+    notes_text = " ".join(result.get("validation_notes") or [])
+    repair_of = ""
+    if result.get("llm_error") == "empty response":
+        repair_of = "empty"
+    elif "not parseable JSON" in notes_text:
+        repair_of = "not parseable JSON"
+    if repair_of:
+        retry = await _analyze_source_once(
+            target, bounty, query_llm=query_llm,
+            prior_attempts=prior_attempts, attempt_count=attempt_count,
+            repair_of=repair_of, meta_out=meta)
+        retry_notes = list(retry.get("validation_notes") or [])
+        retry_notes.append(
+            f"repair retry after {repair_of} first response: "
+            + ("grounded" if retry.get("grounded") else "still ungrounded"))
+        retry["validation_notes"] = retry_notes
+        result = retry
+    source_files = (target or {}).get("source_files") or []
+    rotate = (max(1, int(attempt_count or 1)) - 1) % max(1, len(source_files))
+    window = list(source_files[rotate:]) + list(source_files[:rotate])
+    result["excerpt_files"] = [
+        f.get("path", "") for f in window[:MAX_EXCERPT_FILES]
+        if isinstance(f, dict)]
+    result["excerpt_attempt"] = int(attempt_count or 1)
+    result["llm_attempts"] = meta
+    for entry in reversed(meta):
+        if entry.get("provider") or entry.get("model"):
+            result["llm_provider"] = entry.get("provider", "")
+            result["llm_model"] = entry.get("model", "")
+            break
     return result
 
 
@@ -890,6 +997,7 @@ async def analyze_source(
     bounty: dict,
     query_llm: Optional[Callable] = None,
     prior_attempts=None,
+    attempt_count: int = 1,
 ) -> dict:
     """Analyze the fetched source for one bounty. Never raises.
 
@@ -908,7 +1016,8 @@ async def analyze_source(
     """
     try:
         result = await _analyze_source_impl(
-            target, bounty, query_llm=query_llm, prior_attempts=prior_attempts
+            target, bounty, query_llm=query_llm,
+            prior_attempts=prior_attempts, attempt_count=attempt_count
         )
     except Exception as e:  # never raise: record and return ungrounded
         result = _not_grounded("source analysis failed unexpectedly")
@@ -926,6 +1035,11 @@ async def analyze_source(
         ("validation_notes", []),
         ("simulation_poc", ""),
         ("llm_raw_snippet", ""),
+        ("llm_provider", ""),
+        ("llm_model", ""),
+        ("llm_attempts", []),
+        ("excerpt_files", []),
+        ("excerpt_attempt", 1),
     ):
         result.setdefault(key, default)
     return result

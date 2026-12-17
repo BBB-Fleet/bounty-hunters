@@ -36,6 +36,7 @@ Skipped (each logs its reason and returns []):
 
 import asyncio
 import hashlib
+import os
 import json
 import math
 import re
@@ -50,7 +51,7 @@ from core.bounty_shared_config import MASTER_BUG_BOUNTY_SOURCES
 # which lives in core/target_intake.py — without this import every
 # Immunefi fetch raised NameError and returned [], starving the loop of
 # its only repo+payout source.
-from core.target_intake import _extract_addresses
+from core.target_intake import _extract_addresses, match_org_repo
 
 AGENT_ID = 1
 AGENT_NAME = "B2 Scanner"
@@ -107,38 +108,89 @@ def detail_completeness(has_repo: bool, has_scope: bool,
     return sum(1 for s in signals if s) / 4.0
 
 
-def is_attemptable(bounty: dict) -> bool:
-    """True when a normalized bounty is detailed enough to attempt
-    (fix #11, item 12). An attempt needs something real to audit — a
-    published repo or a real on-chain target — and a published payout
-    (a listing with no payout and no repo/target is a thin listing:
-    it may be logged as skipped, never staged as a denial for a spent
-    cycle). Scope alone, or payout alone, is not enough.
+
+def solvability_score(bounty: dict) -> float:
+    """How solvable a listing is, 0-100, from measured facts only.
+
+    A resolvable repo/source dominates (60): without source there is
+    no real bug to ground and no real PoC to write, whatever the
+    payout. Published scope (20), an on-chain target (10), a known
+    payout (5) and a specialist-matched type (5) add up. An org link
+    that might resolve to a repo earns 10 as a candidate signal but
+    does NOT make the listing attemptable until a repo is adopted.
     """
-    has_target = bool(bounty.get("repo_url")) or bool(bounty.get("has_onchain_target"))
-    has_payout = bool(bounty.get("program_max_payout_usd"))
-    return has_target and has_payout
+    bounty = bounty or {}
+    score = 0.0
+    if _github_repo_url(bounty.get("repo_url") or ""):
+        score += 60.0
+    elif bounty.get("github_org_url"):
+        score += 10.0
+    if bounty.get("has_scope") or bounty.get("scope"):
+        score += 20.0
+    if bounty.get("has_onchain_target"):
+        score += 10.0
+    if bounty.get("program_max_payout_usd") or bounty.get("reward_info"):
+        score += 5.0
+    if str(bounty.get("vulnerability_type") or "") in (
+            "smart_contract_audit", "defi_vulnerability", "solana_rust",
+            "cross_chain_bridge"):
+        score += 5.0
+    return min(100.0, score)
 
 
-def compute_priority_score(reward_value: float, program_severity: str,
-                           completeness: float = 0.0) -> float:
-    # `program_severity` ranks PROGRAMS for discovery only. It is the
-    # program's published-max tier, never a finding's severity — no
-    # finding exists at scan time (fix #10 / F2-H1).
-    # Ranking (fix #11, item 12): measured detail completeness
-    # dominates. A fully-detailed bounty outranks a thin high-payout
-    # one: completeness spans 0–4,000 points while the log-scaled
-    # payout term spans 0–~3,000 ($1M -> ~3,000) and the tier term
-    # 500–1,500. Within equal completeness, payout tier still decides.
-    # The old per-tier "AI-friendliness" term (B-LOW-7) is deleted.
-    severity_weights = {"CRITICAL": 1.5, "HIGH": 1.2, "MEDIUM": 1.0, "LOW": 0.5}
-    weight = severity_weights.get(program_severity.upper(), 1.0)
-    # Log scale for reward: a linear term let one $1M Immunefi program
-    # (~501,590) starve every other source out of the top-N. log10
-    # compresses the range ($1M -> ~3,000; $10k -> ~2,000; $0 -> 0).
-    return ((math.log10(max(float(reward_value or 0.0), 0.0) + 1) * 500)
-            + (weight * 1000)
-            + (max(0.0, min(1.0, float(completeness or 0.0))) * 4000))
+def attemptable_reason(bounty: dict) -> str:
+    """Why a listing is/isn't attemptable (for skip logs + payloads)."""
+    bounty = bounty or {}
+    if not _github_repo_url(bounty.get("repo_url") or ""):
+        if bounty.get("github_org_url"):
+            return ("not attemptable: only a GitHub org link "
+                    f"({bounty['github_org_url']}), no repo resolved "
+                    f"({bounty.get('repo_resolution') or 'org_unresolved'}); "
+                    "address-only programs get no attempt slot")
+        return ("not attemptable: no resolvable repo/source published; "
+                "address-only or thin listings get no attempt slot")
+    if not (bounty.get("platform_url") or bounty.get("program_url")
+            or bounty.get("bounty_url")):
+        return "not attemptable: repo resolved but no program URL"
+    return "attemptable: resolvable repo/source + program URL"
+
+
+def is_attemptable(bounty: dict) -> bool:
+    """True only with a resolvable repo/source + program URL.
+
+    Solvability-first (Blade, Dec 17): an on-chain address alone is
+    NOT attemptable — with no source, analysis cannot ground a real
+    bug and the only PoC possible was the retired observation
+    template probing an arbitrary first asset. Payout is not
+    required (some sources publish a repo/scope but no amount; the
+    payout is then honestly unknown, ranked as a tiebreak).
+    """
+    return bool(
+        _github_repo_url((bounty or {}).get("repo_url") or "")
+        and ((bounty or {}).get("platform_url")
+             or (bounty or {}).get("program_url")
+             or (bounty or {}).get("bounty_url")))
+
+
+
+def compute_priority_score(reward_value: float, program_severity: str = "",
+                           completeness: float = 0.0,
+                           solvability: float = None) -> float:
+    """Solvability-first ranking; payout is a tiebreak ONLY.
+
+    Priority = solvability (0-100) x 100 + log10(payout+1) x 10, so
+    the entire payout range ($0-$1M = 0-60 points) cannot outweigh
+    even one solvability point (100). The old payout-derived tier
+    term is deleted: payout was counted twice (log term + tier term)
+    and a $1M address-only program outranked solvable repo programs.
+    `program_severity` is accepted for call compatibility and ignored
+    for ranking (it is derived from payout). Legacy callers passing
+    only completeness get completeness x 100 as the solvability proxy.
+    """
+    if solvability is None:
+        solvability = max(0.0, min(1.0, float(completeness or 0.0))) * 100.0
+    payout_term = math.log10(max(float(reward_value or 0.0), 0.0) + 1) * 10.0
+    return float(solvability) * 100.0 + payout_term
 
 
 def _parse_money(text) -> float:
@@ -200,6 +252,366 @@ def _slugify(name: str) -> str:
     return slug or "unknown"
 
 
+
+# ---------------------------------------------------------------------------
+# Solvability-first selection + generic extraction (Blade, Dec 17 2026)
+#
+# Attempt slots are for programs with a resolvable repo/source. An
+# address-only program (however large the payout) is discovery-only:
+# there is no source to ground a real bug/PoC in, and template-probing
+# its first asset address is retired. Payout is a tiebreak only and
+# is never double-counted through a payout-derived tier term.
+# ---------------------------------------------------------------------------
+
+DETAIL_ENRICH_LIMIT = 24
+ORG_RESOLUTION_LIMIT = 20
+
+_RESERVED_GITHUB_OWNERS = {
+    "settings", "orgs", "marketplace", "features", "pricing", "about",
+    "security", "sponsors", "topics", "collections", "explore",
+    "github", "actions", "apps", "login", "join", "search",
+    # Platform-owned accounts: a footer/social link to the platform
+    # itself is not the program's repo. Contest orgs that DO host
+    # program repos (code-423n4, sherlock-audit) are not listed.
+    "bugcrowd", "immunefi", "disclose", "bountiesalert", "hackerone",
+}
+
+
+def _github_org_url(url: str) -> str:
+    """Org-only github.com URL -> normalized org URL, or ''."""
+    if not url:
+        return ""
+    m = re.match(r"https?://github\.com/([^/\s#?]+)/?\s*$", str(url).strip())
+    if not m or m.group(1).lower() in _RESERVED_GITHUB_OWNERS:
+        return ""
+    return f"https://github.com/{m.group(1)}"
+
+
+def _extract_github_repos(text) -> list:
+    """All distinct owner/repo URLs mentioned in text/HTML, in order."""
+    repos = []
+    for m in re.finditer(
+            r"github\.com/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+)",
+            str(text or "")):
+        owner, repo = m.group(1), re.sub(r"\.git$", "", m.group(2))
+        repo = repo.rstrip(".,);\"'")
+        if owner.lower() in _RESERVED_GITHUB_OWNERS or not repo:
+            continue
+        if repo.lower() in ("sponsors", "followers", "following",
+                            "repositories", "issues", "pulls"):
+            continue
+        url = f"https://github.com/{owner}/{repo}"
+        if url not in repos:
+            repos.append(url)
+    return repos
+
+
+def _extract_github_orgs(text) -> list:
+    """Org-only github.com links in text (hrefs with no repo segment)."""
+    orgs = []
+    for m in re.finditer(
+            r"https?://github\.com/([A-Za-z0-9_.\-]+)(?=[\"'\s<>\\)]|$)",
+            str(text or "")):
+        org = _github_org_url(f"https://github.com/{m.group(1)}")
+        if org and org not in orgs:
+            orgs.append(org)
+    return orgs
+
+
+def _pick_github_repo(candidates, program_name=""):
+    """Pick the program's repo from candidates, or '' if none is safe.
+
+    A single candidate is adopted (it came from the program's own
+    listing/detail page). With several, the winner must share name
+    tokens with the program and be unique — footer/social repos of
+    unrelated projects are never adopted by guessing.
+    """
+    candidates = [c for c in (candidates or []) if _github_repo_url(c)]
+    if not candidates:
+        return ""
+    if len(candidates) == 1:
+        return _github_repo_url(candidates[0])
+    program_tokens = set(re.split(
+        r"[^a-z0-9]+", str(program_name or "").lower())) - {""}
+    scored = []
+    for url in candidates:
+        owner_repo = url.split("github.com/", 1)[1]
+        tokens = set(re.split(r"[^a-z0-9]+", owner_repo.lower())) - {""}
+        scored.append((len(program_tokens & tokens), url))
+    scored.sort(key=lambda item: -item[0])
+    if scored[0][0] == 0:
+        return ""
+    if len(scored) > 1 and scored[1][0] == scored[0][0]:
+        return ""
+    return _github_repo_url(scored[0][1])
+
+
+def _iter_string_values(obj, key="", depth=0):
+    """Yield (key, string) for every string in a nested JSON value."""
+    if depth > 6:
+        return
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _iter_string_values(v, str(k), depth + 1)
+    elif isinstance(obj, list):
+        for v in obj[:100]:
+            yield from _iter_string_values(v, key, depth + 1)
+    elif isinstance(obj, str) and obj:
+        yield key, obj
+
+
+def _extract_repo_from_obj(obj, program_name=""):
+    candidates = []
+    for _key, value in _iter_string_values(obj):
+        for repo in _extract_github_repos(value):
+            if repo not in candidates:
+                candidates.append(repo)
+    return _pick_github_repo(candidates, program_name)
+
+
+def _extract_org_from_obj(obj):
+    for _key, value in _iter_string_values(obj):
+        orgs = _extract_github_orgs(value)
+        if orgs:
+            return orgs[0]
+    return ""
+
+
+_PAYOUT_KEY_RE = re.compile(
+    r"(reward|payout|prize|maxbounty|bountyamount|bounty_amount|"
+    r"prizepool|prize_pool|rewardpool)", re.I)
+_PAYOUT_SKIP_KEY_RE = re.compile(
+    r"(count|date|percent|points|token|rank|participants)", re.I)
+
+
+def _extract_payout_from_obj(obj) -> float:
+    """Published max payout from listing fields, 0.0 when unpublished.
+
+    Only keys that name a reward/payout/prize count; counts, dates
+    and token amounts never become a dollar payout.
+    """
+    best = 0.0
+
+    def walk(value, key=""):
+        nonlocal best
+        if isinstance(value, dict):
+            for k, v in value.items():
+                walk(v, str(k))
+        elif isinstance(value, list):
+            for v in value[:100]:
+                walk(v, key)
+        elif _PAYOUT_KEY_RE.search(key) and not _PAYOUT_SKIP_KEY_RE.search(key):
+            amount = _parse_money(value)
+            if 0 < amount <= 100_000_000:
+                best = max(best, amount)
+
+    walk(obj)
+    return best
+
+
+_SCOPE_KEY_RE = re.compile(
+    r"(scope|assets?|targets?|in_?scope|eligible)", re.I)
+
+
+def _scope_label(item) -> str:
+    if isinstance(item, dict):
+        parts = [str(item.get(k) or "").strip() for k in
+                 ("type", "description", "name", "url", "target",
+                  "asset", "scope")]
+        label = ": ".join(p for p in parts if p)
+        return label[:300]
+    return str(item or "").strip()[:300]
+
+
+def _extract_scope_from_obj(obj) -> list:
+    """In-scope asset/scope labels published in the listing itself."""
+    scope = []
+
+    def walk(value, key=""):
+        if isinstance(value, dict):
+            for k, v in value.items():
+                if _SCOPE_KEY_RE.search(str(k)) and isinstance(v, (list, str)):
+                    items = v if isinstance(v, list) else [v]
+                    for item in items[:50]:
+                        label = _scope_label(item)
+                        if label and label not in scope:
+                            scope.append(label)
+                else:
+                    walk(v, str(k))
+        elif isinstance(value, list):
+            for v in value[:100]:
+                walk(v, key)
+
+    walk(obj)
+    return scope[:50]
+
+
+def _html_to_text(html: str) -> str:
+    text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", str(html or ""))
+    text = re.sub(r"(?s)<[^>]+>", "\n", text)
+    text = (text.replace("&amp;", "&").replace("&lt;", "<")
+            .replace("&gt;", ">").replace("&quot;", '"')
+            .replace("&#39;", "'").replace("&nbsp;", " "))
+    lines = [re.sub(r"\s+", " ", line).strip() for line in text.splitlines()]
+    return "\n".join(line for line in lines if line)
+
+
+def _extract_scope_from_text(text: str) -> list:
+    """Scope/target lines + published addresses from a detail page."""
+    scope = []
+    for line in str(text or "").splitlines():
+        low = line.lower()
+        if any(k in low for k in ("in scope", "in-scope", "scope:",
+                                  "targets:", "eligible assets")) \
+                and 8 <= len(line) <= 300 and line not in scope:
+            scope.append(line)
+        if len(scope) >= 20:
+            break
+    for addr in _extract_addresses(text or "")[:20]:
+        label = f"smart_contract: {addr}"
+        if label not in scope:
+            scope.append(label)
+    return scope
+
+
+def _extract_payout_from_text(text: str) -> float:
+    """Max $ amount stated near reward/bounty/prize/payout wording."""
+    best = 0.0
+    for m in re.finditer(
+            r"(?i)(reward|bounty|prize|payout|maximum|max)[^$\n]{0,80}"
+            r"\$\s*([\d,]+(?:\.\d+)?)", str(text or "")):
+        amount = _parse_money(m.group(2))
+        if 0 < amount <= 100_000_000:
+            best = max(best, amount)
+    for m in re.finditer(
+            r"\$\s*([\d,]+(?:\.\d+)?)[^$\n]{0,40}"
+            r"(reward|bounty|prize|payout)", str(text or ""),
+            flags=re.IGNORECASE):
+        amount = _parse_money(m.group(1))
+        if 0 < amount <= 100_000_000:
+            best = max(best, amount)
+    return best
+
+
+async def _enrich_from_detail(session, raw: dict) -> dict:
+    """Fetch a program's own detail/policy page and extract
+    repo/scope/payout from it (Bugcrowd brief, BountiesAlert program
+    page, disclose policy page, Code4rena/Sherlock detail).
+
+    Fail-closed: any fetch failure leaves the raw listing unchanged.
+    Only facts on the program's own page are adopted.
+    """
+    url = raw.get("platform_url") or ""
+    if not url.startswith(("http://", "https://")) or raw.get("repo_url"):
+        return raw
+    html = await _get_text(session, url)
+    if not html:
+        return raw
+    text = _html_to_text(html)
+    repo = _pick_github_repo(_extract_github_repos(html),
+                             raw.get("program_name", ""))
+    if repo:
+        raw["repo_url"] = repo
+        raw["repo_source"] = "detail_page"
+    elif not raw.get("github_org_url"):
+        orgs = _extract_github_orgs(html)
+        if orgs:
+            raw["github_org_url"] = orgs[0]
+    scope = list(raw.get("scope") or [])
+    for label in _extract_scope_from_text(text):
+        if label not in scope:
+            scope.append(label)
+    raw["scope"] = scope[:50]
+    raw["has_scope"] = bool(scope)
+    if any(_extract_addresses(label) for label in scope):
+        raw["has_onchain_target"] = True
+    if not raw.get("reward_info"):
+        payout = _extract_payout_from_text(text)
+        if payout:
+            raw["reward_info"] = payout
+    return raw
+
+
+async def _enrich_many(session, raws, limit=DETAIL_ENRICH_LIMIT):
+    """Detail-enrich up to `limit` repo-less listings, bounded parallel."""
+    candidates = [r for r in raws if not r.get("repo_url")][:limit]
+    if not candidates:
+        return raws
+    semaphore = asyncio.Semaphore(8)
+
+    async def enrich(raw):
+        async with semaphore:
+            try:
+                await _enrich_from_detail(session, raw)
+            except Exception as e:
+                _log(f"detail enrichment failed for "
+                     f"{raw.get('bounty_id')}: {type(e).__name__}: {e}")
+
+    await asyncio.gather(*(enrich(r) for r in candidates))
+    found = sum(1 for r in candidates if r.get("repo_url"))
+    _log(f"detail enrichment: {found}/{len(candidates)} listings "
+         f"gained a repo from their program page")
+    return raws
+
+
+async def _resolve_org_repos(session, raws, limit=ORG_RESOLUTION_LIMIT):
+    """Resolve org-only githubUrls via the GitHub API.
+
+    Lists each org's public repos (cached per scan) and adopts only
+    a unique match against the program's in-scope asset names
+    (core.target_intake.match_org_repo). Unmatched/ambiguous/API
+    failure stays repo-less with repo_resolution=org_unmatched —
+    a repo is never fabricated from the program name.
+    """
+    candidates = [r for r in raws
+                  if not r.get("repo_url") and r.get("github_org_url")]
+    candidates.sort(key=lambda r: -(r.get("reward_info") or 0))
+    cache = {}
+    for raw in candidates[:limit]:
+        org_url = raw["github_org_url"]
+        org = org_url.rsplit("/", 1)[-1]
+        if org not in cache:
+            repos = None
+            headers = {"Accept": "application/vnd.github+json"}
+            token = os.environ.get("GITHUB_TOKEN", "").strip()
+            if token:
+                headers["Authorization"] = f"Bearer {token}"
+            for endpoint in (
+                    f"https://api.github.com/orgs/{org}/repos"
+                    f"?per_page=100&type=public",
+                    f"https://api.github.com/users/{org}/repos"
+                    f"?per_page=100&type=public"):
+                try:
+                    async with session.get(
+                            endpoint, headers=headers,
+                            timeout=aiohttp.ClientTimeout(
+                                total=REQUEST_TIMEOUT)) as resp:
+                        if resp.status == 200:
+                            data = await resp.json(content_type=None)
+                            if isinstance(data, list) and data:
+                                repos = data
+                                break
+                except Exception as e:
+                    _log(f"github org list {org} failed "
+                         f"({type(e).__name__}: {e})")
+            cache[org] = repos
+        repos = cache[org]
+        if repos is None:
+            raw["repo_resolution"] = "org_unmatched"
+            continue
+        repo_url, reason = match_org_repo(
+            repos, raw.get("asset_names") or [],
+            raw.get("program_name", ""))
+        _log(f"org resolution {raw.get('bounty_id')}: {reason}")
+        if repo_url:
+            raw["repo_url"] = repo_url
+            raw["repo_source"] = "github_org_match"
+            raw["repo_resolution"] = "org_matched"
+        else:
+            raw["repo_resolution"] = "org_unmatched"
+    return raws
+
+
 async def _get_json(session: aiohttp.ClientSession, url: str):
     """GET + parse JSON. Returns parsed object or None on ANY failure (fail closed)."""
     try:
@@ -239,27 +651,33 @@ def _iter_sources():
             )
 
 
+
 def _raw(program_name, platform_url, reward, vulnerability_type, repo_url,
-          tier_name, bounty_id, has_scope=False, has_onchain_target=False):
+          tier_name, bounty_id, has_scope=False, has_onchain_target=False,
+          scope=None, github_org_url="", asset_names=None,
+          repo_source="", repo_resolution=""):
     """One raw program dict, in the shape normalize_bounty() expects.
 
-    `has_scope` / `has_onchain_target` are measured facts from the
-    listing itself (fix #11, item 12): the source published in-scope
-    assets, / a real on-chain target address or program ID. Only the
-    Immunefi fetcher sets them today; every other source leaves them
-    False rather than guessing.
+    Carries every measured fact the source published: repo (or org
+    link awaiting resolution), scope labels, asset names (for org
+    matching), on-chain signal, payout. Nothing is guessed: absent
+    facts stay empty/0 and normalize renders payout unknown as None.
     """
     return {
         "program_name": program_name,
         "platform_url": platform_url,
+        "program_url": platform_url,
         "reward_info": float(reward or 0.0),
-        # Program tier only (fix #10): no finding exists yet, so there
-        # is no finding-level severity to carry here.
         "program_severity": _severity_for_reward(float(reward or 0.0)),
         "vulnerability_type": vulnerability_type,
         "repo_url": repo_url or "",
+        "github_org_url": github_org_url or "",
+        "repo_source": repo_source or ("listing" if repo_url else ""),
+        "repo_resolution": repo_resolution or "",
+        "scope": list(scope or []),
+        "asset_names": list(asset_names or []),
         "tier_name": tier_name,
-        "has_scope": bool(has_scope),
+        "has_scope": bool(has_scope or scope),
         "has_onchain_target": bool(has_onchain_target),
         "bounty_id": bounty_id,
     }
@@ -278,12 +696,23 @@ async def _skip_source(session, api_url, tier_name, reason, platform_key):
 # Tier 1 — disclose.io (public program list JSON)
 # ---------------------------------------------------------------------------
 
+
 async def _fetch_disclose(session, api_url, tier_name, reason, platform_key):
+    """disclose.io: extract repo/org/scope/payout from each listing's
+    own fields, then detail-enrich a rotating slice of policy pages.
+
+    The list itself carries no amounts and usually no repo, so most
+    disclose programs are discovery-only. Programs whose policy/
+    contact URLs already name a GitHub repo are attemptable at once.
+    The detail slice rotates by day-of-year over the eligible list
+    (the list is alphabetical; a fixed head slice would only ever
+    enrich A-names), bounded to DETAIL_ENRICH_LIMIT policy pages.
+    """
     data = await _get_json(session, api_url)
     if not isinstance(data, list):
         _log("disclose.io: unexpected payload (not a list); returning []")
         return []
-    programs = []
+    eligible = []
     for item in data:
         if not isinstance(item, dict):
             continue
@@ -295,18 +724,46 @@ async def _fetch_disclose(session, api_url, tier_name, reason, platform_key):
         name = item.get("program_name") or item.get("program") or ""
         if not name:
             continue
-        programs.append(_raw(
+        repo_url = _extract_repo_from_obj(item, name)
+        scope = _extract_scope_from_obj(item)
+        eligible.append(_raw(
             program_name=name,
-            platform_url=item.get("policy_url") or "",
-            reward=0.0,  # disclose.io list carries no reward amounts
+            platform_url=item.get("policy_url") or item.get("contact_url") or "",
+            reward=_extract_payout_from_obj(item),
             vulnerability_type="unknown",
-            repo_url="",
+            repo_url=repo_url,
             tier_name=tier_name,
             bounty_id=f"disclose:{_slugify(name)}",
+            has_scope=bool(scope),
+            has_onchain_target=any(
+                _extract_addresses(label) for label in scope),
+            scope=scope,
+            github_org_url="" if repo_url else _extract_org_from_obj(item),
         ))
-        if len(programs) >= MAX_RAW_PER_SOURCE:
-            break
-    _log(f"disclose.io: {len(programs)} open programs (of {len(data)} listed)")
+    if not eligible:
+        _log("disclose.io: 0 eligible programs")
+        return []
+    day = datetime.now(timezone.utc).timetuple().tm_yday
+    start = (day * DETAIL_ENRICH_LIMIT) % len(eligible)
+    slice_ = [eligible[(start + i) % len(eligible)]
+              for i in range(min(DETAIL_ENRICH_LIMIT, len(eligible)))]
+    await _enrich_many(session, slice_)
+    await _resolve_org_repos(session, slice_)
+    # Return repo-bearing programs (attemptable) plus the enriched
+    # slice (discovery record of what was checked); the remaining
+    # thin listings would only crowd the pool without a source.
+    seen, programs = set(), []
+    for raw in eligible:
+        if raw.get("repo_url") and raw["bounty_id"] not in seen:
+            seen.add(raw["bounty_id"])
+            programs.append(raw)
+    for raw in slice_:
+        if raw["bounty_id"] not in seen:
+            seen.add(raw["bounty_id"])
+            programs.append(raw)
+    _log(f"disclose.io: {len(eligible)} eligible, "
+         f"{sum(1 for r in programs if r.get('repo_url'))} with repo, "
+         f"returning {len(programs)}")
     return programs
 
 
@@ -324,16 +781,13 @@ _BA_CARD_RE = re.compile(
 )
 
 
+
 async def _fetch_bountiesalert(session, api_url, tier_name, reason, platform_key):
     programs = []
     for page in range(1, MAX_PAGES_PER_SOURCE + 1):
         html = await _get_text(session, f"{api_url}?page={page}")
         if html is None:
             break
-        # Split into one chunk per program card FIRST: the field regexes
-        # use .*? across tags, so on the whole page a card missing a
-        # reward span would bleed into the next card and pair Program A's
-        # slug with Program B's payout. Inside one chunk they cannot.
         found = 0
         for card in re.split(r'(?=<a href="/program/)', html):
             m = _BA_CARD_RE.search(card)
@@ -342,27 +796,42 @@ async def _fetch_bountiesalert(session, api_url, tier_name, reason, platform_key
             found += 1
             if m.group("status").strip().lower() != "active":
                 continue
+            name = m.group("name").strip()
+            repo_url = _pick_github_repo(_extract_github_repos(card), name)
+            scope = _extract_scope_from_text(_html_to_text(card))
             programs.append(_raw(
-                program_name=m.group("name").strip(),
+                program_name=name,
                 platform_url=f"https://bountiesalert.com/program/{m.group('slug')}",
                 reward=_parse_money(m.group("max")),
                 vulnerability_type="unknown",
-                repo_url="",
+                repo_url=repo_url,
                 tier_name=tier_name,
                 bounty_id=f"bountiesalert:{m.group('slug')}",
+                has_scope=bool(scope),
+                has_onchain_target=any(
+                    _extract_addresses(label) for label in scope),
+                scope=scope,
+                github_org_url="" if repo_url else (
+                    (_extract_github_orgs(card) or [""])[0]),
             ))
         if not found:
             _log(f"bountiesalert: page {page} yielded no program cards; stopping")
             break
         if len(programs) >= MAX_RAW_PER_SOURCE:
             break
-    _log(f"bountiesalert: {len(programs)} active programs")
+    # Detail pages carry scope/repo for the top-payout listings.
+    by_reward = sorted(programs, key=lambda r: -(r.get("reward_info") or 0))
+    await _enrich_many(session, by_reward)
+    await _resolve_org_repos(session, programs)
+    _log(f"bountiesalert: {len(programs)} active programs, "
+         f"{sum(1 for r in programs if r.get('repo_url'))} with repo")
     return programs
 
 
 # ---------------------------------------------------------------------------
 # Tier 2 — Bugcrowd (public JSON engagement listings, paginated)
 # ---------------------------------------------------------------------------
+
 
 async def _fetch_bugcrowd(session, api_url, tier_name, reason, platform_key):
     programs = []
@@ -375,35 +844,50 @@ async def _fetch_bugcrowd(session, api_url, tier_name, reason, platform_key):
         if not isinstance(engagements, list) or not engagements:
             break
         for item in engagements:
+            if not isinstance(item, dict):
+                continue
             if str(item.get("accessStatus", "")).lower() != "open":
                 continue
             ends_at = _parse_iso_datetime(item.get("endsAt"))
             if ends_at is not None and ends_at < now:
                 continue
-            # briefUrl is often a relative path ("/engagements/foo");
-            # urljoin makes it absolute (absolute URLs pass through).
             brief = urljoin("https://bugcrowd.com", item.get("briefUrl") or "")
             slug = brief.rstrip("/").split("/")[-1] if brief else _slugify(item.get("name", ""))
+            name = item.get("name") or slug
             reward = item.get("rewardSummary") or {}
-            max_reward = _parse_money(reward.get("maxReward"))
+            max_reward = _parse_money(reward.get("maxReward")) \
+                or _extract_payout_from_obj(item)
+            repo_url = _extract_repo_from_obj(item, name)
+            scope = _extract_scope_from_obj(item)
             programs.append(_raw(
-                program_name=item.get("name") or slug,
+                program_name=name,
                 platform_url=brief,
                 reward=max_reward,
                 vulnerability_type="unknown",
-                repo_url="",
+                repo_url=repo_url,
                 tier_name=tier_name,
                 bounty_id=f"bugcrowd:{slug}",
+                has_scope=bool(scope),
+                has_onchain_target=any(
+                    _extract_addresses(label) for label in scope),
+                scope=scope,
+                github_org_url="" if repo_url else _extract_org_from_obj(item),
             ))
         if len(programs) >= MAX_RAW_PER_SOURCE:
             break
-    _log(f"bugcrowd: {len(programs)} open engagements")
+    # Brief pages carry targets/scope and sometimes the repo.
+    by_reward = sorted(programs, key=lambda r: -(r.get("reward_info") or 0))
+    await _enrich_many(session, by_reward)
+    await _resolve_org_repos(session, programs)
+    _log(f"bugcrowd: {len(programs)} open engagements, "
+         f"{sum(1 for r in programs if r.get('repo_url'))} with repo")
     return programs
 
 
 # ---------------------------------------------------------------------------
 # Tier 4 — Immunefi (public bounties API)
 # ---------------------------------------------------------------------------
+
 
 async def _fetch_immunefi(session, api_url, tier_name, reason, platform_key):
     data = await _get_json(session, api_url)
@@ -421,15 +905,27 @@ async def _fetch_immunefi(session, api_url, tier_name, reason, platform_key):
         if end is not None and end < now:
             continue
         slug = item.get("slug") or _slugify(item.get("project", ""))
+        name = item.get("project") or slug
         has_onchain_target = False
+        scope, asset_names = [], []
         for asset in item.get("assets") or []:
-            if isinstance(asset, dict) and (asset.get("type") == "smart_contract"
-                                            or _extract_addresses(asset.get("url") or "")):
+            if not isinstance(asset, dict):
+                continue
+            if asset.get("type") == "smart_contract" \
+                    or _extract_addresses(asset.get("url") or ""):
                 has_onchain_target = True
-                break
+            description = str(asset.get("description") or "").strip()
+            if description and description not in asset_names:
+                asset_names.append(description)
+            label = _scope_label(asset)
+            if label and label not in scope:
+                scope.append(label)
         repo_url = ""
+        github_org_url = ""
         if item.get("githubUrl"):
             repo_url = _github_repo_url(item["githubUrl"])
+            if not repo_url:
+                github_org_url = _github_org_url(item["githubUrl"])
         if not repo_url:
             for asset in item.get("assets") or []:
                 if not isinstance(asset, dict):
@@ -439,20 +935,40 @@ async def _fetch_immunefi(session, api_url, tier_name, reason, platform_key):
                     repo_url = _github_repo_url(candidate)
                     if repo_url:
                         break
+                    github_org_url = github_org_url or _github_org_url(candidate)
+        if not repo_url:
+            # Repo links in the program's own overview/rules text.
+            overview = " ".join(str(item.get(k) or "") for k in (
+                "programOverview", "description", "outOfScopeAndRules",
+                "rewardsBody"))
+            repo_url = _pick_github_repo(
+                _extract_github_repos(overview), name)
+            if repo_url:
+                github_org_url = ""
         programs.append(_raw(
-            program_name=item.get("project") or slug,
+            program_name=name,
             platform_url=f"https://immunefi.com/bug-bounty/{slug}/",
-            reward=_parse_money(item.get("maxBounty")),
+            reward=_parse_money(item.get("maxBounty"))
+                   or _extract_payout_from_obj(item),
             vulnerability_type="smart_contract_audit",
             repo_url=repo_url,
             tier_name=tier_name,
             bounty_id=f"immunefi:{slug}",
-            has_scope=bool(item.get("assets")),
+            has_scope=bool(scope),
             has_onchain_target=has_onchain_target,
+            scope=scope,
+            github_org_url=github_org_url,
+            asset_names=asset_names,
+            repo_source="immunefi_githubUrl" if repo_url else "",
         ))
         if len(programs) >= MAX_RAW_PER_SOURCE:
             break
-    _log(f"immunefi: {len(programs)} open programs (of {len(data)} listed)")
+    # Org-only githubUrls: resolve via GitHub API matching in-scope
+    # asset names (bounded, top payout first). Unmatched stays
+    # discovery-only — no attempt slot, no template probe.
+    await _resolve_org_repos(session, programs)
+    _log(f"immunefi: {len(programs)} open programs (of {len(data)} listed), "
+         f"{sum(1 for r in programs if r.get('repo_url'))} with repo")
     return programs
 
 
@@ -470,45 +986,57 @@ _C4_TILE_RE = re.compile(
 _C4_REPO_RE = re.compile(r"https://github\.com/code-423n4/([A-Za-z0-9_.\-]+)")
 
 
+
 async def _fetch_code4rena(session, api_url, tier_name, reason, platform_key):
     html = await _get_text(session, api_url)
     if html is None:
         return []
     programs = []
-    # Split into one chunk per audit tile FIRST (see bountiesalert): the
-    # tile regex uses .*? across tags, so on the whole page a tile
-    # missing a USDC prize would bleed into the next tile.
     for tile in re.split(r'(?=<a class="audit-tile__link")', html):
         m = _C4_TILE_RE.search(tile)
         if not m:
             continue
-        # "live" only: upcoming contests usually have no public repo yet.
         status = m.group("status").strip().lower()
         if status != "live":
             continue
         slug = m.group("slug")
+        name = m.group("name").strip()
         repo_url = ""
+        scope = []
+        payout = _parse_money(m.group("prize"))
         detail = await _get_text(session, f"https://code4rena.com/audits/{slug}")
         if detail:
             repo_m = _C4_REPO_RE.search(detail)
             if repo_m:
                 repo_url = f"https://github.com/code-423n4/{repo_m.group(1)}"
+            else:
+                repo_url = _pick_github_repo(
+                    _extract_github_repos(detail), name)
+            text = _html_to_text(detail)
+            scope = _extract_scope_from_text(text)
+            if not payout:
+                payout = _extract_payout_from_text(text)
         programs.append(_raw(
-            program_name=m.group("name").strip(),
+            program_name=name,
             platform_url=f"https://code4rena.com/audits/{slug}",
-            reward=_parse_money(m.group("prize")),
+            reward=payout,
             vulnerability_type="smart_contract_audit",
             repo_url=repo_url,
             tier_name=tier_name,
             bounty_id=f"code4rena:{slug}",
+            has_scope=bool(scope) or bool(repo_url),
+            scope=scope or ([f"contest repo: {repo_url}"] if repo_url else []),
+            repo_source="code4rena_detail" if repo_url else "",
         ))
-    _log(f"code4rena: {len(programs)} live contests")
+    _log(f"code4rena: {len(programs)} live contests, "
+         f"{sum(1 for r in programs if r.get('repo_url'))} with repo")
     return programs
 
 
 # ---------------------------------------------------------------------------
 # Tier 4 — Sherlock (public contest API, paginated; detail for repo)
 # ---------------------------------------------------------------------------
+
 
 async def _fetch_sherlock(session, api_url, tier_name, reason, platform_key):
     programs = []
@@ -522,6 +1050,8 @@ async def _fetch_sherlock(session, api_url, tier_name, reason, platform_key):
         if not isinstance(items, list) or not items:
             break
         for item in items:
+            if not isinstance(item, dict):
+                continue
             status = str(item.get("status", "")).upper()
             seen_statuses[status] = seen_statuses.get(status, 0) + 1
             if status not in _SHERLOCK_OPEN_STATUSES:
@@ -532,25 +1062,48 @@ async def _fetch_sherlock(session, api_url, tier_name, reason, platform_key):
                     continue
             contest_id = item.get("id")
             slug = str(contest_id) if contest_id is not None else _slugify(item.get("title", ""))
-            repo_url = ""
+            name = item.get("title") or slug
+            detail = {}
             if contest_id is not None:
-                detail = await _get_json(session, f"{api_url}/{contest_id}")
-                if isinstance(detail, dict):
-                    repo_name = detail.get("template_repo_name")
-                    if repo_name:
-                        repo_url = f"https://github.com/{repo_name}"
+                fetched = await _get_json(session, f"{api_url}/{contest_id}")
+                if isinstance(fetched, dict):
+                    detail = fetched
+            repo_url = ""
+            repo_name = detail.get("template_repo_name") or ""
+            if repo_name and "/" in str(repo_name):
+                repo_url = _github_repo_url(
+                    f"https://github.com/{repo_name}")
+            if not repo_url:
+                repo_url = _extract_repo_from_obj(detail, name) \
+                    or _extract_repo_from_obj(item, name)
+            scope = _extract_scope_from_obj(detail) \
+                or _extract_scope_from_obj(item)
+            payout = (_parse_money(item.get("rewards")
+                                   or item.get("prize_pool"))
+                      or _extract_payout_from_obj(detail)
+                      or _extract_payout_from_obj(item))
             programs.append(_raw(
-                program_name=item.get("title") or slug,
+                program_name=name,
                 platform_url=f"https://audits.sherlock.xyz/contests/{contest_id}",
-                reward=_parse_money(item.get("rewards") or item.get("prize_pool")),
+                reward=payout,
                 vulnerability_type="smart_contract_audit",
                 repo_url=repo_url,
                 tier_name=tier_name,
                 bounty_id=f"sherlock:{slug}",
+                has_scope=bool(scope) or bool(repo_url),
+                scope=scope or ([f"contest repo: {repo_url}"]
+                                if repo_url else []),
+                github_org_url="" if repo_url else (
+                    _extract_org_from_obj(detail)
+                    or _extract_org_from_obj(item)),
+                repo_source="sherlock_detail" if repo_url else "",
             ))
         if not data.get("has_next"):
             break
-    _log(f"sherlock: {len(programs)} open contests (statuses seen: {seen_statuses})")
+    await _resolve_org_repos(session, programs)
+    _log(f"sherlock: {len(programs)} open contests "
+         f"(statuses seen: {seen_statuses}), "
+         f"{sum(1 for r in programs if r.get('repo_url'))} with repo")
     return programs
 
 
@@ -598,14 +1151,18 @@ async def _fetch_one_source(session, platform_key, api_url, tier_name, skip_reas
         return []
 
 
+
 def normalize_bounty(raw, platform_key, url):
-    """Convert one raw program dict into the normalized bounty the runner expects."""
+    """Convert one raw program dict into the normalized bounty.
+
+    Solvability-first: carries repo/org/scope/asset names, a
+    solvability score, and an explicit attemptable verdict + reason.
+    An unpublished payout is None with a reason — never 0, which
+    would read as a real $0 maximum.
+    """
     program_name = raw.get("program_name") or raw.get("name") or "Unknown Program"
-    platform_url = raw.get("platform_url") or url or ""
+    platform_url = raw.get("platform_url") or raw.get("program_url") or url or ""
     reward_value = _parse_money(raw.get("reward_info"))
-    # Program tier only, from the published max (fix #10). `severity`
-    # stays UNKNOWN: a finding-level severity is assessed later, from
-    # grounded evidence + trial results (core/finding_severity.py).
     program_severity = (
         raw.get("program_severity") or _severity_for_reward(reward_value)
     ).upper()
@@ -613,19 +1170,15 @@ def normalize_bounty(raw, platform_key, url):
     bounty_id = raw.get("bounty_id") or f"{platform_key}:{_slugify(program_name)}"
     title = f"{program_name} Bug Bounty Program"
     now = datetime.now(timezone.utc)
-    # Measured detail completeness (fix #11, item 12): repo, scope,
-    # real on-chain target, payout — each observed from the listing.
-    has_repo = bool(raw.get("repo_url"))
-    has_scope = bool(raw.get("has_scope"))
+    repo_url = _github_repo_url(raw.get("repo_url") or "")
+    scope = list(raw.get("scope") or [])
+    has_repo = bool(repo_url)
+    has_scope = bool(raw.get("has_scope") or scope)
     has_onchain_target = bool(raw.get("has_onchain_target"))
     has_payout = reward_value > 0
     completeness = detail_completeness(has_repo, has_scope,
                                        has_onchain_target, has_payout)
-    priority = compute_priority_score(reward_value, program_severity, completeness)
-    return {
-        # Short hash of the program identity, not a truncated slug:
-        # same-prefix names (uniswap-v3 / uniswap-v4) collided in the
-        # same minute under _slugify(name)[:8].
+    bounty = {
         "review_id": f"REV-{platform_key.upper()}-{now.strftime('%Y%m%d%H%M')}-{hashlib.sha256(f'{platform_key}|{program_name}|{platform_url}'.encode()).hexdigest()[:8]}",
         "bounty_id": bounty_id,
         "title": title,
@@ -633,28 +1186,30 @@ def normalize_bounty(raw, platform_key, url):
         "platform": platform_key,
         "bounty_platform": platform_key,
         "platform_url": platform_url,
+        "program_url": platform_url,
         "bounty_url": platform_url,
         "source_tier": tier_name,
-        # B-LOW-6 (fix #11): the type is "unknown" until intake /
-        # source analysis sets it from the program — never hardcoded
-        # by source. A web listing is not a smart-contract audit.
         "bounty_type": raw.get("vulnerability_type") or "unknown",
         "vulnerability_type": raw.get("vulnerability_type") or "unknown",
-        "repo_url": raw.get("repo_url", "") or "",
+        "repo_url": repo_url,
+        "github_org_url": raw.get("github_org_url") or "",
+        "repo_source": raw.get("repo_source") or "",
+        "repo_resolution": raw.get("repo_resolution") or "",
+        "scope": scope,
+        "asset_names": list(raw.get("asset_names") or []),
         "commit_hash": "",
-        # The program's published maximum bounty (fix #10). This is a
-        # program ceiling, NOT a finding estimate: `estimated_payout`
-        # is None until a finding-level estimate exists (none does —
-        # no pipeline step quantifies what a finding is worth).
-        # (Fix #11, B-LOW-8: the old `bounty_size_usd` compat alias
-        # for this same value is deleted; readers use
-        # `program_max_payout_usd` only.)
-        "program_max_payout_usd": reward_value,
+        # Program ceiling under its honest name; None + reason when
+        # the source publishes no amount. estimated_payout (finding
+        # level) is always None here — no finding exists yet.
+        "program_max_payout_usd": reward_value if has_payout else None,
+        "program_max_payout_unknown_reason": (
+            "" if has_payout else
+            "source listing/detail page publishes no payout amount"),
         "estimated_payout": None,
+        "estimated_payout_reason": (
+            "no finding established; no finding-level estimate exists"),
         "program_severity": program_severity,
         "severity": "UNKNOWN",
-        # Measured detail signals (fix #11, item 12) — see
-        # detail_completeness() / is_attemptable().
         "has_repo": has_repo,
         "has_scope": has_scope,
         "has_onchain_target": has_onchain_target,
@@ -662,8 +1217,46 @@ def normalize_bounty(raw, platform_key, url):
         "detail_completeness": completeness,
         "discovered_at": now.isoformat(),
         "state": "DISCOVERED",
-        "priority_score": priority,
     }
+    bounty["solvability_score"] = solvability_score(bounty)
+    bounty["priority_score"] = compute_priority_score(
+        reward_value, program_severity, completeness,
+        solvability=bounty["solvability_score"])
+    bounty["attemptable"] = is_attemptable(bounty)
+    bounty["attemptable_reason"] = attemptable_reason(bounty)
+    bounty["discovery_only"] = not bounty["attemptable"]
+    return bounty
+
+
+def order_attemptable_pool(bounties, limit=MAX_SCAN_RESULTS):
+    """Attemptable first, with bounded platform diversity.
+
+    Among attemptable bounties (repo/source resolved), every 4th
+    slot is reserved for the best remaining non-Immunefi attemptable
+    bounty when one exists — up to ~25% of attempt order — so the
+    pipeline is not Immunefi-only when other sources yield solvable
+    programs. Unfilled reserved slots fall back to global ranking;
+    when only Immunefi is attemptable, it fills every slot.
+    Discovery-only listings follow, never ahead of an attemptable.
+    """
+    attemptable = sorted(
+        (b for b in bounties if is_attemptable(b)),
+        key=lambda b: b.get("priority_score", 0), reverse=True)
+    discovery = sorted(
+        (b for b in bounties if not is_attemptable(b)),
+        key=lambda b: b.get("priority_score", 0), reverse=True)
+    ordered, remaining = [], list(attemptable)
+    while remaining:
+        slot = len(ordered) + 1
+        pick = remaining[0]
+        if slot % 4 == 0:
+            non_immunefi = [b for b in remaining
+                            if b.get("platform") != "immunefi"]
+            if non_immunefi:
+                pick = non_immunefi[0]
+        ordered.append(pick)
+        remaining.remove(pick)
+    return (ordered + discovery)[:limit]
 
 
 async def scrape_platform(platform_key, url):
@@ -687,14 +1280,15 @@ async def scrape_platform(platform_key, url):
 
 
 async def scrape_master_sources():
-    """Fetch every master source, normalize, dedupe, return the global
-    top-MAX_SCAN_RESULTS by priority_score (fix #11, B-HIGH-1).
+    """Fetch every master source, normalize, dedupe, order
+    solvability-first with bounded diversity among attemptable.
 
-    The old per-platform round-robin quota is DELETED: it guaranteed
-    ~3 slots to each live source regardless of merit, forcing cycles
-    onto thin listings with no repo/scope/payout while fully-detailed
-    programs sat below the cut. Selection is now the global top-N by
-    the completeness ranking — all results may come from one platform.
+    Attemptable = resolvable repo/source (see is_attemptable);
+    address-only/thin listings are discovery-only and never ahead
+    of an attemptable bounty. Among attemptable, every 4th slot is
+    reserved for non-Immunefi when available (order_attemptable_pool)
+    — diversity over solvable programs, not the old quota over thin
+    listings that forced cycles onto programs with nothing to audit.
     """
     async with aiohttp.ClientSession(headers={"User-Agent": USER_AGENT},
                             trust_env=True) as session:  # trust_env: honor env proxy vars on proxied runtimes
@@ -725,11 +1319,13 @@ async def scrape_master_sources():
         seen.add(dedupe_key)
         normalized.append(bounty)
 
-    normalized.sort(key=lambda b: b["priority_score"], reverse=True)
-    top = normalized[:MAX_SCAN_RESULTS]
+    top = order_attemptable_pool(normalized, MAX_SCAN_RESULTS)
+    attemptable = [b for b in top if b.get("attemptable")]
     _log(
-        f"scrape_master_sources: {len(normalized)} unique open bounties; "
-        f"returning top {len(top)} {dict(Counter(b['platform'] for b in top))}"
+        f"scrape_master_sources: {len(normalized)} unique open bounties, "
+        f"{len(attemptable)} attemptable (repo/source resolved) "
+        f"{dict(Counter(b['platform'] for b in attemptable))}; "
+        f"returning {len(top)} {dict(Counter(b['platform'] for b in top))}"
     )
     return top
 
@@ -759,8 +1355,7 @@ async def run(comms=None, context=None):
                     continue
                 seen.add(b["bounty_id"])
                 deduped.append(b)
-            deduped.sort(key=lambda b: b["priority_score"], reverse=True)
-            bounties = deduped[:MAX_SCAN_RESULTS]
+            bounties = order_attemptable_pool(deduped, MAX_SCAN_RESULTS)
         else:
             _log(f"unknown target_platform '{target}'; scanning all sources")
             bounties = await scrape_master_sources()

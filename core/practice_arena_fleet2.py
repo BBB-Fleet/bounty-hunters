@@ -227,7 +227,7 @@ async def review_and_file_practice_submission(
                     "repo_url": repo_url,
                     "severity": "AUDITED",
                     "vulnerability_type": category,
-                    "estimated_payout": 0.0,
+                    "estimated_payout": None,
                     "program_max_payout_usd": None,
                     "consensus_trials": 0,
                     "attempt_count": 1,

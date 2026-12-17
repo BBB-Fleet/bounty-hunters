@@ -1,3 +1,4 @@
+import hashlib
 import os
 import json
 import asyncio
@@ -135,7 +136,7 @@ class AgentComms:
                 repo_url TEXT,
                 severity TEXT DEFAULT 'UNKNOWN',
                 vulnerability_type TEXT,
-                estimated_payout DECIMAL(12,2) DEFAULT 0.00,
+                estimated_payout DECIMAL(12,2),
                 program_max_payout_usd DECIMAL(12,2),
                 consensus_trials INT DEFAULT 0,
                 attempt_count INT DEFAULT 0,
@@ -183,6 +184,12 @@ class AgentComms:
         await self._pg_execute("""
             ALTER TABLE bbb_bounty_master_ledger
             ADD COLUMN IF NOT EXISTS source_analysis JSONB;
+        """)
+        # No estimate is NULL, never 0.00 (a real $0 estimate and
+        # "none established" must not be indistinguishable).
+        await self._pg_execute("""
+            ALTER TABLE bbb_bounty_master_ledger
+            ALTER COLUMN estimated_payout DROP DEFAULT;
         """)
         await self._pg_execute("""
             CREATE TABLE IF NOT EXISTS bbb_daily_summaries (
@@ -260,11 +267,12 @@ class AgentComms:
 
         payload_meta = json.dumps(submission.get('submission_payload', submission))
         # Fix #10: `estimated_payout` is a FINDING-level estimate. The
-        # pipeline never produces one, so this is normally None -> 0.00
-        # in the numeric column, meaning "no estimate established" —
-        # never the program maximum. The program maximum travels in
-        # `program_max_payout_usd` and is stored in its own column.
-        payout_val = float(submission.get('estimated_payout') or 0.0)
+        # pipeline never produces one, so this is normally None and is
+        # stored as NULL with the reason in the payload — never 0.00,
+        # which is indistinguishable from a real $0 estimate, and
+        # never the program maximum (its own column).
+        _payout_raw = submission.get('estimated_payout')
+        payout_val = float(_payout_raw) if _payout_raw is not None else None
         # Fix #11, B-LOW-8: the old `bounty_size_usd` compat alias
         # is deleted; the program maximum is read from
         # `program_max_payout_usd` only.
@@ -459,7 +467,10 @@ class AgentComms:
         try:
             row = await self._pg_fetchrow(
                 "SELECT COALESCE(MAX(attempt_count), 0) AS n "
-                "FROM bbb_bounty_master_ledger WHERE bounty_id = $1",
+                "FROM bbb_bounty_master_ledger WHERE bounty_id = $1 "
+                # NA/no-source and repeat rows are auditable but do
+                # not burn one of the 5 tries.
+                "AND COALESCE(payload->>'does_not_count_toward_attempt_cap', '') <> 'true'",
                 bounty_id,
             )
             return int(row["n"]) if row is not None else 0
@@ -467,5 +478,67 @@ class AgentComms:
             print(f"[{self.agent_name}] ⚠️ get_attempt_count failed for "
                   f"{bounty_id}: {e}")
             return 0
+
+    async def get_prior_attempts(self, bounty_id: str, limit: int = 20) -> list:
+        """Prior attempts for a bounty, seeded from the ledger.
+
+        Returns [{attempt_count, outcome, reason, poc_hash,
+        target_function, vulnerability_class, repeat_of_try,
+        does_not_count_toward_attempt_cap, outcome_kind, repo_url,
+        source_fetch_status}] oldest first. poc_hash is the SHA-256
+        of the stored poc_code, so repeat detection works across
+        runs/processes — deterministic output identical to a prior
+        run's PoC is caught before trials re-run. The PoC text
+        itself is not returned (hash + reason are what fresh
+        attempts need; payloads stay lean).
+        """
+        if not bounty_id:
+            return []
+        try:
+            rows = await self._pg_fetch(
+                "SELECT attempt_count, status, poc_code, payload, "
+                "created_at FROM bbb_bounty_master_ledger "
+                "WHERE bounty_id = $1 "
+                "ORDER BY attempt_count ASC, created_at ASC, id ASC "
+                "LIMIT $2",
+                bounty_id, int(limit),
+            )
+        except Exception as e:
+            print(f"[{self.agent_name}] ⚠️ get_prior_attempts failed for "
+                  f"{bounty_id}: {e}")
+            return []
+        attempts = []
+        for row in rows or []:
+            payload = row["payload"]
+            if isinstance(payload, str):
+                try:
+                    payload = json.loads(payload)
+                except (json.JSONDecodeError, ValueError):
+                    payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            poc_code = row["poc_code"] or ""
+            specialist = payload.get("specialist") or {}
+            analysis = payload.get("source_analysis") or payload.get("analysis") or {}
+            attempts.append({
+                "attempt_count": int(row["attempt_count"] or 0),
+                "outcome": ("approved" if row["status"] == "PENDING_FLEET1_REVIEW"
+                            else "denied"),
+                "status": row["status"],
+                "reason": payload.get("denial_reason") or payload.get("gate_reason") or "",
+                "poc_hash": (hashlib.sha256(poc_code.encode("utf-8")).hexdigest()
+                             if poc_code.strip() else None),
+                "target_function": (
+                    specialist.get("target_function")
+                    or analysis.get("target_function") or ""),
+                "vulnerability_class": analysis.get("vulnerability_class") or "",
+                "repeat_of_try": payload.get("repeat_of_try"),
+                "does_not_count_toward_attempt_cap": bool(
+                    payload.get("does_not_count_toward_attempt_cap")),
+                "outcome_kind": payload.get("outcome_kind") or "",
+                "repo_url": payload.get("repo_url") or "",
+                "source_fetch_status": payload.get("source_fetch_status") or "",
+            })
+        return attempts
 
 BountyComms = AgentComms

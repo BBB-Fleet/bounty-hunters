@@ -179,6 +179,177 @@ def _repo_url_from_link(url: str) -> str:
     return f"https://github.com/{owner}/{repo}"
 
 
+
+# Generic words that carry no repo-identity signal when matching an
+# org's repos against in-scope asset names. Dropping them is what
+# stops "Origin Protocol" matching every repo with "protocol" in it.
+_ORG_MATCH_STOPWORDS = {
+    "protocol", "protocols", "network", "finance", "financial", "labs",
+    "lab", "contract", "contracts", "smart", "token", "tokens", "view",
+    "proxy", "implementation", "impl", "mainnet", "testnet", "the",
+    "and", "for", "app", "apps", "platform", "system", "core",
+    "vault", "pool", "market", "markets", "exchange", "bridge",
+    "staking", "governance", "dao", "foundation", "official",
+}
+
+
+def _github_org_from_link(url: str) -> str:
+    """'https://github.com/OriginProtocol' -> org URL, or ''.
+
+    Org-only links are NOT repos (see _repo_url_from_link); they are
+    kept separately so intake can list the org's repos and match one
+    against the program's in-scope assets instead of giving up.
+    """
+    if not url:
+        return ""
+    m = re.match(r"https?://github\.com/([^/\s#?]+)/?\s*$", url.strip())
+    if not m:
+        return ""
+    org = m.group(1)
+    if org.lower() in ("settings", "orgs", "marketplace", "features",
+                       "pricing", "about", "security", "sponsors",
+                       "topics", "collections", "explore"):
+        return ""
+    return f"https://github.com/{org}"
+
+
+def _name_tokens(text) -> set:
+    """Significant identity tokens of a program/asset/repo name.
+
+    Splits camelCase and separators, lowercases, drops stopwords and
+    1-char tokens. 'OriginDollar' -> {'origin', 'dollar'};
+    'origin-dollar-contracts' -> {'origin', 'dollar'}.
+    """
+    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", str(text or ""))
+    tokens = set()
+    for tok in re.split(r"[^A-Za-z0-9]+", text.lower()):
+        if len(tok) >= 2 and tok not in _ORG_MATCH_STOPWORDS:
+            tokens.add(tok)
+    return tokens
+
+
+def match_org_repo(repos, asset_names, program_name=""):
+    """Match an org's repo list against in-scope asset names.
+
+    Returns (repo_url, reason). Adoption bar is deliberately high —
+    never fabricate a repo:
+    - a repo matches an asset when every significant token of the
+      asset name appears in the repo name (exact identity, modulo
+      separators/stopwords), or the concatenated asset name equals
+      the concatenated repo name;
+    - program-name tokens alone never adopt a repo (every repo in
+      the org shares the program brand); they only break toward a
+      repo whose name is exactly the program name;
+    - archived repos are excluded; forks are deprioritised;
+    - the best match must be UNIQUE. A tie is ambiguous and adopts
+      nothing (repo_resolution=org_unmatched), however tempting.
+    """
+    candidates = []
+    for repo in repos or []:
+        if not isinstance(repo, dict):
+            continue
+        full = str(repo.get("full_name") or "").strip()
+        name = str(repo.get("name") or "").strip()
+        if not name and "/" in full:
+            name = full.split("/", 1)[1]
+        if not name or repo.get("archived"):
+            continue
+        html = str(repo.get("html_url") or "").strip()
+        if not html and full:
+            html = f"https://github.com/{full}"
+        if not _repo_url_from_link(html):
+            continue
+        candidates.append({
+            "name": name, "url": _repo_url_from_link(html),
+            "tokens": _name_tokens(name),
+            "concat": re.sub(r"[^a-z0-9]", "", name.lower()),
+            "fork": bool(repo.get("fork")),
+            "language": str(repo.get("language") or "").lower(),
+        })
+    if not candidates:
+        return "", "org_unmatched: org has no public non-archived repos listed"
+
+    asset_token_sets = []
+    for asset in asset_names or []:
+        toks = _name_tokens(asset)
+        if toks:
+            asset_token_sets.append((str(asset), toks,
+                                     re.sub(r"[^a-z0-9]", "",
+                                            str(asset).lower())))
+    program_tokens = _name_tokens(program_name)
+    program_concat = re.sub(r"[^a-z0-9]", "", str(program_name or "").lower())
+
+    scored = []
+    for cand in candidates:
+        score = 0
+        matched_assets = []
+        for asset, toks, concat in asset_token_sets:
+            if concat and concat == cand["concat"]:
+                score += 100
+                matched_assets.append(asset)
+            elif toks and toks.issubset(cand["tokens"]):
+                # All significant asset tokens in the repo name.
+                # Longer (more specific) assets score higher.
+                score += 40 + 10 * len(toks)
+                matched_assets.append(asset)
+        if program_concat and program_concat == cand["concat"]:
+            score += 60
+        elif program_tokens and program_tokens == cand["tokens"]:
+            score += 60
+        if score:
+            if cand["language"] in ("solidity", "rust", "vyper", "move",
+                                    "cairo"):
+                score += 5
+            if cand["fork"]:
+                score -= 25
+            scored.append((score, cand, matched_assets))
+    if not scored:
+        return "", ("org_unmatched: no org repo name matches any "
+                    "in-scope asset name")
+    scored.sort(key=lambda item: -item[0])
+    best_score, best, matched = scored[0]
+    if best_score < 50:
+        return "", (f"org_unmatched: best org repo match "
+                    f"{best['name']} scored {best_score} (< 50 bar)")
+    tied = [c for s, c, _ in scored if s == best_score]
+    if len(tied) > 1:
+        return "", ("org_unmatched: ambiguous org repo match — "
+                    + ", ".join(c["name"] for c in tied)
+                    + f" tie at score {best_score}; adopting none")
+    return best["url"], (
+        f"org repo matched in-scope asset(s) "
+        f"{', '.join(matched) or program_name} -> {best['url']} "
+        f"(score {best_score})")
+
+
+def resolve_github_org_repo(org_url, asset_names, program_name="",
+                            fetch_json=None):
+    """List an org/user's public repos via the GitHub API and match.
+
+    Returns (repo_url, reason); repo_url is '' unless match_org_repo
+    adopts a unique verified match. Any API failure is an honest
+    org_unmatched, never a guessed repo.
+    """
+    org_link = _github_org_from_link(org_url)
+    if not org_link:
+        return "", f"org_unmatched: not a GitHub org link: {org_url!r}"
+    org = org_link.rsplit("/", 1)[-1]
+    fetch = fetch_json or (lambda url: _http_get_json(url, _github_headers()))
+    repos = None
+    for endpoint in (f"https://api.github.com/orgs/{org}/repos"
+                     f"?per_page=100&type=public",
+                     f"https://api.github.com/users/{org}/repos"
+                     f"?per_page=100&type=public"):
+        data = fetch(endpoint)
+        if isinstance(data, list) and data:
+            repos = data
+            break
+    if repos is None:
+        return "", (f"org_unmatched: GitHub API could not list repos "
+                    f"for {org} (org and user endpoints failed/empty)")
+    return match_org_repo(repos, asset_names, program_name)
+
+
 def _chain_from_url(url: str) -> str:
     """Chain implied by an asset URL's explorer host, or ''."""
     return chain_registry.chain_from_url(url)
@@ -510,7 +681,20 @@ def resolve_target(bounty: dict) -> dict:
     platform = (bounty.get("platform") or bounty.get("bounty_platform") or "").lower()
     bounty_id = bounty.get("bounty_id") or ""
     repo_url = bounty.get("repo_url") or ""
-    repo_source = "scanner" if repo_url else ""
+    repo_source = bounty.get("repo_source") or ("scanner" if repo_url else "")
+    # Org-only githubUrl (e.g. Immunefi https://github.com/OriginProtocol):
+    # kept for GitHub-API repo matching against in-scope assets below,
+    # never treated as a repo itself.
+    github_org_url = bounty.get("github_org_url") or ""
+    repo_resolution = bounty.get("repo_resolution") or ""
+    asset_names = [str(a) for a in (bounty.get("asset_names") or []) if a]
+    scope_items = [str(s) for s in (bounty.get("scope") or []) if s]
+    if repo_url and not _parse_github_repo(repo_url)[0]:
+        org_link = _github_org_from_link(repo_url)
+        if org_link:
+            github_org_url = github_org_url or org_link
+            repo_url = ""
+            repo_source = ""
 
     contract_addresses: List[str] = []
     program_ids: List[str] = []
@@ -535,9 +719,12 @@ def resolve_target(bounty: dict) -> dict:
                     repo_url = f"https://github.com/{owner}/{repo}"
                     repo_source = "immunefi_githubUrl"
                 else:
+                    github_org_url = github_org_url or \
+                        _github_org_from_link(entry["githubUrl"])
                     notes.append(
-                        "Immunefi githubUrl is not a repo URL "
-                        f"(org link?): {entry['githubUrl']!r}"
+                        "Immunefi githubUrl is an org link, not a repo: "
+                        f"{entry['githubUrl']!r}; will list org repos and "
+                        "match against in-scope asset names"
                     )
             for asset in entry.get("assets") or []:
                 if not isinstance(asset, dict):
@@ -546,6 +733,13 @@ def resolve_target(bounty: dict) -> dict:
                 atype = str(asset.get("type") or "").strip()
                 if atype and atype not in asset_types:
                     asset_types.append(atype)
+                description = str(asset.get("description") or "").strip()
+                if description and description not in asset_names:
+                    asset_names.append(description)
+                scope_label = ": ".join(
+                    x for x in (atype, description, url) if x)
+                if scope_label and scope_label not in scope_items:
+                    scope_items.append(scope_label)
                 if asset.get("type") == "smart_contract":
                     # A github.com in-scope asset IS the program's repo
                     # (Sky's assets point at blob URLs in sky-ecosystem/dss).
@@ -594,6 +788,41 @@ def resolve_target(bounty: dict) -> dict:
             else:
                 notes.append(f"curated mapping repo no longer exists: {mapped}")
 
+    # --- Org repo resolution: list the org's repos via the GitHub
+    # API and adopt ONLY a unique match against in-scope asset names
+    # (match_org_repo). No match / ambiguous / API failure is an
+    # honest org_unmatched — a repo is never fabricated from the
+    # program name.
+    if not repo_url and github_org_url:
+        matched_url, match_reason = resolve_github_org_repo(
+            github_org_url, asset_names,
+            bounty.get("bounty_title") or bounty.get("title") or "")
+        notes.append(match_reason)
+        if matched_url:
+            repo_url = matched_url
+            repo_source = "github_org_match"
+            repo_resolution = "org_matched"
+        else:
+            repo_resolution = "org_unmatched"
+    elif repo_url and repo_source == "github_org_match":
+        repo_resolution = repo_resolution or "org_matched"
+
+    # Scope-published addresses (non-Immunefi detail extraction): an
+    # address the program itself lists in its scope is in-scope; an
+    # address merely found in fetched source still is not (below).
+    for item in scope_items:
+        chain_hint = _chain_from_url(item)
+        for addr in _extract_addresses(item):
+            if addr not in contract_addresses:
+                contract_addresses.append(addr)
+            if addr not in in_scope_addresses:
+                in_scope_addresses.append(addr)
+            if chain_hint and addr.lower() not in addr_chain:
+                addr_chain[addr.lower()] = chain_hint
+        for pid in _extract_solana_program_ids(item):
+            if pid not in program_ids:
+                program_ids.append(pid)
+
     # --- GitHub repo: actually fetched source code + HEAD commit ---
     if repo_url:
         source_files, repo_commit, fetch_info = _fetch_repo_source_files(repo_url, notes)
@@ -636,7 +865,9 @@ def resolve_target(bounty: dict) -> dict:
                     )
     else:
         fetch_info = {"status": "no_repo",
-                      "reason": "bounty carries no repo_url; no source fetched",
+                      "reason": ("no repo resolved"
+                                 + (f" ({repo_resolution})" if repo_resolution else "")
+                                 + "; no source fetched"),
                       "extensions": {}}
         notes.append(fetch_info["reason"])
 
@@ -728,6 +959,17 @@ def resolve_target(bounty: dict) -> dict:
         "program_ids": program_ids,
         "repo_url": repo_url,
         "repo_source": repo_source,
+        "github_org_url": github_org_url,
+        "repo_resolution": repo_resolution,
+        "asset_names": asset_names,
+        "scope": scope_items,
+        # Provenance of contract_address: it is the FIRST in-scope
+        # asset in program order, with no hypothesis attached, until
+        # source analysis chooses a target. Reports must label it so.
+        "target_address_provenance": (
+            "first in-scope asset (program order), no hypothesis attached"
+            if contract_addresses else
+            "solana program id from program scope" if program_ids else ""),
         "repo_commit": repo_commit,
         "source_files": source_files,
         "function_inventory": _function_inventory(source_files),
