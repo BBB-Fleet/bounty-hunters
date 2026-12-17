@@ -380,6 +380,34 @@ class ScannerExtraction(unittest.TestCase):
         self.assertTrue(raws[0]["scope"])
 
 
+class ScopeNormalization(unittest.TestCase):
+    def test_string_scope_never_char_split(self):
+        self.assertEqual(scanner.normalize_str_list("Flash loan; strict equality"),
+                         ["Flash loan", "strict equality"])
+        self.assertEqual(scanner.normalize_str_list("contracts/Vault.sol"),
+                         ["contracts/Vault.sol"])
+        from core.practice_arena_fleet2 import _str_list
+        joined = ", ".join(_str_list("Flash loan pool invariant; strict equality DoS"))
+        self.assertNotIn("F, l, a, s, h", joined)
+
+    def test_fields_preserved_scanner_to_runner(self):
+        raw = scanner._raw(
+            program_name="Origin Protocol",
+            platform_url="https://immunefi.com/bug-bounty/originprotocol/",
+            reward=1000000, vulnerability_type="smart_contract_audit",
+            repo_url="https://github.com/OriginProtocol/origin-dollar",
+            tier_name="Tier 4", bounty_id="immunefi:originprotocol",
+            has_scope=True, scope="smart_contract: " + ADDR)
+        normalized = scanner.normalize_bounty(raw, "immunefi", raw["platform_url"])
+        out = runner.normalize_scanner_output([normalized])[0]
+        self.assertEqual(out["platform_url"], raw["platform_url"])
+        self.assertEqual(out["program_url"], raw["platform_url"])
+        self.assertEqual(out["repo_url"], raw["repo_url"])
+        self.assertEqual(out["program_max_payout_usd"], 1000000)
+        self.assertEqual(out["scope"], ["smart_contract: " + ADDR])
+        self.assertTrue(out["attemptable"])
+
+
 class OrgMatch(unittest.TestCase):
     def test_program_name_alone_never_adopts(self):
         repos = [{"name": "originprotocol-website",

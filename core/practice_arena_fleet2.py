@@ -109,6 +109,17 @@ class Fleet2PracticePDF(FPDF):
         self.cell(0, 10, f"BBB Fleet 2 Review Record | Practice Audit - Not a Live Finding | Page {self.page_no()}", align="C")
 
 
+def _str_list(value) -> list:
+    """vulnerability_types may be a ';'-joined string in shared
+    config or a list in practice targets — normalize, never
+    iterate a string character by character."""
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [s.strip() for s in value.split(";") if s.strip()]
+    return [str(v) for v in value]
+
+
 async def review_and_file_practice_submission(
     agent_id: int,
     agent_name: str,
@@ -121,7 +132,7 @@ async def review_and_file_practice_submission(
     target_file = target_repo.get("target_file", "Main Scope / Contract Files")
     category = target_repo.get("category") or target_repo.get("bounty_type", "smart_contract_audit")
     target_id = target_repo.get("id") or target_repo.get("bounty_id", f"PRAC-{agent_id:02d}")
-    vuln_types = target_repo.get("vulnerability_types", [category])
+    vuln_types = _str_list(target_repo.get("vulnerability_types", [category]))
 
     print(f"\n[Fleet 2 Review Engine] 🎯 Evaluating Audit from Agent {agent_id} ({agent_name})...")
     print(f"[Fleet 2 Review Engine] Target: {repo_name} | Scope: {', '.join(vuln_types)}")
@@ -298,7 +309,7 @@ async def main():
     target = get_daily_practice_target()
     print("=" * 75)
     print(f"FLEET 2 PRACTICE ARENA -- TARGET FOR TODAY: {target.get('name', 'Target')}")
-    print(f"URL: {target.get('repo_url')} | Scope: {', '.join(target.get('vulnerability_types', []))}")
+    print(f"URL: {target.get('repo_url')} | Scope: {', '.join(_str_list(target.get('vulnerability_types', [])))}")
     print("=" * 75)
 
     # Standalone demo only. These are SAMPLE findings, not a real audit:

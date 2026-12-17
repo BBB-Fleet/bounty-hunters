@@ -109,6 +109,25 @@ def detail_completeness(has_repo: bool, has_scope: bool,
 
 
 
+def normalize_str_list(value) -> list:
+    """Scope/vuln-type fields as a list of strings.
+
+    A bare string is ONE item (split on ';' only) — never iterated
+    character by character (the practice Scope: F,l,a,s,h bug).
+    """
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [s.strip() for s in value.split(";") if s.strip()]
+    if isinstance(value, (list, tuple, set)):
+        out = []
+        for item in value:
+            out.extend(normalize_str_list(item) if isinstance(item, str)
+                       else [str(item)])
+        return [s for s in out if s]
+    return [str(value)]
+
+
 def solvability_score(bounty: dict) -> float:
     """How solvable a listing is, 0-100, from measured facts only.
 
@@ -517,7 +536,7 @@ async def _enrich_from_detail(session, raw: dict) -> dict:
         orgs = _extract_github_orgs(html)
         if orgs:
             raw["github_org_url"] = orgs[0]
-    scope = list(raw.get("scope") or [])
+    scope = normalize_str_list(raw.get("scope"))
     for label in _extract_scope_from_text(text):
         if label not in scope:
             scope.append(label)
@@ -674,7 +693,7 @@ def _raw(program_name, platform_url, reward, vulnerability_type, repo_url,
         "github_org_url": github_org_url or "",
         "repo_source": repo_source or ("listing" if repo_url else ""),
         "repo_resolution": repo_resolution or "",
-        "scope": list(scope or []),
+        "scope": normalize_str_list(scope),
         "asset_names": list(asset_names or []),
         "tier_name": tier_name,
         "has_scope": bool(has_scope or scope),
@@ -1171,7 +1190,7 @@ def normalize_bounty(raw, platform_key, url):
     title = f"{program_name} Bug Bounty Program"
     now = datetime.now(timezone.utc)
     repo_url = _github_repo_url(raw.get("repo_url") or "")
-    scope = list(raw.get("scope") or [])
+    scope = normalize_str_list(raw.get("scope"))
     has_repo = bool(repo_url)
     has_scope = bool(raw.get("has_scope") or scope)
     has_onchain_target = bool(raw.get("has_onchain_target"))

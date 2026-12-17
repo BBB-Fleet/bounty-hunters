@@ -48,7 +48,8 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
 # ─── Agent Imports (ALL 12 Agents) ──────────────────────────────────────
-from agents.b2_1_scanner import (attemptable_reason, is_attemptable,
+from agents.b2_1_scanner import (
+    normalize_str_list,attemptable_reason, is_attemptable,
                                  run as run_b2_scanner)  # Agent 1:  Scanner
 from agents.b2_2_accountant import run as run_b2_accountant, validate_evm_math  # Agent 2: Accountant
 from agents.b2_3_bridge import run as run_b2_bridge             # Agent 3:  Bridge Specialist
@@ -320,7 +321,7 @@ def normalize_scanner_output(scanner_result) -> list[dict]:
             "github_org_url": b.get("github_org_url") or "",
             "repo_source": b.get("repo_source") or "",
             "repo_resolution": b.get("repo_resolution") or "",
-            "scope": list(b.get("scope") or []),
+            "scope": normalize_str_list(b.get("scope")),
             "asset_names": list(b.get("asset_names") or []),
             "program_url": b.get("program_url") or b.get("platform_url") or "",
             "program_max_payout_unknown_reason":
