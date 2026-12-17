@@ -233,7 +233,7 @@ class ScannerSolvability(unittest.TestCase):
                 reward=1_000, vulnerability_type="unknown",
                 repo_url=f"https://github.com/bug{i}/repo",
                 tier_name="Tier 2", bounty_id=f"bugcrowd:bug{i}",
-                has_scope=True, scope=["target: example.com"])
+                has_scope=True, scope=["smart_contract: Vault"])  # Fix14: specialist-matched scope
             bounties.append(scanner.normalize_bounty(raw, "bugcrowd", raw["platform_url"]))
         ordered = scanner.order_attemptable_pool(bounties)
         self.assertEqual(ordered[3]["platform"], "bugcrowd")

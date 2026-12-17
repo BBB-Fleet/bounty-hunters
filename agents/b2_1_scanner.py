@@ -52,6 +52,7 @@ from core.bounty_shared_config import MASTER_BUG_BOUNTY_SOURCES
 # Immunefi fetch raised NameError and returned [], starving the loop of
 # its only repo+payout source.
 from core.target_intake import _extract_addresses, match_org_repo
+from core.doability import match_specialist
 
 AGENT_ID = 1
 AGENT_NAME = "B2 Scanner"
@@ -171,11 +172,16 @@ def attemptable_reason(bounty: dict) -> str:
     if not (bounty.get("platform_url") or bounty.get("program_url")
             or bounty.get("bounty_url")):
         return "not attemptable: repo resolved but no program URL"
-    return "attemptable: resolvable repo/source + program URL"
+    match = bounty.get("specialist_match") or match_specialist(bounty)
+    if not match.get("agent_id"):
+        return ("not attemptable: no specialist can do this bounty — "
+                + (match.get("reason") or "no capability match"))
+    return (f"attemptable: repo/source + program URL + "
+            f"{match.get('reason') or 'specialist matched'}")
 
 
 def is_attemptable(bounty: dict) -> bool:
-    """True only with a resolvable repo/source + program URL.
+    """True only with repo/source + program URL + a specialist who can do it.
 
     Solvability-first (Blade, Dec 17): an on-chain address alone is
     NOT attemptable — with no source, analysis cannot ground a real
@@ -184,11 +190,13 @@ def is_attemptable(bounty: dict) -> bool:
     required (some sources publish a repo/scope but no amount; the
     payout is then honestly unknown, ranked as a tiebreak).
     """
+    bounty = bounty or {}
+    match = bounty.get("specialist_match") or match_specialist(bounty)
     return bool(
-        _github_repo_url((bounty or {}).get("repo_url") or "")
-        and ((bounty or {}).get("platform_url")
-             or (bounty or {}).get("program_url")
-             or (bounty or {}).get("bounty_url")))
+        _github_repo_url(bounty.get("repo_url") or "")
+        and (bounty.get("platform_url") or bounty.get("program_url")
+             or bounty.get("bounty_url"))
+        and match.get("agent_id"))
 
 
 
@@ -1237,6 +1245,11 @@ def normalize_bounty(raw, platform_key, url):
         "discovered_at": now.isoformat(),
         "state": "DISCOVERED",
     }
+    # Blade Dec 17: Scanner assigns only bounties a specialist
+    # (agents 3-7) can actually do, matched on scope/type/language.
+    bounty["specialist_match"] = match_specialist(bounty)
+    bounty["assigned_specialist"] = bounty["specialist_match"].get("specialist")
+    bounty["assigned_agent_id"] = bounty["specialist_match"].get("agent_id")
     bounty["solvability_score"] = solvability_score(bounty)
     bounty["priority_score"] = compute_priority_score(
         reward_value, program_severity, completeness,

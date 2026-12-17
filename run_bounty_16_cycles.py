@@ -67,6 +67,7 @@ from core.bounty_comms import BountyComms
 from core.bounty_shared_config import SPECIALIST_MAPPING
 from core.target_intake import resolve_target
 from core.source_analysis import analyze_source
+from core.doability import match_specialist, preflight_doability
 from core.finding_severity import assess_finding_severity
 from core.report_text import (
     chain_is_unknown,
@@ -242,6 +243,11 @@ def select_specialist_agent(bounty: dict, target: dict = None):
     if asset_class == "solana_program":
         name, run_fn = SPECIALIST_BY_ID[6]
         return 6, name, run_fn
+    assigned = bounty.get("assigned_agent_id") or (
+        (bounty.get("specialist_match") or {}).get("agent_id"))
+    if assigned in SPECIALIST_BY_ID:
+        name, run_fn = SPECIALIST_BY_ID[assigned]
+        return assigned, name, run_fn
     title = (bounty.get("bounty_title") or bounty.get("title") or "").lower()
     vuln_type = (bounty.get("vulnerability_type") or "").lower()
 
@@ -329,6 +335,9 @@ def normalize_scanner_output(scanner_result) -> list[dict]:
             "solvability_score": b.get("solvability_score"),
             "priority_score": b.get("priority_score"),
             "attemptable": b.get("attemptable"),
+            "specialist_match": b.get("specialist_match"),
+            "assigned_specialist": b.get("assigned_specialist"),
+            "assigned_agent_id": b.get("assigned_agent_id"),
             "attemptable_reason": b.get("attemptable_reason") or "",
             "raw": b,
         }
@@ -1073,6 +1082,64 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "in_scope_addresses": target.get("in_scope_addresses", []),
     }
 
+    # Phase 2.4 (Blade Dec 17): specialist pre-flight doability.
+    # Scanner matched this bounty to a specialist (agents 3-7) on
+    # scope/type/language; that specialist now checks the fetched
+    # source and DECIDES doable-or-not BEFORE any LLM spend. Not
+    # doable -> honest denied row, does-not-count, next bounty: no
+    # try burned, no cap burned (the Proof Of Humanity / IOTA cap
+    # kills were cap spent on targets nobody had decided were
+    # doable). Cap is only spent after doable=yes names a specific
+    # target file/function surface.
+    match = bounty.get("specialist_match") or match_specialist(bounty)
+    bounty["specialist_match"] = match
+    preflight = preflight_doability(bounty, target, match)
+    bounty["_preflight"] = preflight
+    if not preflight.get("doable"):
+        agent_id = preflight.get("agent_id")
+        spec_name = preflight.get("specialist") or "not run"
+        specialist_record = {
+            "agent_id": agent_id,
+            "agent_name": (f"B2 {spec_name.title()}" if agent_id
+                           else "not run"),
+            "routed_specialist": spec_name,
+            "error": "pre-flight: not doable, PoC not attempted",
+        }
+        bounty["_specialist_res"] = specialist_record
+        reason = (f"Specialist pre-flight — not doable, moving to "
+                  f"next bounty: {preflight.get('reason')}")
+        what_tried = _intake_what_tried(bounty, target) + [
+            f"scanner capability match: {match.get('reason')}",
+            f"specialist pre-flight on fetched source: {preflight.get('reason')}",
+            "no LLM analysis run, no PoC attempted, no try/cap burned",
+        ]
+        return await _stage_denied(
+            comms, bounty, target, reason,
+            poc_code=_not_applicable_artifact(reason, bounty, what_tried),
+            cycle_index=cycle_index, attempt_count=attempt_count,
+            specialist=specialist_record,
+            attempt_started_at=attempt_started_at,
+            outcome_kind="specialist_not_doable",
+            does_not_count_toward_attempt_cap=True,
+            what_tried=what_tried,
+            trial_results=[],
+            trial_results_reason=("no trials ran: specialist "
+                                  "pre-flight rejected before PoC "
+                                  "work (no LLM cap spent)"),
+            source_analysis={
+                "grounded": False, "confidence": 0.0, "llm_error": None,
+                "validation_notes": [
+                    "source analysis did not run: specialist "
+                    "pre-flight not doable",
+                    str(preflight.get("reason") or "")],
+                "preflight": preflight,
+            },
+            root_cause=_root_cause_chain(target, None, reason),
+        )
+    bounty["assigned_agent_id"] = preflight["agent_id"]
+    bounty["assigned_specialist"] = preflight["specialist"]
+    print(f"[PIPELINE] {bounty_id}: {preflight['reason']}")
+
     # Phase 2.5: LLM source analysis on fetched source, excerpt
     # window rotating per attempt, one repair retry on
     # empty/unparseable. Grounded + vetted simulation PoC is the
@@ -1114,6 +1181,10 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
                         "routed_specialist": _spec_name},
             attempt_started_at=attempt_started_at,
             outcome_kind="llm_cap_exhausted",
+            # Cap is infrastructure, not a failed attempt: the
+            # specialist said doable but no PoC work happened, so
+            # this must not burn one of the 5 tries in the ledger.
+            does_not_count_toward_attempt_cap=True,
             what_tried=_intake_what_tried(bounty, target),
             trial_results=[],
             trial_results_reason="no trials ran: LLM cap exhausted "
