@@ -78,6 +78,18 @@ class CapabilityMatch(unittest.TestCase):
             bounty_id="immunefi:bridgeco", has_scope=True,
             scope=["cross-chain bridge"])
         b = scanner.normalize_bounty(raw, "immunefi", raw["platform_url"])
+        # Capability-matched but NOT assigned/attemptable until the
+        # repo tree is verified to contain supported source.
+        self.assertFalse(b["attemptable"])
+        self.assertIsNone(b["assigned_agent_id"])
+        scanner.apply_source_verification(b, {
+            "status": "verified_source",
+            "repo_url": "https://github.com/acme/bridge",
+            "reason": "tree contains supported source",
+            "supported_file_count": 1,
+            "supported_files": ["contracts/Bridge.sol"],
+            "tree_file_count": 2, "extensions": {".sol": 1},
+            "docs_only": False, "policy_docs_repo": False})
         self.assertTrue(b["attemptable"])
         self.assertEqual(b["assigned_agent_id"], 3)
 

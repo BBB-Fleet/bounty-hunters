@@ -30,11 +30,17 @@ Fail-closed throughout:
 - The analysis never invents a repo URL, an address, or a chain. The
   chain comes from target_intake's deterministic asset-host mapping.
 
-Token-frugal by design (Groq free-plan caps: 200K tokens/day/model,
-8K TPM): small source excerpts (~4 KiB), one call per cycle, FAST
-model, short JSON response. Only cycles with fetched source spend a
-call at all — unresolvable / no-repo / no-address bounties are denied
-at intake before any LLM call.
+Excerpts are whole function bodies, not file heads (Dec 17, 2026
+diagnosis recs 2-3,5): head-of-file in Solidity is license, imports
+and state variables, so 4 KiB heads rarely contained an auditable
+bug and the honest model answer was confidence 0. Files are ranked
+by in-scope asset-name match (archive/script/test/mock/interface/
+old-version trees deprioritized), functions are ranked by the
+specialist pre-flight candidate and domain keywords, and whole
+bodies (real line numbers) are excerpted up to a budget sized for
+the NIM 32K request budget. One call per cycle; only cycles with
+fetched source spend a call at all — unresolvable / no-repo /
+no-address bounties are denied at intake before any LLM call.
 """
 
 import ast
@@ -44,11 +50,25 @@ from typing import Callable, Dict, List, Optional
 
 from core.bounty_shared_config import GROQ_MODEL_FAST
 
-# Bounds keep one analysis cheap AND inside Groq's per-request
-# budget (fix #12 §7): ~4 KiB of source in the prompt.
-MAX_EXCERPT_FILES = 6
-MAX_EXCERPT_BYTES_PER_FILE = 4096
-MAX_EXCERPT_TOTAL_BYTES = 16 * 1024
+# Excerpt bounds (Dec 17, 2026, diagnosis rec 2): whole function
+# bodies from scope-ranked files, ~56 KiB total. The serving model
+# is NVIDIA NIM GLM-5.3-Flash with a 32K request budget: 56 KiB of
+# bodies is ~14K estimated tokens, + 6000 output + rules/inventory
+# fits inside 32K. On the Groq fallback llm_client still sizes the
+# request down to its 8K budget before sending (middle truncation;
+# the pre-flight candidate body is excerpted first so it sits in
+# the preserved head). Per-file and per-function caps spread the
+# budget across files instead of one giant contract eating it all;
+# a body over the per-function cap is truncated with an explicit
+# marker, never silently.
+MAX_EXCERPT_FILES = 12
+MAX_EXCERPT_BYTES_PER_FILE = 24 * 1024
+MAX_EXCERPT_TOTAL_BYTES = 56 * 1024
+MAX_FUNCTION_EXCERPT_BYTES = 12 * 1024
+MAX_EXCERPT_FUNCTIONS = 28
+# Contract-declaration/state-variable context shown once per file
+# that contributes bodies (storage layout matters to the audit).
+MAX_FILE_CONTEXT_BYTES = 1600
 MAX_RULES_CHARS = 1200
 # Dec 9 2026: 1200 -> 4000, because the model must also write a full
 # simulation_poc script inside the JSON when on-chain execution is
@@ -151,6 +171,745 @@ def _numbered_excerpt(content: str, max_bytes: int) -> str:
     return "\n".join(lines)
 
 
+# ---------------------------------------------------------------------------
+# Scope-ranked, function-body excerpt selection (Dec 17, 2026,
+# diagnosis recs 2-3,5). Selection runs over whatever target_intake
+# fetched; it never fetches, never invents a file/function, and every
+# excerpted body is a real definition range from the fetched text.
+# ---------------------------------------------------------------------------
+
+# Path components that mark code a bounty almost never pays for:
+# archived/legacy trees, deploy scripts, tests, mocks, interfaces,
+# vendored deps. Deprioritized in ranking, never hard-excluded — if
+# that is all that was fetched, it is still excerpted (honestly).
+_DEPRIORITIZED_COMPONENTS = (
+    ({"archive", "archived", "archives", "legacy", "deprecated",
+      "old", "backup", "backups"}, -80, "archive/legacy tree"),
+    ({"script", "scripts", "deploy", "deployment", "deployments",
+      "migration", "migrations"}, -70, "script/deploy tree"),
+    ({"test", "tests", "testing", "spec", "specs", "__tests__",
+      "fixture", "fixtures"}, -70, "test tree"),
+    ({"mock", "mocks", "fake", "fakes", "stub", "stubs"}, -70,
+     "mock tree"),
+    ({"interface", "interfaces"}, -60, "interface tree"),
+    ({"node_modules", "vendor", "third_party", "third-party"},
+     -70, "vendored tree"),
+    ({"lib", "libs"}, -25, "lib tree (usually dependencies)"),
+)
+_VERSION_COMPONENT_RE = re.compile(r"^v?\d+(?:\.\d+){1,3}$")
+_EMBEDDED_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
+_DECLARED_TYPE_RE = re.compile(
+    r"(?m)^[ \t]*(?:abstract\s+)?(contract|interface|library)\s+"
+    r"([A-Za-z_][A-Za-z0-9_]*)")
+_SCOPE_STOPWORDS = {
+    "contract", "contracts", "ethereum", "mainnet", "smart", "audit",
+    "program", "scope", "github", "https", "http", "www", "com",
+    "token", "the", "and", "for", "with", "sol", "vy", "rs",
+}
+# Value-moving / admin surface names that are worth excerpting for
+# any specialist, on top of the matched specialist's domain keywords.
+_GENERIC_DOMAIN_KEYWORDS = (
+    "withdraw", "deposit", "mint", "burn", "transfer", "swap",
+    "liquidat", "borrow", "repay", "claim", "redeem", "stake",
+    "unstake", "bridge", "lock", "unlock", "execute", "initialize",
+    "upgrade", "setowner", "transferownership", "pause", "unpause",
+)
+
+
+def _norm_name(text) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(text or "").lower())
+
+
+def _scope_name_tokens(target: dict, bounty: dict) -> set:
+    """Normalized in-scope contract-name tokens from asset_names.
+
+    asset_names entries may be bare names ("LendingVault"), paths
+    ("contracts/LendingVault.sol") or descriptions; the whole
+    basename and its camel-case subtokens both become match tokens.
+    Scope strings contribute only source-file basenames and
+    CamelCase identifiers, so URLs/addresses in scope cannot match
+    path components spuriously.
+    """
+    tokens = set()
+
+    def _add_entry(entry):
+        text = str(entry or "").strip()
+        if not text:
+            return
+        base = text.replace("\\", "/").rsplit("/", 1)[-1]
+        if "." in base and len(base.rsplit(".", 1)[-1]) <= 5:
+            base = base.rsplit(".", 1)[0]
+        whole = _norm_name(base)
+        if len(whole) >= 3:
+            tokens.add(whole)
+        for word in re.split(r"[^A-Za-z0-9]+", base):
+            for sub in re.findall(
+                    r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+|\d+",
+                    word):
+                norm = _norm_name(sub)
+                if len(norm) >= 4 and norm not in _SCOPE_STOPWORDS:
+                    tokens.add(norm)
+
+    for source in (target or {}, bounty or {}):
+        names = source.get("asset_names") or []
+        if isinstance(names, str):
+            names = [names]
+        for entry in names:
+            _add_entry(entry)
+        scope = source.get("scope") or []
+        if isinstance(scope, str):
+            scope = [scope]
+        for entry in scope:
+            text = str(entry or "")
+            for path in re.findall(r"[\w./-]+\.(?:sol|vy|rs|move)\b",
+                                   text):
+                _add_entry(path)
+            for camel in re.findall(
+                    r"\b[A-Z][a-z]+(?:[A-Z][a-z0-9]+)+\b", text):
+                _add_entry(camel)
+    return tokens
+
+
+def _file_scope_score(path: str, content: str, scope_tokens: set,
+                      candidate_file: str = "") -> tuple:
+    """(score, reasons) ranking one fetched file for excerpting.
+
+    In-scope asset-name match dominates; archive/script/test/mock/
+    interface/old-version trees are deprioritized (diagnosis rec 3:
+    Ether.fi excerpts came from src/archive/, mETH from the old
+    contracts/0.4.24/ tree). Reasons travel into the payload so the
+    ranking is measurable, not magic.
+    """
+    components = [c for c in re.split(r"[/\\]", str(path or "")) if c]
+    low_components = [c.lower() for c in components]
+    basename = components[-1] if components else ""
+    stem = basename.rsplit(".", 1)[0] if "." in basename else basename
+    stem_norm = _norm_name(stem)
+    score = 0
+    reasons = []
+    if stem_norm and stem_norm in scope_tokens:
+        score += 100
+        reasons.append("in-scope asset name match")
+    elif stem_norm and any(
+            len(tok) >= 5 and (tok in stem_norm
+                               or (len(stem_norm) >= 5
+                                   and stem_norm in tok))
+            for tok in scope_tokens):
+        score += 60
+        reasons.append("in-scope asset name substring match")
+    if any(_norm_name(c) in scope_tokens for c in low_components[:-1]):
+        score += 40
+        reasons.append("in-scope name in path")
+    declared = _DECLARED_TYPE_RE.findall(content or "")
+    if any(_norm_name(name) in scope_tokens for _kind, name in declared):
+        score += 80
+        reasons.append("declared contract matches in-scope asset")
+    if declared and all(kind == "interface" for kind, _n in declared):
+        score -= 40
+        reasons.append("interface-only file")
+    if candidate_file and path == candidate_file:
+        score += 50
+        reasons.append("pre-flight candidate file")
+    for names, penalty, label in _DEPRIORITIZED_COMPONENTS:
+        if any(c in names for c in low_components):
+            score += penalty
+            reasons.append(label)
+    if any(_VERSION_COMPONENT_RE.match(c)
+           or _EMBEDDED_VERSION_RE.search(c)
+           for c in low_components[:-1]):
+        score -= 70
+        reasons.append("old-version tree")
+    low_base = basename.lower()
+    if low_base.endswith(".t.sol") or stem_norm.endswith(
+            ("test", "tests")) and len(stem_norm) > 4:
+        score -= 70
+        reasons.append("test file")
+    if stem_norm.startswith("mock") and len(stem_norm) > 4:
+        score -= 70
+        reasons.append("mock file")
+    if re.match(r"^I[A-Z]", stem):
+        score -= 50
+        reasons.append("interface-style name")
+    if any(c in ("contracts", "src", "programs", "program")
+           for c in low_components[:-1]):
+        score += 10
+        reasons.append("source tree")
+    return score, reasons
+
+
+def _clean_for_braces(content: str,
+                      single_quote_strings: bool = True) -> str:
+    """Content with comments/strings blanked, length preserved.
+
+    Brace counting over this cannot be skewed by a brace inside a
+    comment or string literal; offsets still map to the original.
+    Rust passes single_quote_strings=False: lifetimes ('a) are not
+    strings and blanking between two of them would eat real code.
+    """
+    out = list(content)
+    i, n = 0, len(content)
+    while i < n:
+        ch = content[i]
+        if ch == '"' or (ch == "'" and single_quote_strings):
+            quote = ch
+            out[i] = " "
+            i += 1
+            while i < n and content[i] != quote:
+                if content[i] == "\\" and i + 1 < n:
+                    out[i] = " "
+                    if content[i + 1] != "\n":
+                        out[i + 1] = " "
+                    i += 2
+                    continue
+                if content[i] != "\n":
+                    out[i] = " "
+                i += 1
+            if i < n:
+                out[i] = " "
+                i += 1
+            continue
+        if content.startswith("//", i) or ch == "#":
+            while i < n and content[i] != "\n":
+                out[i] = " "
+                i += 1
+            continue
+        if content.startswith("/*", i):
+            end = content.find("*/", i + 2)
+            end = n if end == -1 else end + 2
+            for j in range(i, end):
+                if content[j] != "\n":
+                    out[j] = " "
+            i = end
+            continue
+        i += 1
+    return "".join(out)
+
+
+def _line_of(content: str, index: int) -> int:
+    return content.count("\n", 0, index) + 1
+
+
+def _brace_body_end_line(content: str, cleaned: str,
+                         open_index: int) -> Optional[int]:
+    """Line where the brace opened at open_index closes, or None."""
+    depth = 0
+    for i in range(open_index, len(cleaned)):
+        ch = cleaned[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return _line_of(content, i)
+    return None
+
+
+def _signature_scan(cleaned: str, start: int) -> tuple:
+    """(index, char) of the '{' opening a body or ';' ending a
+    declaration, scanning from the parameter list's '(' (or just
+    after the name for parameterless definitions)."""
+    depth = 0
+    limit = min(len(cleaned), start + 4000)
+    for i in range(start, limit):
+        ch = cleaned[i]
+        if ch in "([{":
+            if ch == "{" and depth == 0:
+                return i, "{"
+            depth += 1
+        elif ch in ")]}":
+            depth = max(0, depth - 1)
+        elif ch == ";" and depth == 0:
+            return i, ";"
+    return -1, ""
+
+
+# Definition patterns per language family. Each captures the name;
+# the match ends at (or just before) the parameter list so
+# _signature_scan can find the body brace or declaration ';'.
+_SOL_FUNC_RE = re.compile(
+    r"(?m)(?:^[ \t]*|[;{}][ \t]*)"
+    r"(?:function\s+([A-Za-z_][A-Za-z0-9_]*)"
+    r"|(constructor|fallback|receive))\s*\(")
+_SOL_MODIFIER_RE = re.compile(
+    r"(?m)(?:^[ \t]*|[;{}][ \t]*)modifier\s+"
+    r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:\([^)]*\))?")
+_RUST_FN_RE = re.compile(
+    r"(?m)^[ \t]*(pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+"
+    r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>{}]*>)?\s*\(")
+_MOVE_FUN_RE = re.compile(
+    r"(?m)^[ \t]*((?:public(?:\([^)]*\))?\s+)?(?:entry\s+)?)fun\s+"
+    r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>{}]*>)?\s*\(")
+_CAIRO_FN_RE = re.compile(
+    r"(?m)^[ \t]*(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_GO_FUNC_RE = re.compile(
+    r"(?m)^func\s+(?:\([^)]*\)\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_JS_FUNC_RE = re.compile(
+    r"(?m)^[ \t]*(export\s+)?(?:async\s+)?function\s+"
+    r"([A-Za-z_$][A-Za-z0-9_$]*)\s*\(")
+_PY_DEF_RE = re.compile(
+    r"(?m)^([ \t]*)(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+
+
+def _discover_functions(path: str, content: str) -> List[dict]:
+    """Real function definitions with whole-body line ranges.
+
+    Returns [{file, name, line_start, line_end, visibility,
+    mutability, kind}] for definitions that have a body in the
+    fetched text. Interface declarations (ending in ';') are not
+    bodies and are skipped. A body cut off by the fetch truncation
+    has no closing brace in the fetched text; its range runs to
+    EOF and is flagged truncated so the excerpt says so honestly.
+    """
+    if not content:
+        return []
+    low = str(path or "").lower()
+    cleaned = _clean_for_braces(
+        content, single_quote_strings=not low.endswith(".rs"))
+    lines = content.splitlines()
+    found: List[dict] = []
+    seen = set()
+
+    def _add(name, start_index, visibility="", mutability="",
+             kind="function"):
+        start_line = _line_of(content, start_index)
+        # Include contiguous attribute/decorator lines above the
+        # definition (Rust #[...], Python @...): they carry access
+        # control semantics the audit needs.
+        while start_line > 1 and re.match(
+                r"\s*(#\[|@\w)", lines[start_line - 2]):
+            start_line -= 1
+        key = (name, start_line)
+        if key in seen:
+            return None
+        seen.add(key)
+        entry = {"file": path, "name": name, "line_start": start_line,
+                 "line_end": start_line, "visibility": visibility,
+                 "mutability": mutability, "kind": kind,
+                 "truncated": False}
+        found.append(entry)
+        return entry
+
+    def _brace_entry(name, match, visibility="", kind="function",
+                     attrs_from=None):
+        scan_from = content.rfind("(", match.start(), match.end())
+        if scan_from < 0:
+            scan_from = match.end()
+        idx, char = _signature_scan(cleaned, scan_from)
+        if char != "{":
+            return  # declaration only (interface) or unparseable
+        mutability = ""
+        if attrs_from is not None:
+            attrs = content[attrs_from:idx].lower()
+            for word in ("external", "public", "internal", "private"):
+                if re.search(r"\b" + word + r"\b", attrs):
+                    visibility = word
+                    break
+            for word in ("view", "pure", "payable"):
+                if re.search(r"\b" + word + r"\b", attrs):
+                    mutability = word
+                    break
+        entry = _add(name, match.start(), visibility, mutability, kind)
+        if entry is None:
+            return
+        end = _brace_body_end_line(content, cleaned, idx)
+        if end is None:
+            entry["line_end"] = len(lines)
+            entry["truncated"] = True
+        else:
+            entry["line_end"] = end
+
+    if low.endswith(".sol"):
+        for m in _SOL_FUNC_RE.finditer(cleaned):
+            _brace_entry(m.group(1) or m.group(2), m,
+                         kind=("function" if m.group(1)
+                               else m.group(2)),
+                         attrs_from=m.end())
+        for m in _SOL_MODIFIER_RE.finditer(cleaned):
+            _brace_entry(m.group(1), m, kind="modifier")
+    elif low.endswith(".rs"):
+        for m in _RUST_FN_RE.finditer(cleaned):
+            _brace_entry(m.group(2), m,
+                         visibility="public" if m.group(1) else "")
+    elif low.endswith(".move"):
+        for m in _MOVE_FUN_RE.finditer(cleaned):
+            _brace_entry(m.group(2), m,
+                         visibility=("public" if "public" in
+                                     (m.group(1) or "") else ""))
+    elif low.endswith(".cairo"):
+        for m in _CAIRO_FN_RE.finditer(cleaned):
+            _brace_entry(m.group(1), m)
+    elif low.endswith(".go"):
+        for m in _GO_FUNC_RE.finditer(cleaned):
+            _brace_entry(m.group(1), m,
+                         visibility=("public" if m.group(1)[:1]
+                                     .isupper() else "private"))
+    elif low.endswith((".js", ".ts", ".jsx", ".tsx")):
+        for m in _JS_FUNC_RE.finditer(cleaned):
+            _brace_entry(m.group(2), m,
+                         visibility="public" if m.group(1) else "")
+    elif low.endswith((".py", ".vy")):
+        for m in _PY_DEF_RE.finditer(cleaned):
+            indent = len(m.group(1).expandtabs())
+            start_line = _line_of(content, m.start())
+            end_line = len(lines)
+            for j in range(start_line, len(lines)):
+                line = lines[j]
+                if not line.strip():
+                    continue
+                line_indent = len(line) - len(line.lstrip())
+                if line_indent <= indent:
+                    end_line = j
+                    break
+            entry = _add(m.group(2), m.start())
+            if entry is not None:
+                entry["line_end"] = max(start_line, end_line)
+    else:
+        # Unknown extension: try the common definition shapes; the
+        # function inventory merge below covers the rest.
+        for m in _SOL_FUNC_RE.finditer(cleaned):
+            _brace_entry(m.group(1) or m.group(2), m, attrs_from=m.end())
+        for m in _RUST_FN_RE.finditer(cleaned):
+            _brace_entry(m.group(2), m,
+                         visibility="public" if m.group(1) else "")
+    return found
+
+
+def _resolve_preflight(target: dict, bounty: dict) -> Optional[dict]:
+    """The specialist pre-flight verdict for this attempt, or None.
+
+    The runner records it on bounty["_preflight"] before analysis
+    (Fix14); when absent (practice path, direct callers) it is
+    computed here — cheap, deterministic, no LLM — so the verdict
+    and candidate are always recorded in the analysis payload and
+    can steer excerpt selection (diagnosis rec 5). It never gates
+    analysis here; gating is the runner's decision.
+    """
+    for source in (bounty or {}, target or {}):
+        for key in ("_preflight", "preflight", "doability"):
+            value = source.get(key)
+            if isinstance(value, dict) and value:
+                return value
+    try:
+        from core.doability import preflight_doability
+        match = (bounty or {}).get("specialist_match")
+        return preflight_doability(bounty or {}, target or {}, match)
+    except Exception:
+        return None
+
+
+def _domain_keywords(preflight: Optional[dict]) -> tuple:
+    keywords = list(_GENERIC_DOMAIN_KEYWORDS)
+    try:
+        from core.doability import SPECIALIST_CAPABILITIES
+        agent_id = (preflight or {}).get("agent_id")
+        cap = SPECIALIST_CAPABILITIES.get(agent_id) or {}
+        keywords.extend(cap.get("keywords") or ())
+    except Exception:
+        pass
+    return tuple(dict.fromkeys(_norm_name(k) for k in keywords
+                               if len(_norm_name(k)) >= 4))
+
+
+def _numbered_lines(content: str, start: int, end: int) -> str:
+    lines = content.splitlines()
+    start = max(1, start)
+    end = min(len(lines), end)
+    return "\n".join(f"{i}: {lines[i - 1]}"
+                     for i in range(start, end + 1))
+
+
+def _render_function_excerpt(content: str, fn: dict) -> str:
+    """One whole function body, real line numbers, bounded."""
+    body = _numbered_lines(content, fn["line_start"], fn["line_end"])
+    header = (f"--- function {fn['name']} "
+              f"(lines {fn['line_start']}-{fn['line_end']}) ---")
+    if len(body) > MAX_FUNCTION_EXCERPT_BYTES:
+        cut = body[:MAX_FUNCTION_EXCERPT_BYTES]
+        cut = cut[:cut.rfind("\n")] if "\n" in cut else cut
+        body = (cut + f"\n... [function body truncated at "
+                f"{MAX_FUNCTION_EXCERPT_BYTES} bytes; real range "
+                f"lines {fn['line_start']}-{fn['line_end']}]")
+    elif fn.get("truncated"):
+        body += ("\n... [fetched source ends inside this function; "
+                 "body is truncated at fetch]")
+    return header + "\n" + body
+
+
+def _file_context_excerpt(content: str, first_fn_line: int) -> str:
+    """Declaration + state-variable context before the first
+    function definition in the file, bounded. Empty when the first
+    function starts at the top or there is nothing but imports."""
+    lines = content.splitlines()
+    decl_line = 1
+    for i, line in enumerate(lines, 1):
+        if _DECLARED_TYPE_RE.match(line) or re.match(
+                r"\s*(pub\s+)?(struct|enum|trait|impl)\b", line):
+            decl_line = i
+            break
+    end = min(first_fn_line - 1, decl_line + 60)
+    if end < decl_line:
+        return ""
+    text = _numbered_lines(content, decl_line, end)
+    if len(text) > MAX_FILE_CONTEXT_BYTES:
+        cut = text[:MAX_FILE_CONTEXT_BYTES]
+        cut = cut[:cut.rfind("\n")] if "\n" in cut else cut
+        text = cut + "\n... [file context truncated]"
+    if not text.strip():
+        return ""
+    return "--- file context (declaration/state) ---\n" + text
+
+
+def _select_excerpts(target: dict, bounty: dict, prior_attempts=None,
+                     attempt_count: int = 1) -> dict:
+    """Scope-ranked whole-function-body excerpts for the prompt.
+
+    Returns {text, files, functions, bytes, ranked_files, preflight}.
+    Ranking: file scope score (asset-name match, deprioritized
+    trees) + function score (pre-flight candidate first on attempt
+    1, specialist-domain keywords, external state-changing surface).
+    Later attempts rotate through the ranked functions and
+    deprioritize functions prior attempts already tried, so the 5
+    tries see different bodies, not the same window five times.
+    Falls back to ranked file heads only when no function body was
+    discovered in any fetched file.
+    """
+    target = target or {}
+    bounty = bounty or {}
+    source_files = [f for f in (target.get("source_files") or [])
+                    if isinstance(f, dict) and f.get("path")]
+    preflight = _resolve_preflight(target, bounty)
+    selection = {"text": "", "files": [], "functions": [], "bytes": 0,
+                 "ranked_files": [], "preflight": preflight,
+                 "excerpt_candidate": None}
+    if not source_files:
+        return selection
+    candidate_file = str((preflight or {}).get("target_file") or "")
+    candidate_fn = str((preflight or {}).get("target_function") or "")
+    scope_tokens = _scope_name_tokens(target, bounty)
+    by_path = {}
+    ranked = []
+    for f in source_files:
+        path = str(f.get("path") or "")
+        content = str(f.get("content") or "")
+        by_path[path] = content
+        score, reasons = _file_scope_score(path, content, scope_tokens)
+        ranked.append({"path": path, "score": score,
+                       "reasons": reasons, "content": content})
+    # Steering candidate: doability picks its candidate in fetched
+    # order, which can name an archive/script copy of the contract.
+    # Among the pre-flight candidates, excerpt-steer to the one in
+    # the best scope-ranked file; the recorded preflight verdict
+    # itself stays exactly as doability returned it.
+    steer_options = []
+    for entry in (preflight or {}).get("candidates") or []:
+        text = str(entry or "")
+        if ":" in text:
+            path, name = text.rsplit(":", 1)
+            if path in by_path and name:
+                steer_options.append((path, name))
+    if candidate_file and candidate_fn and \
+            (candidate_file, candidate_fn) not in steer_options:
+        steer_options.insert(0, (candidate_file, candidate_fn))
+    if steer_options:
+        base_score = {r["path"]: r["score"] for r in ranked}
+        steer_file, steer_fn = max(
+            steer_options, key=lambda pn: base_score.get(pn[0], 0))
+        selection["excerpt_candidate"] = {
+            "file": steer_file, "function": steer_fn,
+            "preflight_file": candidate_file,
+            "preflight_function": candidate_fn,
+            "steered": (steer_file, steer_fn)
+                       != (candidate_file, candidate_fn)}
+        candidate_file, candidate_fn = steer_file, steer_fn
+        for r in ranked:
+            if r["path"] == candidate_file:
+                r["score"] += 50
+                r["reasons"].append("pre-flight candidate file")
+    ranked.sort(key=lambda r: (-r["score"], r["path"]))
+    selection["ranked_files"] = [
+        {"path": r["path"], "score": r["score"],
+         "reasons": r["reasons"]} for r in ranked]
+    file_score = {r["path"]: r["score"] for r in ranked}
+
+    # Discover bodies; merge the intake function inventory for
+    # definitions discovery missed (other languages, overloads).
+    functions: List[dict] = []
+    for r in ranked:
+        functions.extend(_discover_functions(r["path"], r["content"]))
+    known = {(fn["file"], fn["name"], fn["line_start"])
+             for fn in functions}
+    for entry in target.get("function_inventory") or []:
+        if not isinstance(entry, dict):
+            continue
+        path = str(entry.get("file") or "")
+        name = str(entry.get("name") or "")
+        content = by_path.get(path)
+        if not name or content is None:
+            continue
+        try:
+            line = int(entry.get("line") or 0)
+        except (TypeError, ValueError):
+            line = 0
+        if (path, name, line) in known or any(
+                fn["file"] == path and fn["name"] == name
+                and fn["line_start"] <= line <= fn["line_end"]
+                for fn in functions):
+            continue
+        found = _find_function_lines(content, name)
+        if found is None:
+            continue
+        fn = {"file": path, "name": name, "line_start": found[0],
+              "line_end": found[1], "visibility": "",
+              "mutability": "", "kind": "function",
+              "truncated": False}
+        functions.append(fn)
+        known.add((path, name, found[0]))
+    # The pre-flight candidate must be excerptable even if both
+    # discovery and inventory missed it.
+    if candidate_file and candidate_fn and not any(
+            fn["file"] == candidate_file and fn["name"] == candidate_fn
+            for fn in functions):
+        content = by_path.get(candidate_file)
+        found = (_find_function_lines(content, candidate_fn)
+                 if content else None)
+        if found is not None:
+            functions.append(
+                {"file": candidate_file, "name": candidate_fn,
+                 "line_start": found[0], "line_end": found[1],
+                 "visibility": "", "mutability": "",
+                 "kind": "function", "truncated": False})
+
+    tried = set()
+    for entry in prior_attempts or []:
+        if isinstance(entry, dict) and entry.get("target_function"):
+            tried.add(str(entry["target_function"]).lower())
+    keywords = _domain_keywords(preflight)
+    attempt = max(1, int(attempt_count or 1))
+
+    def _fn_score(fn):
+        score = file_score.get(fn["file"], 0)
+        name_norm = _norm_name(fn["name"])
+        if (fn["file"] == candidate_file
+                and fn["name"] == candidate_fn):
+            # Steer attempt 1 to the candidate the specialist
+            # picked; later tries rotate away from it.
+            score += 1000 if attempt == 1 else 100
+        hits = sum(1 for kw in keywords if kw in name_norm)
+        score += min(100, 50 * hits)
+        if fn.get("visibility") in ("external", "public"):
+            score += 40
+        elif fn.get("visibility") in ("internal", "private"):
+            score -= 15
+        if fn.get("mutability") in ("view", "pure"):
+            score -= 15
+        elif fn["file"].lower().endswith(".sol"):
+            score += 25  # state-changing surface
+        body_lines = fn["line_end"] - fn["line_start"] + 1
+        if body_lines >= 5:
+            score += 10
+        elif body_lines <= 2:
+            score -= 5
+        if fn.get("kind") in ("constructor", "modifier", "fallback",
+                              "receive"):
+            score -= 10
+        if fn["name"].lower().startswith("test"):
+            score -= 200
+        if fn["name"].lower() in tried:
+            score -= 300
+        return score
+
+    functions.sort(key=lambda fn: (-_fn_score(fn), fn["file"],
+                                   fn["line_start"]))
+    if attempt > 1 and len(functions) > 1:
+        offset = ((attempt - 1) * max(1, len(functions) // 5)) \
+            % len(functions)
+        functions = functions[offset:] + functions[:offset]
+
+    first_fn_line = {}
+    for fn in functions:
+        first_fn_line[fn["file"]] = min(
+            first_fn_line.get(fn["file"], fn["line_start"]),
+            fn["line_start"])
+    picked: List[dict] = []
+    per_file_bytes: Dict[str, int] = {}
+    total = 0
+    for fn in functions:
+        if len(picked) >= MAX_EXCERPT_FUNCTIONS:
+            break
+        if (fn["file"] not in per_file_bytes
+                and len(per_file_bytes) >= MAX_EXCERPT_FILES):
+            continue
+        rendered = _render_function_excerpt(by_path[fn["file"]], fn)
+        extra = len(rendered)
+        if fn["file"] not in per_file_bytes:
+            context = _file_context_excerpt(
+                by_path[fn["file"]],
+                first_fn_line.get(fn["file"], fn["line_start"]))
+            fn["_context"] = context
+            extra += len(context) + len(fn["file"]) + 16
+        is_candidate = (fn["file"] == candidate_file
+                        and fn["name"] == candidate_fn)
+        if total + extra > MAX_EXCERPT_TOTAL_BYTES and picked:
+            continue  # a smaller body later may still fit
+        if (per_file_bytes.get(fn["file"], 0) + extra
+                > MAX_EXCERPT_BYTES_PER_FILE
+                and not is_candidate and fn["file"] in per_file_bytes):
+            continue
+        fn["_rendered"] = rendered
+        fn["_bytes"] = extra
+        picked.append(fn)
+        per_file_bytes[fn["file"]] = \
+            per_file_bytes.get(fn["file"], 0) + extra
+        total += extra
+
+    if not picked:
+        # No bodies discovered anywhere (interface-only fetch,
+        # unsupported language): ranked file heads, still
+        # scope-matched order, larger than the old 4 KiB.
+        excerpts = []
+        for r in ranked[:MAX_EXCERPT_FILES]:
+            if total >= MAX_EXCERPT_TOTAL_BYTES:
+                break
+            if not r["content"]:
+                continue
+            room = MAX_EXCERPT_TOTAL_BYTES - total
+            excerpt = _numbered_excerpt(
+                r["content"], min(8 * 1024, room))
+            total += len(excerpt)
+            excerpts.append(f"--- {r['path']} ---\n{excerpt}")
+            selection["files"].append(r["path"])
+        selection["text"] = "\n\n".join(excerpts)
+        selection["bytes"] = total
+        return selection
+
+    # Render grouped by file, in pick order (candidate first).
+    file_order = []
+    for fn in picked:
+        if fn["file"] not in file_order:
+            file_order.append(fn["file"])
+    blocks = []
+    for path in file_order:
+        parts = [f"--- {path} ---"]
+        for fn in picked:
+            if fn["file"] != path:
+                continue
+            if fn.get("_context"):
+                parts.append(fn.pop("_context"))
+            parts.append(fn.pop("_rendered"))
+        blocks.append("\n".join(parts))
+    selection["text"] = "\n\n".join(blocks)
+    selection["files"] = file_order
+    selection["functions"] = [
+        {"file": fn["file"], "name": fn["name"],
+         "line_start": fn["line_start"], "line_end": fn["line_end"]}
+        for fn in picked]
+    selection["bytes"] = total
+    for fn in picked:
+        fn.pop("_bytes", None)
+        fn.pop("_context", None)
+    return selection
+
+
 def _prior_attempts_section(prior_attempts) -> str:
     """Bounded summary of previous tries for the prompt (fix #12 §4).
 
@@ -211,8 +970,9 @@ def _prior_attempts_section(prior_attempts) -> str:
 
 
 def _build_prompt(target: dict, bounty: dict, prior_attempts=None,
-                  attempt_count: int = 1, repair_of: str = "") -> str:
-    """Token-frugal prompt: rules + inventory + small numbered excerpts."""
+                  attempt_count: int = 1, repair_of: str = "",
+                  selection: Optional[dict] = None) -> str:
+    """Prompt: rules + inventory + scope-ranked function bodies."""
     source_files = target.get("source_files") or []
     rules = (target.get("program_rules") or "")[:MAX_RULES_CHARS]
     in_scope = target.get("in_scope_addresses") or []
@@ -239,11 +999,35 @@ def _build_prompt(target: dict, bounty: dict, prior_attempts=None,
     if scope:
         parts.append("Program scope (published):\n"
                      + "\n".join(f"- {s}" for s in list(scope)[:20]))
-    # Excerpt window rotates per attempt: try N sees a different
-    # slice of the fetched files than try N-1, instead of re-running
-    # identical analysis on the same first files five times.
-    rotate = (max(1, int(attempt_count or 1)) - 1) % max(1, len(source_files))
-    window_files = list(source_files[rotate:]) + list(source_files[:rotate])
+    # Scope-ranked whole-function-body excerpts (diagnosis recs
+    # 2-3,5): in-scope files first, archive/script/test/mock/
+    # interface/old-version trees deprioritized, pre-flight
+    # candidate body first on attempt 1, ranked bodies rotating
+    # per attempt so tries see different code.
+    if selection is None:
+        try:
+            selection = _select_excerpts(
+                target, bounty, prior_attempts=prior_attempts,
+                attempt_count=attempt_count)
+        except Exception:
+            selection = {"text": "", "files": [], "functions": [],
+                         "bytes": 0, "ranked_files": [],
+                         "preflight": None, "excerpt_candidate": None}
+    preflight = selection.get("preflight") or {}
+    steer = selection.get("excerpt_candidate") or {}
+    cand_file = steer.get("file") or preflight.get("target_file")
+    cand_fn = steer.get("function") or preflight.get("target_function")
+    if cand_file and cand_fn:
+        note = ""
+        if steer.get("steered"):
+            note = (f" (pre-flight named {steer.get('preflight_file')}:"
+                    f"{steer.get('preflight_function')}; excerpted "
+                    "from the better scope-ranked file above)")
+        parts.append(
+            "Specialist pre-flight candidate (start here; report any "
+            f"real bug you can ground): {cand_file}:{cand_fn}{note}"
+            + (f" — {preflight['reason']}"
+               if preflight.get("reason") else ""))
     # AST/function inventory from intake (fix #12 Phase 3 telemetry):
     # real extracted function names/lines, so the model picks a target
     # that exists instead of inventing one. Bounded like everything else.
@@ -262,20 +1046,14 @@ def _build_prompt(target: dict, bounty: dict, prior_attempts=None,
                 + "\n".join(fn_lines)
             )
 
-    total = 0
-    excerpts = []
-    for f in window_files[:MAX_EXCERPT_FILES]:
-        if total >= MAX_EXCERPT_TOTAL_BYTES:
-            break
-        content = f.get("content", "") or ""
-        if not content:
-            continue
-        room = MAX_EXCERPT_TOTAL_BYTES - total
-        excerpt = _numbered_excerpt(content, min(MAX_EXCERPT_BYTES_PER_FILE, room))
-        total += len(excerpt)
-        excerpts.append(f"--- {f.get('path', '')} ---\n{excerpt}")
-    if excerpts:
-        parts.append("Source excerpts (line-numbered, truncated):\n\n" + "\n\n".join(excerpts))
+    if selection.get("text"):
+        parts.append(
+            "Source excerpts: whole function bodies from the "
+            "scope-ranked fetched files, with real line numbers "
+            "(file context shows declaration/state; a truncation "
+            "marker means the fetched source or budget cut that "
+            "body). Cite only lines shown here.\n\n"
+            + selection["text"])
     prior_section = _prior_attempts_section(prior_attempts)
     if prior_section:
         parts.append(prior_section)
@@ -666,7 +1444,16 @@ def _not_grounded(reason: str, notes: Optional[List[str]] = None) -> dict:
         "llm_model": "",
         "llm_attempts": [],
         "excerpt_files": [],
+        "excerpt_functions": [],
+        "excerpt_bytes": 0,
+        "excerpt_ranked_files": [],
+        "excerpt_candidate": None,
         "excerpt_attempt": 1,
+        # Doability verdict/candidate recorded on every analysis
+        # payload (diagnosis rec 5) so pass rate and excerpt
+        # steering are measurable from the ledger.
+        "preflight": None,
+        "doability": None,
     }
 
 
@@ -678,6 +1465,7 @@ async def _analyze_source_once(
     attempt_count: int = 1,
     repair_of: str = "",
     meta_out: Optional[list] = None,
+    selection: Optional[dict] = None,
 ) -> dict:
     target = target or {}
     bounty = bounty or {}
@@ -692,7 +1480,7 @@ async def _analyze_source_once(
 
     prompt = _build_prompt(target, bounty, prior_attempts=prior_attempts,
                            attempt_count=attempt_count,
-                           repair_of=repair_of)
+                           repair_of=repair_of, selection=selection)
     try:
         raw = await query_llm(
             prompt,
@@ -959,10 +1747,18 @@ async def _analyze_source_impl(
     denied payloads show which brain actually answered.
     """
     meta: list = []
+    # One selection per attempt, shared by the prompt (and its
+    # repair retry) and the recorded payload fields below.
+    try:
+        selection = _select_excerpts(
+            target, bounty, prior_attempts=prior_attempts,
+            attempt_count=attempt_count)
+    except Exception:
+        selection = None
     result = await _analyze_source_once(
         target, bounty, query_llm=query_llm,
         prior_attempts=prior_attempts, attempt_count=attempt_count,
-        meta_out=meta)
+        meta_out=meta, selection=selection)
     notes_text = " ".join(result.get("validation_notes") or [])
     repair_of = ""
     if result.get("llm_error") == "empty response":
@@ -973,19 +1769,24 @@ async def _analyze_source_impl(
         retry = await _analyze_source_once(
             target, bounty, query_llm=query_llm,
             prior_attempts=prior_attempts, attempt_count=attempt_count,
-            repair_of=repair_of, meta_out=meta)
+            repair_of=repair_of, meta_out=meta, selection=selection)
         retry_notes = list(retry.get("validation_notes") or [])
         retry_notes.append(
             f"repair retry after {repair_of} first response: "
             + ("grounded" if retry.get("grounded") else "still ungrounded"))
         retry["validation_notes"] = retry_notes
         result = retry
-    source_files = (target or {}).get("source_files") or []
-    rotate = (max(1, int(attempt_count or 1)) - 1) % max(1, len(source_files))
-    window = list(source_files[rotate:]) + list(source_files[:rotate])
-    result["excerpt_files"] = [
-        f.get("path", "") for f in window[:MAX_EXCERPT_FILES]
-        if isinstance(f, dict)]
+    if selection is not None:
+        result["excerpt_files"] = selection.get("files") or []
+        result["excerpt_functions"] = selection.get("functions") or []
+        result["excerpt_bytes"] = selection.get("bytes") or 0
+        result["excerpt_ranked_files"] = \
+            selection.get("ranked_files") or []
+        result["excerpt_candidate"] = selection.get("excerpt_candidate")
+        # Doability verdict + candidate on the payload (rec 5),
+        # whether the runner supplied it or analysis computed it.
+        result["preflight"] = selection.get("preflight")
+        result["doability"] = selection.get("preflight")
     result["excerpt_attempt"] = int(attempt_count or 1)
     result["llm_attempts"] = meta
     for entry in reversed(meta):
@@ -1043,7 +1844,13 @@ async def analyze_source(
         ("llm_model", ""),
         ("llm_attempts", []),
         ("excerpt_files", []),
+        ("excerpt_functions", []),
+        ("excerpt_bytes", 0),
+        ("excerpt_ranked_files", []),
+        ("excerpt_candidate", None),
         ("excerpt_attempt", 1),
+        ("preflight", None),
+        ("doability", None),
     ):
         result.setdefault(key, default)
     return result

@@ -96,6 +96,18 @@ def run(coro):
     return asyncio.run(coro)
 
 
+def verify_source(bounty):
+    """Simulate the scanner tree check passing (Grafana gate):
+    assignment/attemptable only follow verified supported source."""
+    return scanner.apply_source_verification(bounty, {
+        "status": "verified_source", "repo_url": bounty.get("repo_url"),
+        "reason": "tree contains supported source",
+        "supported_file_count": 1,
+        "supported_files": ["contracts/Vault.sol"],
+        "tree_file_count": 2, "extensions": {".sol": 1},
+        "docs_only": False, "policy_docs_repo": False})
+
+
 class FakeResponse:
     def __init__(self, payload, is_json):
         self._payload = payload
@@ -186,7 +198,7 @@ class ScannerSolvability(unittest.TestCase):
                          has_onchain_target=True,
                          scope=[f"smart_contract: {ADDR}"])
         self.assertFalse(b["attemptable"])
-        self.assertTrue(b["discovery_only"])
+        self.assertFalse(b["picked"])
         self.assertIn("no resolvable repo", b["attemptable_reason"])
 
     def test_repo_program_outranks_address_only_million(self):
@@ -196,6 +208,8 @@ class ScannerSolvability(unittest.TestCase):
             name="Small", reward=25_000,
             repo="https://github.com/acme/contracts",
             has_scope=True, has_onchain_target=True, bid="immunefi:small")
+        self.assertFalse(solvable["attemptable"])  # unverified tree
+        verify_source(solvable)
         self.assertTrue(solvable["attemptable"])
         self.assertGreater(solvable["priority_score"], rich["priority_score"])
         ordered = scanner.order_attemptable_pool([rich, solvable])
@@ -218,7 +232,8 @@ class ScannerSolvability(unittest.TestCase):
         self.assertIsNone(b["program_max_payout_usd"])
         self.assertTrue(b["program_max_payout_unknown_reason"])
         self.assertIsNone(b["estimated_payout"])
-        self.assertTrue(b["attemptable"])  # repo+URL is enough
+        verify_source(b)
+        self.assertTrue(b["attemptable"])  # verified source+URL is enough
 
     def test_diversity_reserves_non_immunefi_slots(self):
         bounties = []
@@ -235,6 +250,8 @@ class ScannerSolvability(unittest.TestCase):
                 tier_name="Tier 2", bounty_id=f"bugcrowd:bug{i}",
                 has_scope=True, scope=["smart_contract: Vault"])  # Fix14: specialist-matched scope
             bounties.append(scanner.normalize_bounty(raw, "bugcrowd", raw["platform_url"]))
+        for b in bounties:
+            verify_source(b)
         ordered = scanner.order_attemptable_pool(bounties)
         self.assertEqual(ordered[3]["platform"], "bugcrowd")
         self.assertEqual(ordered[7]["platform"], "bugcrowd")
@@ -399,6 +416,7 @@ class ScopeNormalization(unittest.TestCase):
             tier_name="Tier 4", bounty_id="immunefi:originprotocol",
             has_scope=True, scope="smart_contract: " + ADDR)
         normalized = scanner.normalize_bounty(raw, "immunefi", raw["platform_url"])
+        verify_source(normalized)
         out = runner.normalize_scanner_output([normalized])[0]
         self.assertEqual(out["platform_url"], raw["platform_url"])
         self.assertEqual(out["program_url"], raw["platform_url"])
@@ -627,10 +645,16 @@ class DeniedPayload(unittest.TestCase):
         for key in ("specialist", "agent_name", "attempt_started_at",
                     "denied_at", "program_url", "repo_url",
                     "target_address", "target_address_provenance",
-                    "trial_results", "poc_hash", "sandbox_build_hash",
+                    "trial_results", "poc_hash", "hash_status",
                     "estimated_payout", "estimated_payout_reason",
                     "program_max_payout_usd", "what_tried"):
             self.assertIn(key, payload)
+        # No trials ran: sandbox hashes do not exist — omitted from
+        # the payload (not null/MISSING), reason in hash_status.
+        self.assertNotIn("sandbox_build_hash", payload)
+        self.assertNotIn("sandbox_destruction_hash", payload)
+        self.assertIn("not_applicable",
+                      payload["hash_status"]["sandbox_build_hash"])
         self.assertIsNone(payload["estimated_payout"])
         self.assertIsNone(comms.saved[0]["estimated_payout"])
         self.assertEqual(payload["agent_name"], "B2 Minter")

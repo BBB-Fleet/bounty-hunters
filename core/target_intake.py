@@ -41,10 +41,10 @@ ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 ADDRESS_RE = re.compile(r"0x[a-fA-F0-9]{40}")
 BASE58_RE = re.compile(r"[1-9A-HJ-NP-Za-km-z]{32,44}")
 
-# Bounds keep one bounty cheap: at most 8 files, 12 KiB each, 96 KiB total.
-MAX_SOURCE_FILES = 8
-MAX_FILE_BYTES = 12 * 1024
-MAX_TOTAL_BYTES = 96 * 1024
+# Bounds: 24 files, 64 KiB each, 768 KiB total (Fix15 excerpt bodies).
+MAX_SOURCE_FILES = 24
+MAX_FILE_BYTES = 64 * 1024
+MAX_TOTAL_BYTES = 768 * 1024
 # Dec 16 2026 (RootstockLabs gap 2): node-software languages included —
 # powpeg-node is Java; with no .java here its repo fetched zero files
 # and the attempt silently degraded to a template.
@@ -422,6 +422,198 @@ def _fetch_file_content(owner, repo, branch, path, headers):
         f"?ref={branch}", alt_headers)
 
 
+# ---------------------------------------------------------------------------
+# Policy/docs-only repo gate (Grafana bugbounty, Dec 17 2026)
+#
+# grafana/bugbounty is 4 markdown files: the program's policy repo,
+# not its code. It passed the scanner's repo-URL check, was assigned
+# to the Minter, and staged a wasted denied report (no_supported_
+# source, 0 trials, no hashes). A repo URL is NOT source. Before any
+# specialist is assigned or an attempt slot consumed, the repo tree
+# must be checked for supported source; a policy/docs-only repo is
+# resolved to a real code repo named in the program's own scope when
+# possible, else the bounty is not picked — no denied report.
+# ---------------------------------------------------------------------------
+
+# Repo names that are policy/docs by convention. A name is only a
+# hint (it triggers scope-repo resolution when the tree cannot be
+# read); the tree verdict below is authoritative — a repo named
+# "docs" that contains real code passes, and a repo named
+# "contracts" containing only markdown does not.
+POLICY_DOCS_REPO_NAMES = {
+    "bugbounty", "bug-bounty", "bug_bounty", "bounty", "bounties",
+    "security", "security-policy", "responsible-disclosure",
+    "disclosure", ".github", "docs", "doc", "documentation",
+    "security-advisories", "advisories",
+}
+
+# Source under these top-level dirs is repo automation / examples,
+# not the program's code: a .py helper in .github/scripts or a
+# docs/ example must not make a policy repo look like a code repo.
+_NON_CODE_TOP_DIRS = {".github", "docs", "doc", "documentation"}
+
+
+def is_policy_docs_repo(repo_url: str) -> bool:
+    """True when the repo NAME is a policy/docs convention name."""
+    _owner, repo = _parse_github_repo(repo_url or "")
+    return bool(repo) and repo.lower() in POLICY_DOCS_REPO_NAMES
+
+
+def classify_repo_tree(tree_entries) -> dict:
+    """Classify a GitHub recursive-tree listing by supported source.
+
+    Returns {has_supported_source, supported_paths,
+    supported_file_count, tree_file_count, extensions, docs_only}.
+    Supported = a non-empty blob with a SOURCE_EXTENSIONS suffix
+    outside .github/docs automation dirs. docs_only = files exist
+    but none is supported source (the Grafana 4×.md shape).
+    """
+    ext_counts: Dict[str, int] = {}
+    supported: List[str] = []
+    file_count = 0
+    for e in tree_entries or []:
+        if not isinstance(e, dict) or e.get("type") != "blob":
+            continue
+        path = e.get("path")
+        if not isinstance(path, str) or not path:
+            continue
+        file_count += 1
+        name = path.rsplit("/", 1)[-1]
+        if "." in name:
+            ext = "." + name.rsplit(".", 1)[-1].lower()
+            ext_counts[ext] = ext_counts.get(ext, 0) + 1
+        size = e.get("size")
+        if size is not None and not (isinstance(size, (int, float))
+                                     and size > 0):
+            continue
+        top = path.split("/", 1)[0].lower()
+        if top in _NON_CODE_TOP_DIRS:
+            continue
+        if path.lower().endswith(SOURCE_EXTENSIONS):
+            supported.append(path)
+    return {
+        "has_supported_source": bool(supported),
+        "supported_paths": supported,
+        "supported_file_count": len(supported),
+        "tree_file_count": file_count,
+        "extensions": dict(sorted(ext_counts.items(),
+                                  key=lambda kv: -kv[1])[:12]),
+        "docs_only": bool(file_count) and not supported,
+    }
+
+
+def verify_repo_source(repo_url: str, fetch_json=None) -> dict:
+    """Tree-check one repo for supported source (scanner/intake gate).
+
+    Returns {status, repo_url, reason, supported_file_count,
+    supported_files (sample), tree_file_count, extensions,
+    docs_only, policy_docs_repo, default_branch} where status is:
+      verified_source     tree contains supported source files
+      no_supported_source tree read OK, no supported source
+                          (policy/docs-only repo — not picked
+                          unless scope names a real code repo)
+      fetch_failed        tree could not be read / was truncated
+                          with no supported source in the partial
+                          listing (inconclusive, never claimed
+                          docs-only)
+      not_a_repo          not a github.com owner/repo URL
+    `fetch_json(url) -> dict|None` is injectable for tests.
+    """
+    result = {
+        "status": "fetch_failed", "repo_url": repo_url or "",
+        "reason": "", "supported_file_count": 0, "supported_files": [],
+        "tree_file_count": 0, "extensions": {}, "docs_only": False,
+        "policy_docs_repo": is_policy_docs_repo(repo_url or ""),
+        "default_branch": "",
+    }
+    owner, repo = _parse_github_repo(repo_url or "")
+    if not owner:
+        result["status"] = "not_a_repo"
+        result["reason"] = f"not a github.com repo URL: {repo_url!r}"
+        return result
+    result["repo_url"] = f"https://github.com/{owner}/{repo}"
+    fetch = fetch_json or (
+        lambda url: _http_get_json_retry(url, _github_headers()))
+    meta = fetch(f"https://api.github.com/repos/{owner}/{repo}")
+    if not isinstance(meta, dict):
+        result["reason"] = (f"GitHub API could not read repo "
+                            f"{owner}/{repo}; source unverified")
+        return result
+    branch = meta.get("default_branch") or "main"
+    result["default_branch"] = branch
+    tree = fetch(f"https://api.github.com/repos/{owner}/{repo}"
+                 f"/git/trees/{branch}?recursive=1")
+    if not isinstance(tree, dict) or not isinstance(tree.get("tree"), list):
+        result["reason"] = (f"GitHub API could not list repo tree for "
+                            f"{owner}/{repo}; source unverified")
+        return result
+    classified = classify_repo_tree(tree["tree"])
+    result.update({
+        "supported_file_count": classified["supported_file_count"],
+        "supported_files": classified["supported_paths"][:8],
+        "tree_file_count": classified["tree_file_count"],
+        "extensions": classified["extensions"],
+        "docs_only": classified["docs_only"],
+    })
+    if classified["has_supported_source"]:
+        result["status"] = "verified_source"
+        result["reason"] = (
+            f"repo {owner}/{repo} tree contains "
+            f"{classified['supported_file_count']} supported source "
+            f"file(s), e.g. {classified['supported_paths'][0]}")
+        return result
+    if tree.get("truncated"):
+        # A truncated partial tree with no source seen proves
+        # nothing about the rest of the repo.
+        result["reason"] = (
+            f"repo {owner}/{repo} tree listing was truncated and "
+            f"the partial listing shows no supported source; "
+            f"inconclusive, not claimed docs-only")
+        return result
+    top = ", ".join(f"{k}×{v}" for k, v in
+                    list(classified["extensions"].items())[:6]) or "none"
+    result["status"] = "no_supported_source"
+    result["reason"] = (
+        f"repo {owner}/{repo} is policy/docs-only: tree has "
+        f"{classified['tree_file_count']} file(s) ({top}) and no "
+        f"supported source files")
+    return result
+
+
+def scope_repo_candidates(texts, exclude=()) -> List[str]:
+    """Real-code repo candidates named in the program's own scope.
+
+    Extracts github.com owner/repo URLs from scope/asset text,
+    dropping the excluded repo(s), policy/docs-named repos, and
+    reserved GitHub owners. Order preserved, deduped. These are the
+    only repos a docs-only program may be resolved to — a code repo
+    is never guessed from the program/org name.
+    """
+    excluded = {_repo_url_from_link(u).lower() for u in (exclude or []) if u}
+    candidates: List[str] = []
+    for text in texts or []:
+        for m in re.finditer(
+                r"github\.com/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+)",
+                str(text or "")):
+            owner, repo = m.group(1), re.sub(r"\.git$", "", m.group(2))
+            repo = repo.rstrip(".,);\"'")
+            if not repo or owner.lower() in (
+                    "settings", "orgs", "marketplace", "features",
+                    "pricing", "about", "security", "sponsors",
+                    "topics", "collections", "explore", "github",
+                    "actions", "apps", "login", "join", "search"):
+                continue
+            if repo.lower() in ("sponsors", "followers", "following",
+                                "repositories", "issues", "pulls"):
+                continue
+            url = f"https://github.com/{owner}/{repo}"
+            if url.lower() in excluded or is_policy_docs_repo(url):
+                continue
+            if url not in candidates:
+                candidates.append(url)
+    return candidates
+
+
 def _fetch_repo_source_files(repo_url: str, notes: List[str]):
     """
     Fetch a bounded set of source files from a public GitHub repo.
@@ -466,15 +658,15 @@ def _fetch_repo_source_files(repo_url: str, notes: List[str]):
         notes.append(info["reason"])
         return [], head_sha, info
 
-    ext_counts: Dict[str, int] = {}
-    for e in tree["tree"]:
-        if e.get("type") == "blob" and isinstance(e.get("path"), str):
-            name = e["path"].rsplit("/", 1)[-1]
-            if "." in name:
-                ext = "." + name.rsplit(".", 1)[-1].lower()
-                ext_counts[ext] = ext_counts.get(ext, 0) + 1
-    info["extensions"] = dict(
-        sorted(ext_counts.items(), key=lambda kv: -kv[1])[:12])
+    # Tree check (Grafana gate): supported source outside
+    # .github/docs automation dirs, or this repo is policy/docs-only
+    # and must not consume a specialist/attempt.
+    classified = classify_repo_tree(tree["tree"])
+    info["extensions"] = classified["extensions"]
+    info["supported_file_count"] = classified["supported_file_count"]
+    info["tree_file_count"] = classified["tree_file_count"]
+    info["docs_only"] = classified["docs_only"]
+    info["policy_docs_repo"] = is_policy_docs_repo(repo_url)
 
     def _priority(path: str) -> int:
         low = path.lower()
@@ -486,19 +678,24 @@ def _fetch_repo_source_files(repo_url: str, notes: List[str]):
             return 1
         return 2
 
-    candidates = [
-        e["path"] for e in tree["tree"]
-        if e.get("type") == "blob" and isinstance(e.get("path"), str)
-        and e["path"].lower().endswith(SOURCE_EXTENSIONS)
-        and e.get("size", 0) > 0
-    ]
+    candidates = list(classified["supported_paths"])
     if not candidates:
         top = ", ".join(f"{k}×{v}" for k, v in
                         list(info["extensions"].items())[:6]) or "none"
-        info["status"] = "no_supported_source"
-        info["reason"] = (
-            f"repo {owner}/{repo} has no files with supported source "
-            f"extensions {SOURCE_EXTENSIONS}; tree extensions: {top}")
+        if tree.get("truncated"):
+            info["status"] = "fetch_failed"
+            info["reason"] = (
+                f"repo {owner}/{repo} tree listing was truncated "
+                f"and the partial listing shows no supported source "
+                f"(extensions: {top}); inconclusive, not claimed "
+                f"docs-only")
+        else:
+            info["status"] = "no_supported_source"
+            info["reason"] = (
+                f"repo {owner}/{repo} is policy/docs-only: tree has "
+                f"{classified['tree_file_count']} file(s) ({top}) and "
+                f"no supported source files "
+                f"{SOURCE_EXTENSIONS} outside .github/docs")
         notes.append(info["reason"])
         return [], head_sha, info
     candidates.sort(key=lambda p: (_priority(p), p))
@@ -824,9 +1021,76 @@ def resolve_target(bounty: dict) -> dict:
                 program_ids.append(pid)
 
     # --- GitHub repo: actually fetched source code + HEAD commit ---
+    # Policy/docs-only gate: the tree check inside
+    # _fetch_repo_source_files proves whether the resolved repo
+    # contains supported source BEFORE any specialist/attempt. A
+    # docs-only repo (grafana/bugbounty shape) is resolved to a real
+    # code repo named in the program's own scope — then the curated
+    # mapping — and adopted only when that repo actually yields
+    # source. No alternate source => not picked (below), never
+    # a denied attempt.
+    rejected_repos: List[dict] = []
     if repo_url:
         source_files, repo_commit, fetch_info = _fetch_repo_source_files(repo_url, notes)
-        if not source_files and bounty_id in CURATED_PROGRAM_REPOS:
+        docs_only = (not source_files
+                     and fetch_info.get("status") == "no_supported_source")
+        policy_unreadable = (not source_files
+                             and fetch_info.get("status") == "fetch_failed"
+                             and is_policy_docs_repo(repo_url))
+        if docs_only or policy_unreadable:
+            alternates = [
+                (url, "program_scope_after_docs_only")
+                for url in scope_repo_candidates(
+                    list(scope_items) + list(asset_names),
+                    exclude=[repo_url])[:4]
+            ]
+            if bounty_id in CURATED_PROGRAM_REPOS:
+                mapped = CURATED_PROGRAM_REPOS[bounty_id]
+                if mapped != repo_url and all(
+                        mapped != url for url, _src in alternates):
+                    alternates.append((mapped, "curated_mapping"))
+            rejected_repos.append({
+                "repo_url": repo_url,
+                "status": fetch_info.get("status", ""),
+                "reason": fetch_info.get("reason", ""),
+            })
+            for alt_url, alt_source in alternates:
+                if alt_source == "curated_mapping":
+                    owner, repo = _parse_github_repo(alt_url)
+                    if not _github_repo_exists(owner or "", repo or ""):
+                        rejected_repos.append({
+                            "repo_url": alt_url,
+                            "status": "curated_repo_missing",
+                            "reason": "curated mapping repo no longer "
+                                      "exists on GitHub",
+                        })
+                        continue
+                alt_files, alt_commit, alt_info = \
+                    _fetch_repo_source_files(alt_url, notes)
+                if alt_files:
+                    notes.append(
+                        f"policy/docs-only repo {repo_url} yielded no "
+                        f"supported source; resolved to real code repo "
+                        f"{alt_url} from "
+                        f"{'program scope' if alt_source != 'curated_mapping' else 'curated mapping'}"
+                    )
+                    repo_url = alt_url
+                    repo_source = alt_source
+                    source_files, repo_commit = alt_files, alt_commit
+                    fetch_info = alt_info
+                    break
+                rejected_repos.append({
+                    "repo_url": alt_url,
+                    "status": alt_info.get("status", ""),
+                    "reason": alt_info.get("reason", ""),
+                })
+            if not source_files and alternates:
+                notes.append(
+                    "no real code repo could be resolved from program "
+                    "scope for docs-only repo "
+                    f"{rejected_repos[0]['repo_url']}: checked "
+                    + ", ".join(url for url, _src in alternates))
+        elif not source_files and bounty_id in CURATED_PROGRAM_REPOS:
             mapped = CURATED_PROGRAM_REPOS[bounty_id]
             if mapped != repo_url:
                 owner, repo = _parse_github_repo(mapped)
@@ -871,7 +1135,25 @@ def resolve_target(bounty: dict) -> dict:
                       "extensions": {}}
         notes.append(fetch_info["reason"])
 
-    resolvable = bool(contract_addresses or program_ids or source_files)
+    # Discovery-only verdict: tree-proven policy/docs-only repo with
+    # no real code repo resolvable from program scope. The runner
+    # skips it with this reason — no specialist assigned, no denied
+    # report, no attempt slot — even if scope also lists contract
+    # addresses (an address without source cannot ground a PoC).
+    not_picked = bool(
+        not source_files
+        and fetch_info.get("status") == "no_supported_source")
+    not_picked_reason = ""
+    if not_picked:
+        not_picked_reason = (
+            f"not picked: {fetch_info.get('reason') or 'repo has no supported source'}; "
+            f"no real code repo named in program scope could be "
+            f"resolved, so no specialist is assigned and no attempt "
+            f"slot is consumed")
+        notes.append(not_picked_reason)
+    source_verified = bool(source_files)
+    resolvable = bool(source_files or (
+        (contract_addresses or program_ids) and not not_picked))
 
     # --- Chain (gap 1): asset explorer host first, then an
     # unambiguous chain keyword in the program slug/title, else
@@ -943,13 +1225,16 @@ def resolve_target(bounty: dict) -> dict:
         unavailable_reason = ""
     else:
         availability = "UNAVAILABLE"
-        unavailable_reason = (
-            "no repo could be resolved from the program's own sources "
-            "and no in-scope contract address or program ID was published; "
-            "there is nothing to audit"
-        )
-        if fetch_info.get("reason"):
-            unavailable_reason += f"; source fetch: {fetch_info['reason']}"
+        if not_picked:
+            unavailable_reason = not_picked_reason
+        else:
+            unavailable_reason = (
+                "no repo could be resolved from the program's own sources "
+                "and no in-scope contract address or program ID was published; "
+                "there is nothing to audit"
+            )
+            if fetch_info.get("reason"):
+                unavailable_reason += f"; source fetch: {fetch_info['reason']}"
         notes.append(f"target UNAVAILABLE: {unavailable_reason}")
 
     return {
@@ -989,6 +1274,18 @@ def resolve_target(bounty: dict) -> dict:
         "source_fetch_status": fetch_info.get("status", ""),
         "source_fetch_reason": fetch_info.get("reason", ""),
         "repo_extensions": fetch_info.get("extensions", {}),
+        # Tree-verification verdict (Grafana gate): source_verified
+        # only when supported source was actually fetched;
+        # not_picked when the tree proved policy/docs-only and
+        # no scope code repo resolved. rejected_repos records every
+        # repo checked and turned away, with its reason.
+        "source_verified": source_verified,
+        "repo_source_status": (
+            "verified_source" if source_verified
+            else fetch_info.get("status", "")),
+        "not_picked": not_picked,
+        "not_picked_reason": not_picked_reason,
+        "rejected_repos": rejected_repos,
         "executable_chain": executable_chain,
         "resolvable": resolvable,
         "availability": availability,

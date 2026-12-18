@@ -51,7 +51,9 @@ from core.bounty_shared_config import MASTER_BUG_BOUNTY_SOURCES
 # which lives in core/target_intake.py — without this import every
 # Immunefi fetch raised NameError and returned [], starving the loop of
 # its only repo+payout source.
-from core.target_intake import _extract_addresses, match_org_repo
+from core.target_intake import (
+    _extract_addresses, match_org_repo, scope_repo_candidates,
+    verify_repo_source)
 from core.doability import match_specialist
 
 AGENT_ID = 1
@@ -138,10 +140,13 @@ def solvability_score(bounty: dict) -> float:
     payout (5) and a specialist-matched type (5) add up. An org link
     that might resolve to a repo earns 10 as a candidate signal but
     does NOT make the listing attemptable until a repo is adopted.
+    A tree-proven policy/docs-only repo (no_supported_source) earns
+    no repo points at all — it is not source (Grafana gate).
     """
     bounty = bounty or {}
     score = 0.0
-    if _github_repo_url(bounty.get("repo_url") or ""):
+    if _github_repo_url(bounty.get("repo_url") or "") and \
+            bounty.get("repo_source_status") != "no_supported_source":
         score += 60.0
     elif bounty.get("github_org_url"):
         score += 10.0
@@ -176,12 +181,35 @@ def attemptable_reason(bounty: dict) -> str:
     if not match.get("agent_id"):
         return ("not attemptable: no specialist can do this bounty — "
                 + (match.get("reason") or "no capability match"))
-    return (f"attemptable: repo/source + program URL + "
+    # Grafana gate: a repo URL is not source. Attemptable only after
+    # the repo tree was checked and contains supported source; a
+    # policy/docs-only repo is not picked with the tree reason,
+    # and no specialist is assigned before verification.
+    status = str(bounty.get("repo_source_status") or "unverified")
+    if status == "no_supported_source":
+        return ("not picked: "
+                + (bounty.get("repo_source_reason")
+                   or f"repo {bounty.get('repo_url')} is "
+                      "policy/docs-only with no supported source")
+                + "; no real code repo named in program scope "
+                  "resolved, no specialist assigned, no attempt slot")
+    if status == "fetch_failed":
+        return ("not attemptable: repo source could not be "
+                "tree-verified this scan ("
+                + (bounty.get("repo_source_reason") or "GitHub API "
+                   "fetch failed")
+                + "); no specialist assigned until supported "
+                  "source is verified")
+    if status != "verified_source" or not bounty.get("repo_source_verified"):
+        return ("not attemptable: repo source not yet tree-verified "
+                f"({bounty.get('repo_url')}); no specialist assigned "
+                "until the tree shows supported source")
+    return (f"attemptable: tree-verified repo source + program URL + "
             f"{match.get('reason') or 'specialist matched'}")
 
 
 def is_attemptable(bounty: dict) -> bool:
-    """True only with repo/source + program URL + a specialist who can do it.
+    """True only with tree-verified source + program URL + a specialist.
 
     Solvability-first (Blade, Dec 17): an on-chain address alone is
     NOT attemptable — with no source, analysis cannot ground a real
@@ -189,14 +217,77 @@ def is_attemptable(bounty: dict) -> bool:
     template probing an arbitrary first asset. Payout is not
     required (some sources publish a repo/scope but no amount; the
     payout is then honestly unknown, ranked as a tiebreak).
+
+    Grafana gate (Dec 17): a repo URL alone is NOT attemptable
+    either — grafana/bugbounty (4 markdown files) was assigned to
+    the Minter and staged a wasted denied report. The repo tree
+    must be verified to contain supported source
+    (repo_source_verified, set by apply_source_verification after
+    core.target_intake.verify_repo_source) before a specialist is
+    assigned or an attempt slot consumed.
     """
     bounty = bounty or {}
     match = bounty.get("specialist_match") or match_specialist(bounty)
     return bool(
         _github_repo_url(bounty.get("repo_url") or "")
+        and bounty.get("repo_source_status") == "verified_source"
+        and bounty.get("repo_source_verified")
         and (bounty.get("platform_url") or bounty.get("program_url")
              or bounty.get("bounty_url"))
         and match.get("agent_id"))
+
+
+def apply_source_verification(bounty: dict, verification: dict,
+                              resolved_repo_url: str = "",
+                              rejected_repos: list = None) -> dict:
+    """Apply a repo-tree verification verdict to a normalized bounty.
+
+    This is the ONLY place a specialist gets assigned: assignment,
+    attemptable, and not_picked all derive from the verdict.
+    verified_source -> assigned + attemptable (capability match
+    permitting); anything else -> unassigned + not picked with
+    the verification reason. When the docs-only repo was resolved
+    to a scope code repo, resolved_repo_url swaps repo_url and
+    rejected_repos records what was turned away and why.
+    """
+    verification = verification or {}
+    if rejected_repos:
+        bounty["rejected_repos"] = list(rejected_repos)
+    if resolved_repo_url and \
+            resolved_repo_url != bounty.get("repo_url"):
+        bounty["repo_url"] = resolved_repo_url
+        bounty["repo_source"] = "program_scope_after_docs_only"
+        bounty["has_repo"] = True
+    status = str(verification.get("status") or "fetch_failed")
+    bounty["repo_source_status"] = status
+    bounty["repo_source_verified"] = status == "verified_source"
+    bounty["repo_source_reason"] = str(verification.get("reason") or "")
+    bounty["repo_source_verification"] = {
+        k: verification.get(k) for k in (
+            "status", "repo_url", "reason", "supported_file_count",
+            "supported_files", "tree_file_count", "extensions",
+            "docs_only", "policy_docs_repo")
+    }
+    match = bounty.get("specialist_match") or match_specialist(bounty)
+    bounty["specialist_match"] = match
+    if bounty["repo_source_verified"]:
+        bounty["assigned_specialist"] = match.get("specialist")
+        bounty["assigned_agent_id"] = match.get("agent_id")
+    else:
+        # No specialist assigned to unverified/docs-only repos —
+        # the Grafana/Minter wasted attempt must not recur.
+        bounty["assigned_specialist"] = None
+        bounty["assigned_agent_id"] = None
+    bounty["solvability_score"] = solvability_score(bounty)
+    bounty["priority_score"] = compute_priority_score(
+        bounty.get("program_max_payout_usd") or 0,
+        bounty.get("program_severity") or "MEDIUM",
+        bounty.get("detail_completeness", 0.0),
+        solvability=bounty["solvability_score"])
+    bounty["attemptable"] = is_attemptable(bounty)
+    bounty["attemptable_reason"] = attemptable_reason(bounty)
+    bounty["picked"] = bounty["attemptable"]
+    return bounty
 
 
 
@@ -284,7 +375,7 @@ def _slugify(name: str) -> str:
 # Solvability-first selection + generic extraction (Blade, Dec 17 2026)
 #
 # Attempt slots are for programs with a resolvable repo/source. An
-# address-only program (however large the payout) is discovery-only:
+# address-only program (however large the payout) is not picked:
 # there is no source to ground a real bug/PoC in, and template-probing
 # its first asset address is retired. Payout is a tiebreak only and
 # is never double-counted through a payout-derived tier term.
@@ -729,7 +820,7 @@ async def _fetch_disclose(session, api_url, tier_name, reason, platform_key):
     own fields, then detail-enrich a rotating slice of policy pages.
 
     The list itself carries no amounts and usually no repo, so most
-    disclose programs are discovery-only. Programs whose policy/
+    disclose programs are not picked. Programs whose policy/
     contact URLs already name a GitHub repo are attemptable at once.
     The detail slice rotates by day-of-year over the eligible list
     (the list is alphabetical; a fixed head slice would only ever
@@ -992,7 +1083,7 @@ async def _fetch_immunefi(session, api_url, tier_name, reason, platform_key):
             break
     # Org-only githubUrls: resolve via GitHub API matching in-scope
     # asset names (bounded, top payout first). Unmatched stays
-    # discovery-only — no attempt slot, no template probe.
+    # not picked — no attempt slot, no template probe.
     await _resolve_org_repos(session, programs)
     _log(f"immunefi: {len(programs)} open programs (of {len(data)} listed), "
          f"{sum(1 for r in programs if r.get('repo_url'))} with repo")
@@ -1245,19 +1336,133 @@ def normalize_bounty(raw, platform_key, url):
         "discovered_at": now.isoformat(),
         "state": "DISCOVERED",
     }
-    # Blade Dec 17: Scanner assigns only bounties a specialist
-    # (agents 3-7) can actually do, matched on scope/type/language.
+    # Blade Dec 17: Scanner capability-matches bounties to a
+    # specialist (agents 3-7) on scope/type/language, but ASSIGNS
+    # nobody here. Assignment happens in apply_source_verification
+    # only after the repo tree is verified to contain supported
+    # source — a policy/docs-only repo (grafana/bugbounty) must
+    # never reach a specialist or an attempt slot.
     bounty["specialist_match"] = match_specialist(bounty)
-    bounty["assigned_specialist"] = bounty["specialist_match"].get("specialist")
-    bounty["assigned_agent_id"] = bounty["specialist_match"].get("agent_id")
+    bounty["assigned_specialist"] = None
+    bounty["assigned_agent_id"] = None
+    bounty["repo_source_status"] = (
+        str(raw.get("repo_source_status") or "unverified")
+        if repo_url else "no_repo")
+    bounty["repo_source_verified"] = bool(
+        raw.get("repo_source_verified")
+        and bounty["repo_source_status"] == "verified_source")
+    bounty["repo_source_reason"] = str(raw.get("repo_source_reason") or "")
+    bounty["rejected_repos"] = list(raw.get("rejected_repos") or [])
+    if bounty["repo_source_verified"]:
+        bounty["assigned_specialist"] = \
+            bounty["specialist_match"].get("specialist")
+        bounty["assigned_agent_id"] = \
+            bounty["specialist_match"].get("agent_id")
     bounty["solvability_score"] = solvability_score(bounty)
     bounty["priority_score"] = compute_priority_score(
         reward_value, program_severity, completeness,
         solvability=bounty["solvability_score"])
     bounty["attemptable"] = is_attemptable(bounty)
     bounty["attemptable_reason"] = attemptable_reason(bounty)
-    bounty["discovery_only"] = not bounty["attemptable"]
+    bounty["picked"] = bounty["attemptable"]
     return bounty
+
+
+# Bounded tree-verification budget per scan: candidates are
+# priority-ordered, the run attempts at most 16 bounties, and
+# demoted docs-only repos need backfill — 64 verifications (cached
+# per repo, 2 GitHub calls each) covers that with headroom.
+SOURCE_VERIFY_LIMIT = 64
+
+
+async def _verify_attemptable_repos(bounties, verify_fn=None,
+                                    limit=SOURCE_VERIFY_LIMIT):
+    """Tree-verify candidate repos BEFORE assignment/attempt.
+
+    Candidates = repo + program URL + specialist capability match,
+    priority-ordered, bounded by `limit`. Each repo is checked once
+    per scan (cache). A policy/docs-only verdict triggers scope
+    resolution: repos named in the program's own scope are
+    tree-checked in turn and the first with supported source is
+    adopted; if none resolves, the bounty stays not picked,
+    unassigned, with the tree reason — no denied report, no
+    attempt slot. Candidates beyond the budget stay unverified
+    (not picked this scan), never assigned on a URL alone.
+    `verify_fn(repo_url) -> verification dict` is injectable;
+    the default is core.target_intake.verify_repo_source run in a
+    thread (urllib) under a small semaphore.
+    """
+    candidates = [
+        b for b in bounties
+        if _github_repo_url(b.get("repo_url") or "")
+        and (b.get("platform_url") or b.get("program_url"))
+        and (b.get("specialist_match") or {}).get("agent_id")
+        and not b.get("repo_source_verified")
+    ]
+    candidates.sort(key=lambda b: b.get("priority_score", 0),
+                    reverse=True)
+    cache = {}
+    semaphore = asyncio.Semaphore(8)
+
+    async def verify(repo_url):
+        if repo_url not in cache:
+            async with semaphore:
+                if verify_fn is not None:
+                    cache[repo_url] = verify_fn(repo_url)
+                else:
+                    cache[repo_url] = await asyncio.to_thread(
+                        verify_repo_source, repo_url)
+        return cache[repo_url]
+
+    async def verify_one(bounty):
+        repo_url = _github_repo_url(bounty["repo_url"])
+        verification = await verify(repo_url)
+        if verification.get("status") == "verified_source":
+            apply_source_verification(bounty, verification)
+            return
+        # Docs-only (or unreadable policy repo): resolve to a real
+        # code repo from the program's own scope, tree-checked.
+        rejected = [{
+            "repo_url": repo_url,
+            "status": verification.get("status", ""),
+            "reason": verification.get("reason", ""),
+        }]
+        if verification.get("status") == "no_supported_source" or \
+                verification.get("policy_docs_repo"):
+            scope_urls = scope_repo_candidates(
+                list(bounty.get("scope") or [])
+                + list(bounty.get("asset_names") or []),
+                exclude=[repo_url])[:3]
+            for alt_url in scope_urls:
+                alt = await verify(alt_url)
+                if alt.get("status") == "verified_source":
+                    _log(f"source verification {bounty.get('bounty_id')}: "
+                         f"docs-only {repo_url} resolved to scope "
+                         f"code repo {alt_url}")
+                    apply_source_verification(
+                        bounty, alt, resolved_repo_url=alt_url,
+                        rejected_repos=rejected)
+                    return
+                rejected.append({
+                    "repo_url": alt_url,
+                    "status": alt.get("status", ""),
+                    "reason": alt.get("reason", ""),
+                })
+        _log(f"source verification {bounty.get('bounty_id')}: "
+             f"{verification.get('reason')} — not picked, "
+             f"no specialist assigned")
+        apply_source_verification(bounty, verification,
+                                  rejected_repos=rejected)
+
+    await asyncio.gather(*(verify_one(b) for b in candidates[:limit]))
+    if len(candidates) > limit:
+        _log(f"source verification budget {limit} reached; "
+             f"{len(candidates) - limit} candidate(s) stay "
+             f"unverified, not picked this scan")
+    verified = sum(1 for b in bounties if b.get("attemptable"))
+    _log(f"source verification: {verified} attemptable after "
+         f"tree check of {min(len(candidates), limit)} candidate(s)")
+    return bounties
 
 
 def order_attemptable_pool(bounties, limit=MAX_SCAN_RESULTS):
@@ -1269,13 +1474,13 @@ def order_attemptable_pool(bounties, limit=MAX_SCAN_RESULTS):
     pipeline is not Immunefi-only when other sources yield solvable
     programs. Unfilled reserved slots fall back to global ranking;
     when only Immunefi is attemptable, it fills every slot.
-    Discovery-only listings follow, never ahead of an attemptable.
+    Blade Dec 17 correction: scanner picks ONLY bounties specialists
+    can actually do (tree-verified source + matched specialist).
+    Non-qualifying listings never enter the pool at all — there is
+    no downstream skip/discovery stage.
     """
     attemptable = sorted(
         (b for b in bounties if is_attemptable(b)),
-        key=lambda b: b.get("priority_score", 0), reverse=True)
-    discovery = sorted(
-        (b for b in bounties if not is_attemptable(b)),
         key=lambda b: b.get("priority_score", 0), reverse=True)
     ordered, remaining = [], list(attemptable)
     while remaining:
@@ -1288,7 +1493,7 @@ def order_attemptable_pool(bounties, limit=MAX_SCAN_RESULTS):
                 pick = non_immunefi[0]
         ordered.append(pick)
         remaining.remove(pick)
-    return (ordered + discovery)[:limit]
+    return ordered[:limit]
 
 
 async def scrape_platform(platform_key, url):
@@ -1315,9 +1520,9 @@ async def scrape_master_sources():
     """Fetch every master source, normalize, dedupe, order
     solvability-first with bounded diversity among attemptable.
 
-    Attemptable = resolvable repo/source (see is_attemptable);
-    address-only/thin listings are discovery-only and never ahead
-    of an attemptable bounty. Among attemptable, every 4th slot is
+    Only picked bounties return: tree-verified source + matched
+    specialist (see is_attemptable). Everything else never enters
+    the pool. Among attemptable, every 4th slot is
     reserved for non-Immunefi when available (order_attemptable_pool)
     — diversity over solvable programs, not the old quota over thin
     listings that forced cycles onto programs with nothing to audit.
@@ -1351,6 +1556,9 @@ async def scrape_master_sources():
         seen.add(dedupe_key)
         normalized.append(bounty)
 
+    # Tree-verify candidate repos before assignment/ordering: a
+    # policy/docs-only repo never becomes attemptable (Grafana).
+    await _verify_attemptable_repos(normalized)
     top = order_attemptable_pool(normalized, MAX_SCAN_RESULTS)
     attemptable = [b for b in top if b.get("attemptable")]
     _log(
@@ -1387,6 +1595,7 @@ async def run(comms=None, context=None):
                     continue
                 seen.add(b["bounty_id"])
                 deduped.append(b)
+            await _verify_attemptable_repos(deduped)
             bounties = order_attemptable_pool(deduped, MAX_SCAN_RESULTS)
         else:
             _log(f"unknown target_platform '{target}'; scanning all sources")

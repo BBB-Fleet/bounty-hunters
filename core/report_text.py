@@ -205,6 +205,72 @@ def program_header_fields(bounty, target, analysis, date_iso=None) -> dict:
     }
 
 
+def hash_status(poc_hash=None, sandbox_build_hash=None,
+                sandbox_destruction_hash=None, trials_run=0) -> dict:
+    """Honest hash provenance for a denied/no-trial row.
+
+    Real hashes are reported as present; hashes that cannot exist
+    (no Watchdog trials -> no sandbox hashes; denied -> no Boss
+    verified/proof hash, no Evidence bundle) are stated as
+    not-applicable with the reason — never rendered "MISSING",
+    which reads like evidence was lost instead of never created.
+    """
+    def _real(value):
+        return isinstance(value, str) and bool(value.strip())
+
+    if _real(sandbox_build_hash) and _real(sandbox_destruction_hash):
+        sandbox = "present: real Watchdog sandbox hashes"
+    elif trials_run:
+        sandbox = ("absent: trials ran but Watchdog returned no "
+                   "sandbox build/destruction hash")
+    else:
+        sandbox = ("not_applicable: no trials ran, Watchdog never "
+                   "ran, so no sandbox hash exists")
+    return {
+        "poc_hash": ("present: SHA-256 of the stored PoC/artifact"
+                     if _real(poc_hash) else
+                     "absent: no PoC/artifact text was stored"),
+        "sandbox_build_hash": sandbox,
+        "sandbox_destruction_hash": sandbox,
+        "verified_hash": ("not_applicable: denied attempt, no Boss "
+                          "3-trial consensus, so no verified hash "
+                          "exists"),
+        "proof_hash": ("not_applicable: denied attempt, no Boss "
+                       "3-trial consensus, so no proof hash exists"),
+        "evidence_chain_hash": ("not_applicable: denied attempt, "
+                                "no Evidence bundle was sealed"),
+    }
+
+
+def hash_lines(poc_hash=None, sandbox_build_hash=None,
+               sandbox_destruction_hash=None, trials_run=0) -> list:
+    """Markdown hash lines for a denied report (see hash_status).
+
+    The PoC/artifact hash is real and always shown when the
+    artifact exists; sandbox/verified hashes show their real
+    value when present and the honest not-applicable reason when
+    no trials ran — never "MISSING".
+    """
+    status = hash_status(poc_hash, sandbox_build_hash,
+                         sandbox_destruction_hash, trials_run)
+    lines = [
+        f"- PoC/artifact SHA-256: `{poc_hash}`"
+        if poc_hash else
+        f"- PoC/artifact SHA-256: {status['poc_hash']}",
+    ]
+    for label, value, key in (
+            ("Sandbox build hash", sandbox_build_hash,
+             "sandbox_build_hash"),
+            ("Sandbox destruction hash", sandbox_destruction_hash,
+             "sandbox_destruction_hash")):
+        lines.append(f"- {label}: `{value}`" if value
+                     else f"- {label}: {status[key]}")
+    lines.append(f"- Verified/proof hash: {status['verified_hash']}")
+    lines.append(
+        f"- Evidence chain hash: {status['evidence_chain_hash']}")
+    return lines
+
+
 def chain_label(target, analysis=None) -> str:
     """Human chain label: "name (chain <id>)", "chain <id>", the name
     alone, or "unknown" when intake could not resolve the chain.

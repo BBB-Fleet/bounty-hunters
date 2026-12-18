@@ -72,6 +72,8 @@ from core.finding_severity import assess_finding_severity
 from core.report_text import (
     chain_is_unknown,
     chain_label,
+    hash_lines,
+    hash_status,
     program_header_fields,
     strip_internal_comments,
 )
@@ -339,6 +341,16 @@ def normalize_scanner_output(scanner_result) -> list[dict]:
             "assigned_specialist": b.get("assigned_specialist"),
             "assigned_agent_id": b.get("assigned_agent_id"),
             "attemptable_reason": b.get("attemptable_reason") or "",
+            # Tree-verification verdict (Grafana gate): carried so
+            # the loop's is_attemptable re-check sees the same
+            # verdict the scanner made — docs-only/unverified repos
+            # stay not picked, unassigned.
+            "repo_source_status": b.get("repo_source_status") or "unverified",
+            "repo_source_verified": bool(b.get("repo_source_verified")),
+            "repo_source_reason": b.get("repo_source_reason") or "",
+            "picked": bool(b.get("picked", b.get("attemptable"))),
+            "not_picked_reason": b.get("not_picked_reason") or "",
+            "rejected_repos": list(b.get("rejected_repos") or []),
             "raw": b,
         }
         normalized.append(norm)
@@ -525,7 +537,9 @@ def _denied_formatted_submission(bounty: dict, reason: str, poc_code: str,
                                  attempt_count: int = 1,
                                  attempt_started_at: str = None,
                                  what_tried: list = None,
-                                 does_not_count: bool = False) -> str:
+                                 does_not_count: bool = False,
+                                 sandbox_build_hash: str = None,
+                                 sandbox_destruction_hash: str = None) -> str:
     """Honest markdown for a denied attempt, complete header.
 
     Agent/specialist, attempt n/5, attempt-start date, program URL,
@@ -609,6 +623,14 @@ def _denied_formatted_submission(bounty: dict, reason: str, poc_code: str,
         "",
         trials_md,
         "",
+        "## Hashes",
+        "",
+        # Real PoC/artifact hash; sandbox/verified hashes only when
+        # they exist — on no-trial rows they are honestly
+        # not-applicable with the reason, never "MISSING".
+        *hash_lines(_poc_hash(poc_code), sandbox_build_hash,
+                    sandbox_destruction_hash, trials_run=len(trials)),
+        "",
     ])
     return strip_internal_comments(rendered)
 
@@ -652,6 +674,11 @@ def _intake_what_tried(bounty: dict, target: dict) -> list:
     tried.append(f"chain: {target.get('chain') or 'unknown'} "
                  f"(status {target.get('chain_status') or 'unset'}), "
                  f"asset class {target.get('asset_class') or 'unknown'}")
+    for rejected in (target.get("rejected_repos") or [])[:4]:
+        if isinstance(rejected, dict):
+            tried.append(
+                f"rejected repo {rejected.get('repo_url')}: "
+                f"{rejected.get('status')} — {rejected.get('reason')}")
     for note in (target.get("notes") or [])[:6]:
         tried.append(f"intake note: {note}")
     return tried
@@ -752,7 +779,9 @@ async def _stage_denied(comms: BountyComms, bounty: dict, target: dict, reason: 
         analysis=src_analysis, root_cause=root_cause,
         specialist=specialist_summary, attempt_count=attempt_count,
         attempt_started_at=attempt_started_at, what_tried=what_tried,
-        does_not_count=does_not_count_toward_attempt_cap)
+        does_not_count=does_not_count_toward_attempt_cap,
+        sandbox_build_hash=sandbox_build_hash,
+        sandbox_destruction_hash=sandbox_destruction_hash)
     repo_url = bounty.get("repo_url") or (target or {}).get("repo_url") or ""
     program_max = bounty.get("program_max_payout_usd")
     payload = {
@@ -804,11 +833,25 @@ async def _stage_denied(comms: BountyComms, bounty: dict, target: dict, reason: 
         "trial_results": trials,
         "consensus_trials": len(trials),
         "trial_results_reason": trial_results_reason,
-        "sandbox_build_hash": sandbox_build_hash,
-        "sandbox_destruction_hash": sandbox_destruction_hash,
+        # Hash honesty (Grafana row: hashes showed MISSING on a
+        # 0-trial row): real sandbox hashes ride under their keys;
+        # when no trials ran they do not exist, so the keys are
+        # OMITTED from the payload — not null placeholders a
+        # renderer prints as MISSING — and hash_status states
+        # plainly why each absent hash is not-applicable. The
+        # poc_hash above is always the real SHA-256 of the stored
+        # PoC/artifact. (Top-level DB columns stay NULL: that is
+        # the honest column value, comms handles it.)
+        "hash_status": hash_status(
+            _poc_hash(stored_poc), sandbox_build_hash,
+            sandbox_destruction_hash, trials_run=len(trials)),
         "repeat_of_try": repeat_of_try,
         "formatted_submission": formatted,
     }
+    if sandbox_build_hash:
+        payload["sandbox_build_hash"] = sandbox_build_hash
+    if sandbox_destruction_hash:
+        payload["sandbox_destruction_hash"] = sandbox_destruction_hash
     try:
         await comms.save_to_handoff({
             "review_id": f"REV-{bounty_id}-try{attempt_count}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}",
@@ -1013,15 +1056,54 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     if target.get("repo_url"):
         bounty["repo_url"] = target["repo_url"]
     if not target.get("source_files"):
-        agent_id, specialist_name, _run = select_specialist_agent(bounty, target)
+        # No source fetched => NO specialist is assigned or recorded
+        # as routed (the Grafana row named the Minter for a 4-file
+        # markdown repo nobody audited). Assignment only follows
+        # tree-verified source + pre-flight doability below.
+        bounty["assigned_agent_id"] = None
+        bounty["assigned_specialist"] = None
         specialist_record = {
-            "agent_id": agent_id,
-            "agent_name": f"B2 {specialist_name.title()}" if specialist_name else "not run",
-            "routed_specialist": specialist_name,
-            "error": "not run: no source fetched",
+            "agent_id": None,
+            "agent_name": "not run",
+            "error": "not run: no source fetched, no specialist assigned",
         }
         bounty["_specialist_res"] = specialist_record
         what_tried = _intake_what_tried(bounty, target)
+        # Policy/docs-only gate (Grafana): intake tree-checked the
+        # repo, found no supported source, and could not resolve a
+        # real code repo from program scope. Discovery-only skip:
+        # NO denied report staged, NO attempt slot/try consumed,
+        # NO specialist assigned. (Transient fetch failures and
+        # no-repo targets keep the auditable NA row below — only
+        # tree-proven docs-only is a pure skip.)
+        if target.get("not_picked") or \
+                target.get("source_fetch_status") == "no_supported_source":
+            reason = (target.get("not_picked_reason")
+                      or "not picked: repo is policy/docs-only "
+                         "with no supported source and no real code "
+                         "repo named in program scope resolved; no "
+                         "specialist assigned, no attempt slot consumed")
+            print(f"[PIPELINE] {bounty_id}: {reason} — skipping "
+                  f"without staging or burning a try.")
+            return {"outcome": "not_picked",
+                    "reason": reason,
+                    "bounty_id": bounty_id,
+                    "attempt_count": attempt_count,
+                    "outcome_kind": "not_picked_no_supported_source",
+                    "does_not_count_toward_attempt_cap": True,
+                    "not_picked": True,
+                    "not_picked_reason": reason,
+                    "what_tried": what_tried,
+                    "specialist": specialist_record,
+                    "agent_name": "not run",
+                    "agent_id": None,
+                    "trial_results": [],
+                    "trial_results_reason": (
+                        "no trials ran: not picked policy/docs "
+                        "repo, no attempt made"),
+                    "hash_status": hash_status(trials_run=0),
+                    "attempt_started_at": attempt_started_at,
+                    "staged": False}
         prior_na = _prior_na_same_state(prior_attempts, target)
         if prior_na is not None:
             print(f"[PIPELINE] {bounty_id}: NA/no-source already staged "
@@ -2020,14 +2102,7 @@ async def run_bounty_loop(comms=None, scanner_fn=None, process_fn=None,
             attempted_any = False
             for bounty in bounties:
                 if not is_attemptable(bounty):
-                    # Thin listing: logged as skipped, never staged
-                    # as a denial for a spent cycle (fix #11, item 12).
-                    print(f"[PIPELINE] Skipping discovery-only listing "
-                          f"{bounty.get('bounty_id')}: "
-                          f"{bounty.get('attemptable_reason') or attemptable_reason(bounty)} "
-                          f"(solvability {bounty.get('solvability_score')}) "
-                          f"— no attempt slot.")
-                    continue
+                    continue  # scanner pool invariant; never staged
                 if capped_bounties and attempted_this_run >= max_bounties_per_run:
                     print(f"[PIPELINE] Run bounty budget reached "
                           f"({max_bounties_per_run}) — ending run.")
