@@ -19,6 +19,14 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
+# Attempt epoch (Dec 19 2026, Blade go): the 5-try cap counts only
+# attempts made under the CURRENT epoch. Bump this (or set
+# FLEET2_ATTEMPT_EPOCH) whenever a pipeline fix ships, so improved
+# code gets fresh tries instead of inheriting tries burned by older
+# code. Older rows stay in the ledger as history (repeat detection
+# still sees them); they just don't count toward the cap.
+ATTEMPT_EPOCH = os.getenv("FLEET2_ATTEMPT_EPOCH", "").strip() or "fix16"
+
 # ==============================================================================
 # BBB FLEET MASTER BUG BOUNTY & PoC DOCTRINE (HARDCODED INSTRUCTION BASE)
 # ==============================================================================

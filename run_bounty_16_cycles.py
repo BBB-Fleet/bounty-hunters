@@ -64,7 +64,7 @@ from agents.b2_11_closer import run as run_b2_closer            # Agent 11: Clos
 from agents.b2_12_evidence import run as run_b2_evidence        # Agent 12: Evidence
 
 from core.bounty_comms import BountyComms
-from core.bounty_shared_config import SPECIALIST_MAPPING
+from core.bounty_shared_config import SPECIALIST_MAPPING, ATTEMPT_EPOCH
 from core.target_intake import resolve_target
 from core.source_analysis import analyze_source
 from core.doability import match_specialist, preflight_doability
@@ -1879,8 +1879,11 @@ async def _attempt_with_retries(comms, bounty: dict, attempts: dict,
     # detection and fresh-angle prompting work across runs, not
     # just within one process.
     prior_attempts: list = await _ledger_prior_attempts(comms, bounty_id)
+    # Only tries made under the current attempt epoch count toward the
+    # cap; older-epoch rows remain in prior_attempts as history.
     counted_prior = [int(p.get("attempt_count") or 0) for p in prior_attempts
-                     if not p.get("does_not_count_toward_attempt_cap")]
+                     if not p.get("does_not_count_toward_attempt_cap")
+                     and p.get("attempt_epoch", ATTEMPT_EPOCH) == ATTEMPT_EPOCH]
     attempts[bounty_id] = max(attempts.get(bounty_id, 0), prior,
                               max(counted_prior, default=0))
     last = {"outcome": "denied", "reason": "no attempt ran",

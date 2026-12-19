@@ -6,7 +6,7 @@ import aiohttp
 import asyncpg
 import ssl
 from datetime import datetime, timezone
-from core.bounty_shared_config import UPSTASH_REDIS_URL, UPSTASH_REDIS_TOKEN, NEON_CONNECTION_STRING
+from core.bounty_shared_config import UPSTASH_REDIS_URL, UPSTASH_REDIS_TOKEN, NEON_CONNECTION_STRING, ATTEMPT_EPOCH
 
 MAX_RETRIES = 3
 RETRY_DELAY = 2
@@ -265,7 +265,12 @@ class AgentComms:
         if rev_id.startswith("SUB-"):
             rev_id = rev_id.replace("SUB-", "REV-")
 
-        payload_meta = json.dumps(submission.get('submission_payload', submission))
+        _payload_obj = submission.get('submission_payload', submission)
+        if isinstance(_payload_obj, dict) and not _payload_obj.get('attempt_epoch'):
+            # Tag every row with the attempt epoch so the 5-try cap
+            # counts only tries made by the current pipeline version.
+            _payload_obj = {**_payload_obj, 'attempt_epoch': ATTEMPT_EPOCH}
+        payload_meta = json.dumps(_payload_obj)
         # Fix #10: `estimated_payout` is a FINDING-level estimate. The
         # pipeline never produces one, so this is normally None and is
         # stored as NULL with the reason in the payload — never 0.00,
@@ -470,8 +475,10 @@ class AgentComms:
                 "FROM bbb_bounty_master_ledger WHERE bounty_id = $1 "
                 # NA/no-source and repeat rows are auditable but do
                 # not burn one of the 5 tries.
-                "AND COALESCE(payload->>'does_not_count_toward_attempt_cap', '') <> 'true'",
-                bounty_id,
+                "AND COALESCE(payload->>'does_not_count_toward_attempt_cap', '') <> 'true' "
+                # Only tries made under the current attempt epoch count.
+                "AND COALESCE(payload->>'attempt_epoch', '') = $2",
+                bounty_id, ATTEMPT_EPOCH,
             )
             return int(row["n"]) if row is not None else 0
         except Exception as e:
@@ -522,6 +529,7 @@ class AgentComms:
             analysis = payload.get("source_analysis") or payload.get("analysis") or {}
             attempts.append({
                 "attempt_count": int(row["attempt_count"] or 0),
+                "attempt_epoch": payload.get("attempt_epoch") or "",
                 "outcome": ("approved" if row["status"] == "PENDING_FLEET1_REVIEW"
                             else "denied"),
                 "status": row["status"],
