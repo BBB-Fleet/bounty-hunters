@@ -1188,7 +1188,12 @@ def _build_prompt(target: dict, bounty: dict, prior_attempts=None,
         "read-only on-chain observation probe is not a PoC and is never "
         "substituted. Keep simulation_poc compact (short script, no "
         "commentary) so the whole JSON fits the output budget. If no "
-        "real bug is visible, confidence 0 and empty simulation_poc."
+        "real bug is visible, confidence 0 and empty simulation_poc. "
+        "FIDELITY: never cite an interface/declaration (no body = "
+        "no bug); include every access check the real function has "
+        "(only* modifiers, require(msg.sender...)) in the Python "
+        "copy; never subtract/compare share amounts against token "
+        "amounts — convert units first or confidence 0."
     )
     if repair_of:
         parts.append(
@@ -1484,6 +1489,187 @@ def _validate_simulation_poc(poc: str, target_function: str = "") -> tuple:
             ], ""
 
     return True, notes, poc
+
+
+# ---------------------------------------------------------------------------
+# Fix22 (Dec 19 2026, Blade fix packet): simulation-vs-contract fidelity.
+#
+# Both findings staged Dec 19 were false positives the old gates could
+# not see: Origin cited mint() lines inside the Mintable INTERFACE
+# (a declaration with no code) and the PoC "proved" its own unguarded
+# Python copy unguarded; Lista's quoteDeposit "profit" subtracted
+# token amounts from share counts (mixed units). The gates checked
+# the PoC ran deterministically 3x and printed a value — nothing
+# checked the Python matched the real contract. This gate does:
+#   1. cited function must have a real body — interface/declaration
+#      citations deny;
+#   2. access checks on the real function (only* modifiers,
+#      require(msg.sender...), role checks) must not be omitted
+#      from the Python copy;
+#   3. attacker gain must not mix units (shares vs tokens/assets).
+# A fidelity failure rejects the simulation (repair-retry gets the
+# named reason; an unrepaired sim stores no PoC and the attempt
+# denies — never PENDING_FLEET1_REVIEW).
+# ---------------------------------------------------------------------------
+
+_UNIT_SHARE_PARTS = {"share", "shares"}
+_UNIT_TOKEN_PARTS = {"token", "tokens", "asset", "assets", "wei",
+                     "deposit", "deposited", "principal"}
+
+
+def _name_unit(name: str) -> str:
+    parts = set(re.split(r"[^a-z]+", str(name or "").lower())) - {""}
+    if parts & _UNIT_SHARE_PARTS:
+        return "shares"
+    if parts & _UNIT_TOKEN_PARTS:
+        return "tokens"
+    return ""
+
+
+def _unit_mix_in_sim(poc: str) -> str:
+    """Reason string if the sim adds/subtracts/compares shares with
+    tokens/assets, else ''. Units propagate through simple aliases."""
+    try:
+        tree = ast.parse(poc)
+    except SyntaxError:
+        return ""
+    units = {}
+
+    def expr_units(node):
+        found = set()
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Name):
+                unit = units.get(sub.id) or _name_unit(sub.id)
+                if unit:
+                    found.add(unit)
+        return found
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.BinOp) and isinstance(
+                node.op, (ast.Add, ast.Sub)):
+            mixed = expr_units(node.left) | expr_units(node.right)
+            if len(mixed) > 1:
+                return ("simulation mixes units: adds/subtracts share "
+                        "amounts and token/asset amounts as if they "
+                        "were the same unit (share-vs-token unit "
+                        "mismatch creates a false gain)")
+        elif isinstance(node, ast.Compare):
+            sides = [node.left] + list(node.comparators)
+            mixed = set()
+            for side in sides:
+                mixed |= expr_units(side)
+            if len(mixed) > 1:
+                return ("simulation mixes units: compares share "
+                        "amounts against token/asset amounts without "
+                        "conversion (share-vs-token unit mismatch)")
+        elif isinstance(node, ast.Assign):
+            found = expr_units(node.value)
+            if len(found) == 1:
+                for target in node.targets:
+                    if isinstance(target, ast.Name):
+                        units[target.id] = next(iter(found))
+    return ""
+
+
+def _interface_ranges(content: str) -> list:
+    """(start_line, end_line, name) for interface blocks."""
+    cleaned = _clean_for_braces(content)
+    ranges = []
+    for m in re.finditer(r"\binterface\s+([A-Za-z_][A-Za-z0-9_]*)[^{;]*\{",
+                         cleaned):
+        end = _brace_body_end_line(content, cleaned, m.end() - 1)
+        if end:
+            ranges.append((_line_of(content, m.start()), end, m.group(1)))
+    return ranges
+
+
+def _access_checks_in(real_text: str) -> list:
+    """Access-control checks present in the real function text."""
+    checks = []
+    for m in re.finditer(r"\bonly[A-Z][A-Za-z0-9_]*\b", real_text):
+        if m.group(0) not in checks:
+            checks.append(m.group(0))
+    for pattern, label in (
+            (r"require\s*\([^;]*msg\.sender", "require(msg.sender...)"),
+            (r"if\s*\([^)]*msg\.sender[^)]*\)\s*(?:\{[^}]*\})?\s*revert",
+             "msg.sender revert check"),
+            (r"\b_checkRole\s*\(", "_checkRole(...)"),
+            (r"\bhasRole\s*\(", "hasRole(...)"),
+            (r"\bonlyRole\b", "onlyRole"),
+            (r"require\s*\([^;]*(?:owner|admin|governance)\b",
+             "require(owner/admin...)")):
+        if re.search(pattern, real_text) and label not in checks:
+            checks.append(label)
+    return checks
+
+
+def _simulation_fidelity_gate(content: str, target_file: str,
+                              function_name: str, poc: str,
+                              cited_start: int = 0,
+                              cited_end: int = 0) -> tuple:
+    """(ok, notes): does the Python sim match the real contract?
+
+    Denies interface/declaration citations, omitted access checks,
+    and share-vs-token unit mixing (fix22, Dec 19 false positives).
+    """
+    notes: List[str] = []
+    bodies = [f for f in _discover_functions(target_file, content)
+              if f.get("name") == function_name]
+    # 1. Interface / declaration-only citation.
+    for start, end, iface in _interface_ranges(content):
+        cited = cited_start or 0
+        if cited and start <= cited <= end and not any(
+                start <= b["line_start"] <= end for b in bodies):
+            notes.append(
+                f"simulation fidelity: cited lines {cited_start}-"
+                f"{cited_end} for {function_name}() are inside the "
+                f"{iface} interface declaration, which contains no "
+                "code and no access control to bypass — a Python "
+                "copy proving itself unguarded is circular, not proof")
+            return False, notes
+    if not bodies:
+        decl = re.search(
+            r"\bfunction\s+" + re.escape(function_name) +
+            r"\s*\([^;{]*\)[^;{]*;", _clean_for_braces(content))
+        if decl:
+            notes.append(
+                f"simulation fidelity: {function_name}() in "
+                f"{target_file} is an interface/declaration with no "
+                "function body (ends in ';', no code) — there is no "
+                "implementation to reimplement or bypass")
+        else:
+            notes.append(
+                f"simulation fidelity: {function_name}() has no "
+                f"function body in {target_file} (declaration only) "
+                "— a self-written Python copy is not proof")
+        return False, notes
+    # 2. Access checks omitted from the Python copy.
+    lines = content.splitlines()
+    real_text = "\n".join(
+        lines[max(0, bodies[0]["line_start"] - 1):bodies[0]["line_end"]])
+    checks = _access_checks_in(real_text)
+    if checks:
+        sim_low = str(poc or "").lower()
+        guard_evidence = re.search(
+            r"msg\.sender|\bsender\b|\bcaller\b|\bonly[A-Z]\w*|"
+            r"\bowner\b|check_?role|has_?role|unauthorized",
+            sim_low)
+        if not guard_evidence:
+            notes.append(
+                "simulation fidelity: real "
+                f"{function_name}() has access check(s) "
+                + ", ".join(checks)
+                + " that the Python copy omits entirely (no "
+                "sender/caller/owner/role guard) — the sim proves "
+                "an unguarded copy, not the real function")
+            return False, notes
+    # 3. Unit mixing.
+    mix = _unit_mix_in_sim(poc or "")
+    if mix:
+        notes.append("simulation fidelity: " + mix)
+        return False, notes
+    return True, notes
+
 
 
 def _strip_comments(content: str) -> str:
@@ -1929,8 +2115,20 @@ async def _analyze_source_once(
     )
     notes.extend(sim_notes)
     if ok:
-        result["simulation_poc"] = cleaned
-        sim_ok = True
+        # Fix22 fidelity gate: sim must match the real contract
+        # (no interface citations, no omitted access checks, no
+        # share-vs-token unit mixing) or it stores no PoC.
+        fid_ok, fid_notes = _simulation_fidelity_gate(
+            content, target_file, function_name, cleaned,
+            cited_start=result.get("line_start") or 0,
+            cited_end=result.get("line_end") or 0)
+        if fid_ok:
+            result["simulation_poc"] = cleaned
+            sim_ok = True
+        else:
+            notes.extend(fid_notes)
+            result["simulation_poc_rejected"] = cleaned[:4096]
+            result["simulation_poc_notes"] = list(fid_notes)
     else:
         # Fix16: keep the failed sim (bounded) instead of discarding
         # it — the repair retry and the ledger both need to see
