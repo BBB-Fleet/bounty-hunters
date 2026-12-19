@@ -178,9 +178,9 @@ def attemptable_reason(bounty: dict) -> str:
             or bounty.get("bounty_url")):
         return "not attemptable: repo resolved but no program URL"
     match = bounty.get("specialist_match") or match_specialist(bounty)
-    if not match.get("agent_id"):
-        return ("not attemptable: no specialist can do this bounty — "
-                + (match.get("reason") or "no capability match"))
+    # Fix20: tree verdict first — unknown-type programs derive type
+    # from verified source language, so "no specialist" before
+    # verification is premature; docs-only is "not picked" regardless.
     # Grafana gate: a repo URL is not source. Attemptable only after
     # the repo tree was checked and contains supported source; a
     # policy/docs-only repo is not picked with the tree reason,
@@ -204,6 +204,9 @@ def attemptable_reason(bounty: dict) -> str:
         return ("not attemptable: repo source not yet tree-verified "
                 f"({bounty.get('repo_url')}); no specialist assigned "
                 "until the tree shows supported source")
+    if not match.get("agent_id"):
+        return ("not attemptable: no specialist can do this bounty — "
+                + (match.get("reason") or "no capability match"))
     return (f"attemptable: tree-verified repo source + program URL + "
             f"{match.get('reason') or 'specialist matched'}")
 
@@ -268,6 +271,26 @@ def apply_source_verification(bounty: dict, verification: dict,
             "supported_files", "tree_file_count", "extensions",
             "docs_only", "policy_docs_repo")
     }
+    # Fix20: verified source language is real type evidence. A
+    # program whose listing proved no type (unknown) but whose
+    # tree-verified repo is Solidity/Vyper is a smart-contract
+    # program; Rust/Anchor is Solana. Website-only scope is never
+    # overridden by repo contents (out-of-scope code is not scope).
+    if bounty["repo_source_verified"] and \
+            str(bounty.get("vulnerability_type") or "unknown") == "unknown":
+        exts = {str(e).lower() for e in
+                (verification.get("extensions") or {})}
+        files = " ".join(str(f).lower() for f in
+                         (verification.get("supported_files") or []))
+        if exts & {".sol", ".vy"} or ".sol" in files or ".vy" in files:
+            bounty["vulnerability_type"] = "smart_contract_audit"
+            bounty["bounty_type"] = "smart_contract_audit"
+            bounty["vulnerability_type_basis"] = "tree-verified Solidity/Vyper source"
+        elif ".rs" in exts or ".rs" in files:
+            bounty["vulnerability_type"] = "solana_rust"
+            bounty["bounty_type"] = "solana_rust"
+            bounty["vulnerability_type_basis"] = "tree-verified Rust source"
+        bounty["specialist_match"] = match_specialist(bounty)
     match = bounty.get("specialist_match") or match_specialist(bounty)
     bounty["specialist_match"] = match
     if bounty["repo_source_verified"]:
@@ -370,6 +393,58 @@ def _slugify(name: str) -> str:
     return slug or "unknown"
 
 
+def derive_vulnerability_type(scope=None, asset_names=None,
+                              asset_types=None,
+                              has_onchain_target=False,
+                              repo_url="") -> str:
+    """Fix20 (audit item 8): type from published scope/assets, never
+    from the platform name. Every Immunefi program used to be stamped
+    smart_contract_audit (website programs included), bypassing the
+    uncovered-type rejection and defaulting to Minter. Now: contract
+    asset/address/.sol scope -> smart_contract_audit; Solana/Anchor
+    scope -> solana_rust; website-only assets -> website (no
+    specialist covers it, honestly unassigned); contest repos under
+    code-423n4/sherlock-audit are audit contests by construction;
+    anything unproven -> unknown."""
+    types = {str(t).lower() for t in (asset_types or []) if t}
+    text = " ".join(str(s) for s in list(scope or [])
+                    + list(asset_names or [])).lower()
+    if "solana" in text or "anchor" in text or ".rs" in text:
+        return "solana_rust"
+    if ("smart_contract" in types or has_onchain_target
+            or ".sol" in text or ".vy" in text
+            or "smart_contract:" in text
+            or _extract_addresses(text)):
+        return "smart_contract_audit"
+    repo = str(repo_url or "").lower()
+    if "github.com/code-423n4/" in repo or "github.com/sherlock-audit/" in repo:
+        return "smart_contract_audit"
+    if types and types <= {"websites_and_applications", "website",
+                           "web", "mobile", "api"}:
+        return "website"
+    if "websites_and_applications" in types and "smart_contract" not in types:
+        return "website"
+    return "unknown"
+
+
+def _enrichment_key(raw: dict):
+    """Fix20: solvability-first enrichment order (payout tiebreak
+    only). Detail/org budgets were spent payout-first, contradicting
+    solvability-first selection: a $1M thin listing ate the budget a
+    scoped, on-chain, org-linked program needed."""
+    raw = raw or {}
+    score = 0.0
+    if raw.get("github_org_url"):
+        score += 40.0
+    if raw.get("has_scope") or raw.get("scope"):
+        score += 30.0
+    if raw.get("has_onchain_target"):
+        score += 20.0
+    if raw.get("asset_names"):
+        score += 10.0
+    return score + math.log10(max(float(raw.get("reward_info") or 0.0), 0.0) + 1)
+
+
 
 # ---------------------------------------------------------------------------
 # Solvability-first selection + generic extraction (Blade, Dec 17 2026)
@@ -436,21 +511,35 @@ def _extract_github_orgs(text) -> list:
     return orgs
 
 
-def _pick_github_repo(candidates, program_name=""):
+def _pick_github_repo(candidates, program_name="", corroboration_text=""):
     """Pick the program's repo from candidates, or '' if none is safe.
 
-    A single candidate is adopted (it came from the program's own
-    listing/detail page). With several, the winner must share name
-    tokens with the program and be unique — footer/social repos of
-    unrelated projects are never adopted by guessing.
-    """
+    Fix20 (audit item 8): a single candidate is no longer adopted
+    unconditionally — a lone footer/social link tree-verifies as *a*
+    code repo, not *the program's*. The winner (single or several)
+    must share a name token with the program name or the published
+    scope/asset text (corroboration_text), uniquely. Generic tokens
+    (protocol/labs/finance/...) never corroborate alone."""
     candidates = [c for c in (candidates or []) if _github_repo_url(c)]
     if not candidates:
         return ""
+    generic = {"protocol", "labs", "lab", "finance", "network",
+               "foundation", "the", "app", "io", "xyz", "org"}
+    program_tokens = (set(re.split(
+        r"[^a-z0-9]+",
+        (str(program_name or "") + " " + str(corroboration_text or "")).lower()))
+        - {""} - generic)
     if len(candidates) == 1:
-        return _github_repo_url(candidates[0])
-    program_tokens = set(re.split(
-        r"[^a-z0-9]+", str(program_name or "").lower())) - {""}
+        url = _github_repo_url(candidates[0])
+        tokens = set(re.split(
+            r"[^a-z0-9]+", url.split("github.com/", 1)[1].lower())) - {""}
+        # Substring corroboration for fused names (lidofinance ~ lido).
+        if program_tokens and not any(
+                t in tokens or any(t in tok or tok in t for tok in tokens
+                                   if len(tok) >= 4 and len(t) >= 4)
+                for t in program_tokens):
+            return ""
+        return url
     scored = []
     for url in candidates:
         owner_repo = url.split("github.com/", 1)[1]
@@ -652,7 +741,13 @@ async def _enrich_from_detail(session, raw: dict) -> dict:
 
 async def _enrich_many(session, raws, limit=DETAIL_ENRICH_LIMIT):
     """Detail-enrich up to `limit` repo-less listings, bounded parallel."""
-    candidates = [r for r in raws if not r.get("repo_url")][:limit]
+    pool = [r for r in raws if not r.get("repo_url")]
+    pool.sort(key=_enrichment_key, reverse=True)
+    candidates = pool[:limit]
+    if len(pool) > limit:
+        _log(f"detail enrichment budget {limit}: {len(pool) - limit} "
+             f"repo-less listing(s) not enriched this scan "
+             f"(solvability-first order, payout tiebreak)")
     if not candidates:
         return raws
     semaphore = asyncio.Semaphore(8)
@@ -683,7 +778,11 @@ async def _resolve_org_repos(session, raws, limit=ORG_RESOLUTION_LIMIT):
     """
     candidates = [r for r in raws
                   if not r.get("repo_url") and r.get("github_org_url")]
-    candidates.sort(key=lambda r: -(r.get("reward_info") or 0))
+    candidates.sort(key=_enrichment_key, reverse=True)
+    if len(candidates) > limit:
+        _log(f"org resolution budget {limit}: {len(candidates) - limit} "
+             f"org-only listing(s) not resolved this scan "
+             f"(solvability-first order, payout tiebreak)")
     cache = {}
     for raw in candidates[:limit]:
         org_url = raw["github_org_url"]
@@ -773,7 +872,7 @@ def _iter_sources():
 def _raw(program_name, platform_url, reward, vulnerability_type, repo_url,
           tier_name, bounty_id, has_scope=False, has_onchain_target=False,
           scope=None, github_org_url="", asset_names=None,
-          repo_source="", repo_resolution=""):
+          repo_source="", repo_resolution="", asset_types=None):
     """One raw program dict, in the shape normalize_bounty() expects.
 
     Carries every measured fact the source published: repo (or org
@@ -794,6 +893,7 @@ def _raw(program_name, platform_url, reward, vulnerability_type, repo_url,
         "repo_resolution": repo_resolution or "",
         "scope": normalize_str_list(scope),
         "asset_names": list(asset_names or []),
+        "asset_types": list(asset_types or []),
         "tier_name": tier_name,
         "has_scope": bool(has_scope or scope),
         "has_onchain_target": bool(has_onchain_target),
@@ -937,9 +1037,8 @@ async def _fetch_bountiesalert(session, api_url, tier_name, reason, platform_key
             break
         if len(programs) >= MAX_RAW_PER_SOURCE:
             break
-    # Detail pages carry scope/repo for the top-payout listings.
-    by_reward = sorted(programs, key=lambda r: -(r.get("reward_info") or 0))
-    await _enrich_many(session, by_reward)
+    # Fix20: solvability-first enrichment (inside _enrich_many).
+    await _enrich_many(session, programs)
     await _resolve_org_repos(session, programs)
     _log(f"bountiesalert: {len(programs)} active programs, "
          f"{sum(1 for r in programs if r.get('repo_url'))} with repo")
@@ -993,9 +1092,8 @@ async def _fetch_bugcrowd(session, api_url, tier_name, reason, platform_key):
             ))
         if len(programs) >= MAX_RAW_PER_SOURCE:
             break
-    # Brief pages carry targets/scope and sometimes the repo.
-    by_reward = sorted(programs, key=lambda r: -(r.get("reward_info") or 0))
-    await _enrich_many(session, by_reward)
+    # Fix20: solvability-first enrichment (inside _enrich_many).
+    await _enrich_many(session, programs)
     await _resolve_org_repos(session, programs)
     _log(f"bugcrowd: {len(programs)} open engagements, "
          f"{sum(1 for r in programs if r.get('repo_url'))} with repo")
@@ -1025,13 +1123,15 @@ async def _fetch_immunefi(session, api_url, tier_name, reason, platform_key):
         slug = item.get("slug") or _slugify(item.get("project", ""))
         name = item.get("project") or slug
         has_onchain_target = False
-        scope, asset_names = [], []
+        scope, asset_names, asset_types = [], [], []
         for asset in item.get("assets") or []:
             if not isinstance(asset, dict):
                 continue
             if asset.get("type") == "smart_contract" \
                     or _extract_addresses(asset.get("url") or ""):
                 has_onchain_target = True
+            if asset.get("type") and asset["type"] not in asset_types:
+                asset_types.append(str(asset["type"]))
             description = str(asset.get("description") or "").strip()
             if description and description not in asset_names:
                 asset_names.append(description)
@@ -1060,7 +1160,8 @@ async def _fetch_immunefi(session, api_url, tier_name, reason, platform_key):
                 "programOverview", "description", "outOfScopeAndRules",
                 "rewardsBody"))
             repo_url = _pick_github_repo(
-                _extract_github_repos(overview), name)
+                _extract_github_repos(overview), name,
+                corroboration_text=" ".join(scope + asset_names))
             if repo_url:
                 github_org_url = ""
         programs.append(_raw(
@@ -1068,7 +1169,10 @@ async def _fetch_immunefi(session, api_url, tier_name, reason, platform_key):
             platform_url=f"https://immunefi.com/bug-bounty/{slug}/",
             reward=_parse_money(item.get("maxBounty"))
                    or _extract_payout_from_obj(item),
-            vulnerability_type="smart_contract_audit",
+            # Fix20: derived from assets/scope, not the platform.
+            vulnerability_type=derive_vulnerability_type(
+                scope, asset_names, asset_types, has_onchain_target,
+                repo_url),
             repo_url=repo_url,
             tier_name=tier_name,
             bounty_id=f"immunefi:{slug}",
@@ -1077,12 +1181,22 @@ async def _fetch_immunefi(session, api_url, tier_name, reason, platform_key):
             scope=scope,
             github_org_url=github_org_url,
             asset_names=asset_names,
+            asset_types=asset_types,
             repo_source="immunefi_githubUrl" if repo_url else "",
         ))
-        if len(programs) >= MAX_RAW_PER_SOURCE:
-            break
+    # Fix20: rank before truncating — the old break kept the first
+    # 150 in API order, silently dropping solvable programs later in
+    # the list. Solvability signals first, payout tiebreak, count
+    # surfaced in the log.
+    if len(programs) > MAX_RAW_PER_SOURCE:
+        programs.sort(key=lambda r: (
+            bool(r.get("repo_url")), _enrichment_key(r)), reverse=True)
+        _log(f"immunefi: truncating {len(programs)} open programs to "
+             f"{MAX_RAW_PER_SOURCE} raw cap (solvability-ranked, "
+             f"{len(programs) - MAX_RAW_PER_SOURCE} dropped this scan)")
+        programs = programs[:MAX_RAW_PER_SOURCE]
     # Org-only githubUrls: resolve via GitHub API matching in-scope
-    # asset names (bounded, top payout first). Unmatched stays
+    # asset names (bounded, solvability-first). Unmatched stays
     # not picked — no attempt slot, no template probe.
     await _resolve_org_repos(session, programs)
     _log(f"immunefi: {len(programs)} open programs (of {len(data)} listed), "
@@ -1138,12 +1252,14 @@ async def _fetch_code4rena(session, api_url, tier_name, reason, platform_key):
             program_name=name,
             platform_url=f"https://code4rena.com/audits/{slug}",
             reward=payout,
-            vulnerability_type="smart_contract_audit",
+            vulnerability_type=derive_vulnerability_type(
+                scope, [], [], False, repo_url),
             repo_url=repo_url,
             tier_name=tier_name,
             bounty_id=f"code4rena:{slug}",
-            has_scope=bool(scope) or bool(repo_url),
-            scope=scope or ([f"contest repo: {repo_url}"] if repo_url else []),
+            # Fix20: published scope only — repo presence is not scope.
+            has_scope=bool(scope),
+            scope=scope,
             repo_source="code4rena_detail" if repo_url else "",
         ))
     _log(f"code4rena: {len(programs)} live contests, "
@@ -1204,13 +1320,13 @@ async def _fetch_sherlock(session, api_url, tier_name, reason, platform_key):
                 program_name=name,
                 platform_url=f"https://audits.sherlock.xyz/contests/{contest_id}",
                 reward=payout,
-                vulnerability_type="smart_contract_audit",
+                vulnerability_type=derive_vulnerability_type(
+                    scope, [], [], False, repo_url),
                 repo_url=repo_url,
                 tier_name=tier_name,
                 bounty_id=f"sherlock:{slug}",
-                has_scope=bool(scope) or bool(repo_url),
-                scope=scope or ([f"contest repo: {repo_url}"]
-                                if repo_url else []),
+                has_scope=bool(scope),
+                scope=scope,
                 github_org_url="" if repo_url else (
                     _extract_org_from_obj(detail)
                     or _extract_org_from_obj(item)),
@@ -1296,6 +1412,16 @@ def normalize_bounty(raw, platform_key, url):
     has_payout = reward_value > 0
     completeness = detail_completeness(has_repo, has_scope,
                                        has_onchain_target, has_payout)
+    # Fix20: derived type wins; a stamped smart_contract_audit with
+    # no scope evidence becomes unknown (tree verification may later
+    # derive it from verified source language).
+    _derived = derive_vulnerability_type(
+        scope, raw.get("asset_names"), raw.get("asset_types"),
+        has_onchain_target, repo_url)
+    vulnerability_type = _derived if _derived != "unknown" else (
+        raw.get("vulnerability_type")
+        if raw.get("vulnerability_type") not in
+        ("smart_contract_audit", None, "") else "unknown")
     bounty = {
         "review_id": f"REV-{platform_key.upper()}-{now.strftime('%Y%m%d%H%M')}-{hashlib.sha256(f'{platform_key}|{program_name}|{platform_url}'.encode()).hexdigest()[:8]}",
         "bounty_id": bounty_id,
@@ -1307,14 +1433,15 @@ def normalize_bounty(raw, platform_key, url):
         "program_url": platform_url,
         "bounty_url": platform_url,
         "source_tier": tier_name,
-        "bounty_type": raw.get("vulnerability_type") or "unknown",
-        "vulnerability_type": raw.get("vulnerability_type") or "unknown",
+        "bounty_type": vulnerability_type,
+        "vulnerability_type": vulnerability_type,
         "repo_url": repo_url,
         "github_org_url": raw.get("github_org_url") or "",
         "repo_source": raw.get("repo_source") or "",
         "repo_resolution": raw.get("repo_resolution") or "",
         "scope": scope,
         "asset_names": list(raw.get("asset_names") or []),
+        "asset_types": list(raw.get("asset_types") or []),
         "commit_hash": "",
         # Program ceiling under its honest name; None + reason when
         # the source publishes no amount. estimated_payout (finding
@@ -1396,7 +1523,11 @@ async def _verify_attemptable_repos(bounties, verify_fn=None,
         b for b in bounties
         if _github_repo_url(b.get("repo_url") or "")
         and (b.get("platform_url") or b.get("program_url"))
-        and (b.get("specialist_match") or {}).get("agent_id")
+        # Fix20: unknown-type repo programs get tree-verified too —
+        # verified source language then derives the type. Website-only
+        # scope stays discovery-only.
+        and ((b.get("specialist_match") or {}).get("agent_id")
+             or str(b.get("vulnerability_type") or "") == "unknown")
         and not b.get("repo_source_verified")
     ]
     candidates.sort(key=lambda b: b.get("priority_score", 0),

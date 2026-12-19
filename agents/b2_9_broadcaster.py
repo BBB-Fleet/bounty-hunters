@@ -27,6 +27,7 @@ unless a real finding-level estimate was supplied.
 
 import asyncio
 import json
+import re
 from datetime import datetime, timezone
 
 from core.report_text import strip_internal_comments
@@ -61,6 +62,36 @@ def _extract_draft_and_poc(payload: dict) -> tuple[str, str]:
         raise ValueError("Broadcaster requires the executed PoC code; none was provided.")
 
     return draft, poc
+
+
+def _real_hash(value, label: str) -> str:
+    """Fix20: hashes must be real 64-hex, rendered in full. Any
+    truthy string / 16-char truncation is unverifiable in a report
+    Blade submits by hand."""
+    v = str(value or "").strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", v):
+        raise ValueError(f"Broadcaster requires a real 64-hex {label}; none was provided.")
+    return v
+
+
+def _poc_fence(poc: str) -> str:
+    """Fix20: fence longer than any backtick run in the PoC, so PoC
+    content cannot break out of the markdown code block."""
+    longest = max((len(m.group(0)) for m in re.finditer(r"`+", poc)),
+                  default=0)
+    return "`" * max(4, longest + 1)
+
+
+def _require_approved(payload: dict) -> None:
+    """Fix20: submission_ready only for Boss APPROVED 3/3. A 0/3
+    DENIED payload used to format as submission_ready True."""
+    boss = payload.get("boss") or {}
+    if not isinstance(boss, dict) or boss.get("verdict") != "APPROVED" \
+            or boss.get("trials_passed") != 3 \
+            or boss.get("consensus_trials") != 3:
+        raise ValueError(
+            "Broadcaster requires Boss APPROVED with 3/3 trials; "
+            "a denied/unverified package is not submission-ready.")
 
 
 def _consensus_line(payload: dict) -> str:
@@ -249,7 +280,11 @@ def format_platform_submission(payload: dict) -> str:
     bounty_id = payload.get("bounty_id")
     if not bounty_id or not str(bounty_id).strip():
         raise ValueError("Broadcaster requires a real bounty_id; none was provided.")
-    platform = payload.get("platform", "immunefi").lower()
+    # Fix20: no immunefi default — platform decides the format.
+    platform = str(payload.get("platform") or "").strip().lower()
+    if not platform:
+        raise ValueError("Broadcaster requires the real platform; none was provided.")
+    _require_approved(payload)
     severity = _finding_severity(payload)
     severity_basis = payload.get("finding_severity_basis") or payload.get("severity_basis") or ""
     program_max_line = _program_max_line(payload)
@@ -268,21 +303,23 @@ def format_platform_submission(payload: dict) -> str:
     bundle_id = evidence.get("bundle_id")
     if not bundle_id or not str(bundle_id).strip():
         raise ValueError("Broadcaster requires a real evidence bundle_id; none was provided.")
-    evidence_hash = payload.get(
-        "verified_hash",
-        payload.get(
-            "verified_consensus_hash",
-            evidence.get("sha256_hash", evidence.get("evidence_hash")),
-        ),
-    )
-    if not evidence_hash:
-        raise ValueError("Broadcaster requires a real evidence/verified hash; none was provided.")
-    sandbox_build = payload.get("sandbox_build_hash")
-    sandbox_destroy = payload.get("sandbox_destruction_hash")
-    if not sandbox_build or not sandbox_destroy:
-        raise ValueError("Broadcaster requires real Watchdog sandbox build/destruction hashes; none were provided.")
+    # Fix20: hash separation. Boss stdout hash and Evidence bundle
+    # hash are different proofs; conflating them made the bundle
+    # unverifiable from the report. Both required, both labeled.
+    boss_hash = _real_hash(
+        payload.get("verified_consensus_hash") or payload.get("verified_hash")
+        or (payload.get("boss") or {}).get("verified_consensus_hash"),
+        "Boss verified consensus hash")
+    evidence_hash = _real_hash(
+        evidence.get("sha256_hash") or evidence.get("evidence_hash"),
+        "Evidence bundle hash")
+    sandbox_build = _real_hash(payload.get("sandbox_build_hash"),
+                               "Watchdog sandbox build hash")
+    sandbox_destroy = _real_hash(payload.get("sandbox_destruction_hash"),
+                                 "Watchdog sandbox destruction hash")
 
     draft, poc = _extract_draft_and_poc(payload)
+    fence = _poc_fence(poc)
     # Gap 4: internal fix-number comments / agent-template UA residue
     # never reach the rendered submission, PoC block included.
     draft = strip_internal_comments(draft)
@@ -319,19 +356,20 @@ def format_platform_submission(payload: dict) -> str:
 
 ## 2. Chain of Evidence & Verification Proofs
 - **Evidence Bundle ID:** `{bundle_id}`
-- **SHA-256 Proof Hash:** `{evidence_hash}`
-- **Watchdog Sandbox Build Proof:** `{sandbox_build[:16] if isinstance(sandbox_build, str) else sandbox_build}`
-- **Watchdog Sandbox Destruction Proof:** `{sandbox_destroy[:16] if isinstance(sandbox_destroy, str) else sandbox_destroy}`
+- **Evidence Bundle SHA-256:** `{evidence_hash}`
+- **Boss Verified Consensus Hash (trial stdout):** `{boss_hash}`
+- **Watchdog Sandbox Build Proof:** `{sandbox_build}`
+- **Watchdog Sandbox Destruction Proof:** `{sandbox_destroy}`
 - **Boss 3-Trial Consensus:** `{consensus_line}`
 
 ---
 
 ## 3. Proof of Concept (PoC)
-The following PoC was executed 3 separate times in an isolated Watchdog sandbox:
+The following PoC was executed in the Watchdog sandbox ({consensus_line}):
 
-````python
+{fence}python
 {poc}
-````
+{fence}
 {remediation_section}"""
         return strip_internal_comments(rendered)
 
@@ -352,16 +390,21 @@ The following PoC was executed 3 separate times in an isolated Watchdog sandbox:
 {draft}
 
 ### Proof of Concept
-````python
+{fence}python
 {poc}
-````
+{fence}
+
+### Evidence
+- Bundle: {bundle_id}
+- Evidence Bundle SHA-256: `{evidence_hash}`
+- Boss Verified Consensus Hash (trial stdout): `{boss_hash}`
 
 ### Boss 3-Trial Consensus
 {consensus_line}
 {mitigation_section}"""
         return strip_internal_comments(rendered)
 
-    # 3. Default format
+    # 3. disclose.io / default format
     else:
         rendered = f"""# {title}
 
@@ -376,13 +419,14 @@ The following PoC was executed 3 separate times in an isolated Watchdog sandbox:
 {draft}
 
 ## Proof of Concept
-````python
+{fence}python
 {poc}
-````
+{fence}
 
 ## Evidence
 - Bundle: {bundle_id}
-- Hash: {evidence_hash[:16]}...
+- Evidence Bundle SHA-256: `{evidence_hash}`
+- Boss Verified Consensus Hash (trial stdout): `{boss_hash}`
 - Boss 3-Trial Consensus: {consensus_line}
 """
         return strip_internal_comments(rendered)
@@ -403,7 +447,7 @@ async def run(comms=None, context: dict = None) -> dict:
 
     try:
         formatted_submission = format_platform_submission(payload)
-    except ValueError as e:
+    except (ValueError, TypeError, AttributeError) as e:
         print(f"[{AGENT_NAME}] ❌ Cannot format submission: {e}")
         return {"error": str(e), "submission_ready": False}
 
@@ -414,7 +458,7 @@ async def run(comms=None, context: dict = None) -> dict:
         "platform": platform,
         "formatted_submission": formatted_submission,
         "submission_ready": True,
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     }
 
     if comms:

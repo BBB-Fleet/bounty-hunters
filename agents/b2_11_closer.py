@@ -13,18 +13,27 @@ Closer checks it (top-level, either key name, or nested under `boss`),
 validates the state transition and the target scope, and the runner
 only stages when the Closer approves.
 
-Guideline check (fix #7, hardened fix #11 A-M8): when the program
-publishes an in-scope asset list (target intake provides it), the target
-address must be on it. When the program publishes no asset list, the
-check is UNAVAILABLE — and UNAVAILABLE now DENIES (never stages
-PENDING): a package whose scope was never checked against the program's
-own list cannot be staged for Fleet 1 as if it were in scope.
+Guideline check (fix #7, hardened fix #11 A-M8, Fix20 audit item 4):
+scope must be proven on a real basis, and the basis is recorded:
+  1. contract_address on the program's published in-scope list, or
+  2. Solana program_id on the published program-id list / in scope
+     text (exact, case-sensitive), or
+  3. repo scope: the audited repo is named in the program's own
+     scope/asset text, or came from the program's own listing/detail
+     (repo_source provenance) AND its source was tree-verified/fetched.
+A published address list still vetoes: a target address NOT on it
+denies even if the repo basis passes. No basis at all = UNAVAILABLE =
+DENIED (never staged PENDING on an unchecked guideline). Fix20 also:
+missing state denies (no READY_FOR_REVIEW default), the runner's real
+state_history chain is validated, Boss APPROVED 3/3 + Broadcaster
+submission_ready + non-empty PoC + real bounty_id + known finding
+severity are all required — format alone never stages.
 """
 
 import asyncio
 import json
 import re
-from datetime import datetime
+from datetime import datetime, timezone
 from core.bounty_shared_config import MASTER_BUG_BOUNTY_SOURCES
 
 try:
@@ -100,12 +109,10 @@ def validate_target_scope(payload: dict) -> dict:
     and are ignored: the old gate was vacuous because the scanner
     guaranteed MEDIUM+ for any program with max >= $1,000 (F2-M8).
 
-    UNKNOWN means no finding-level severity was established (e.g. the
-    ungrounded template path). That does not fail this gate on its own
-    — the row is staged with severity UNKNOWN and flagged for Fleet 1,
-    so the pipeline keeps staging while the report stays honest — but
-    it is recorded explicitly, never passed off as a severity.
-    A finding-level severity below MEDIUM (e.g. LOW) still fails.
+    Fix20: UNKNOWN denies. A package that passed Boss 3/3 + math +
+    grounded analysis has an assessed severity (simulation caps at
+    MEDIUM); UNKNOWN here means that chain never established one, and
+    staging it would hand Blade a report with no severity to submit.
     """
     bounty = payload.get("bounty", {})
     finding_severity = (
@@ -118,16 +125,16 @@ def validate_target_scope(payload: dict) -> dict:
         severity_valid = True
         severity_check = f"finding severity {finding_severity}"
     elif finding_severity in ("UNKNOWN", ""):
-        severity_valid = True
+        severity_valid = False
         severity_check = (
             "UNKNOWN — no finding-level severity established; "
-            "flagged for Fleet 1 review"
+            "not stageable as a submittable report"
         )
     else:
         severity_valid = False
         severity_check = f"finding severity {finding_severity} below MEDIUM"
-    has_valid_platform = bool(platform_url and platform_url.startswith("http"))
-    has_valid_repo = bool(repo_url and repo_url.startswith("http"))
+    has_valid_platform = bool(platform_url and platform_url.startswith("https://"))
+    has_valid_repo = bool(repo_url and repo_url.startswith("https://github.com/"))
 
     is_approved = severity_valid and has_valid_platform and has_valid_repo
 
@@ -139,45 +146,77 @@ def validate_target_scope(payload: dict) -> dict:
         "finding_severity": finding_severity or "UNKNOWN",
     }
 
-def check_program_guidelines(payload: dict) -> dict:
-    """
-    Fix #7: check the finding against the program's own published scope.
+_PROGRAM_REPO_SOURCES = {
+    "immunefi_githubUrl", "immunefi_asset", "detail_page",
+    "program_scope_after_docs_only", "github_org_match",
+    "code4rena_detail", "sherlock_detail", "listing",
+}
 
-    - If target intake supplied an in-scope asset list, the target
-      contract address must be on it, otherwise DENIED (out of scope).
-    - If the program publishes no asset list, the check is UNAVAILABLE
-      and run() DENIES (fix #11 A-M8) — never faked as a pass, never
-      staged as PENDING on an unchecked guideline.
-    """
+
+def check_program_guidelines(payload: dict) -> dict:
+    """Fix20 multi-basis scope proof (see module docstring).
+
+    Returns guideline_check PASSED (with scope_basis) / FAILED /
+    UNAVAILABLE. UNAVAILABLE still denies in run() — what changed is
+    that Solana program_id and program-named, tree-verified repo
+    targets are now stageable on real evidence instead of being
+    unstageable classes rejected after all LLM/trial spend."""
     target = payload.get("target") or {}
     if not isinstance(target, dict):
         target = {}
-    contract_address = (target.get("contract_address") or "").lower()
-    in_scope = [a.lower() for a in (target.get("in_scope_addresses") or [])]
-
-    if not in_scope:
-        return {
-            "guideline_check": "UNAVAILABLE",
-            "in_scope": None,
-            "reason": "Program publishes no in-scope asset list; manual guideline check required by Blade / Fleet 1.",
-        }
-    if not contract_address:
-        return {
-            "guideline_check": "FAILED",
-            "in_scope": False,
-            "reason": "No target contract address to check against the program's in-scope asset list.",
-        }
-    if contract_address in in_scope:
-        return {
-            "guideline_check": "PASSED",
-            "in_scope": True,
-            "reason": "Target contract address is on the program's published in-scope asset list.",
-        }
-    return {
-        "guideline_check": "FAILED",
-        "in_scope": False,
-        "reason": "Target contract address is NOT on the program's published in-scope asset list.",
-    }
+    bounty = payload.get("bounty") or {}
+    if not isinstance(bounty, dict):
+        bounty = {}
+    contract_address = str(target.get("contract_address") or "").lower()
+    in_scope = [str(a).lower() for a in (target.get("in_scope_addresses") or [])]
+    # Published address list vetoes an off-list target address.
+    if in_scope and contract_address and contract_address not in in_scope:
+        return {"guideline_check": "FAILED", "in_scope": False,
+                "scope_basis": "contract_address",
+                "reason": "Target contract address is NOT on the program's published in-scope asset list."}
+    if in_scope and contract_address:
+        return {"guideline_check": "PASSED", "in_scope": True,
+                "scope_basis": "contract_address",
+                "reason": "Target contract address is on the program's published in-scope asset list."}
+    # Solana: exact program_id against published ids / scope text.
+    program_ids = [str(p) for p in (target.get("program_ids") or []) if p]
+    program_id = str(target.get("program_id") or "")
+    scope_text = " ".join(str(s) for s in
+                          list(target.get("scope") or [])
+                          + list(bounty.get("scope") or [])
+                          + list(target.get("asset_names") or [])
+                          + list(bounty.get("asset_names") or []))
+    if program_id and (program_id in program_ids or program_id in scope_text):
+        return {"guideline_check": "PASSED", "in_scope": True,
+                "scope_basis": "solana_program_id",
+                "reason": "Solana program_id is published in the program's scope."}
+    # Repo scope: named in program scope text, or program-listing
+    # provenance + verified/fetched source.
+    repo_url = str(target.get("repo_url") or bounty.get("repo_url") or "")
+    repo_norm = repo_url.rstrip("/").lower()
+    owner_repo = repo_norm.split("github.com/", 1)[-1] if "github.com/" in repo_norm else ""
+    if repo_norm and owner_repo and owner_repo in scope_text.lower():
+        return {"guideline_check": "PASSED", "in_scope": True,
+                "scope_basis": "repo_in_program_scope",
+                "reason": f"Audited repo {repo_url} is named in the program's published scope."}
+    repo_source = str(target.get("repo_source") or bounty.get("repo_source") or "")
+    source_verified = bool(
+        target.get("source_verified") or target.get("source_files")
+        or bounty.get("repo_source_verified"))
+    if repo_norm and repo_source in _PROGRAM_REPO_SOURCES and source_verified:
+        return {"guideline_check": "PASSED", "in_scope": True,
+                "scope_basis": "repo_program_listing_verified_source",
+                "reason": (f"Audited repo {repo_url} came from the program's own "
+                           f"listing/detail ({repo_source}) and its source was "
+                           f"tree-verified/fetched; no published address list "
+                           f"contradicts it.")}
+    if in_scope and not contract_address:
+        return {"guideline_check": "FAILED", "in_scope": False,
+                "scope_basis": "contract_address",
+                "reason": "Program publishes an in-scope asset list but no target address/program/repo basis proves this finding is on it."}
+    return {"guideline_check": "UNAVAILABLE", "in_scope": None,
+            "scope_basis": "",
+            "reason": "No scope basis proven (no in-scope address, Solana program_id, or program-named verified repo); manual guideline check required by Blade / Fleet 1."}
 
 async def run(comms, context: dict = None) -> dict:
     """Closer ensures state transitions and cryptographic evidence hashes are verified."""
@@ -187,9 +226,44 @@ async def run(comms, context: dict = None) -> dict:
         target = payload.get("target", {})
         return validate_target_scope(target)
 
-    current_state = payload.get("state", "READY_FOR_REVIEW")
+    # Fix20: missing state denies — no READY_FOR_REVIEW default, no
+    # UNKNOWN-BOUNTY default. The runner records state_history at
+    # each real milestone; the whole chain is validated below.
+    current_state = payload.get("state")
     bounty = payload.get("bounty", {}) or {}
-    bounty_id = bounty.get("bounty_id") or payload.get("bounty_id", "UNKNOWN-BOUNTY")
+    if not isinstance(bounty, dict):
+        bounty = {}
+    bounty_id = bounty.get("bounty_id") or payload.get("bounty_id")
+    if not bounty_id or str(bounty_id).upper() in ("UNKNOWN-BOUNTY", "UNKNOWN"):
+        return {"error": "Closer requires a real bounty_id", "scope_valid": False}
+    if not current_state:
+        return {"error": "Closer requires the real pipeline state; none supplied",
+                "scope_valid": False}
+    history = payload.get("state_history")
+    if not isinstance(history, list) or not history or history[-1] != current_state:
+        return {"error": "Closer requires a state_history ending at the current state",
+                "scope_valid": False}
+    for prev, nxt in zip(history, history[1:]):
+        if not validate_state_transition(str(prev), str(nxt)):
+            return {"error": f"Illegal state history {prev} -> {nxt}",
+                    "scope_valid": False}
+    # Boss truth, not hash format: APPROVED + 3/3 required.
+    boss = payload.get("boss") or {}
+    if not isinstance(boss, dict) or boss.get("verdict") != "APPROVED" \
+            or boss.get("trials_passed") != 3 \
+            or boss.get("consensus_trials") != 3:
+        return {"error": "Closer requires Boss APPROVED with 3/3 trials",
+                "scope_valid": False}
+    broadcaster = payload.get("broadcaster") or {}
+    if not isinstance(broadcaster, dict) \
+            or broadcaster.get("submission_ready") is not True \
+            or not str(broadcaster.get("formatted_submission") or "").strip():
+        return {"error": "Closer requires a submission_ready formatted package",
+                "scope_valid": False}
+    poc_code = payload.get("poc_code") or payload.get("poc") or ""
+    if not str(poc_code).strip():
+        return {"error": "Closer requires the executed PoC code",
+                "scope_valid": False}
 
     print(f"[{AGENT_NAME}] Phase 8: FINAL GATEKEEPER REVIEW for {bounty_id}")
     print(f"[{AGENT_NAME}] Current State: {current_state}")
@@ -277,7 +351,8 @@ async def run(comms, context: dict = None) -> dict:
         "severity_check": scope["severity_check"],
         "verified_hash": verified_hash,
         "verified_consensus_hash": verified_hash,
-        "timestamp": datetime.utcnow().isoformat()
+        "state_history": list(history) + ["PENDING_FLEET1_REVIEW"],
+        "timestamp": datetime.now(timezone.utc).isoformat()
     }
 
     if comms:

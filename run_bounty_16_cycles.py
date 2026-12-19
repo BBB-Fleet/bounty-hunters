@@ -1038,6 +1038,9 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     prior_attempts = list(prior_attempts or [])
     attempt_started_at = datetime.now(timezone.utc).isoformat()
     bounty["_attempt_started_at"] = attempt_started_at
+    # Fix20: real state history, appended only at milestones that
+    # actually passed (Closer validates the whole chain).
+    state_history = ["DISCOVERED"]
     bounty.pop("_specialist_res", None)
 
     print(f"[PIPELINE] Cycle {cycle_index} :: Processing bounty {bounty_id} :: {bounty_title} :: {platform}")
@@ -1222,6 +1225,7 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     # Phase 2.5 Fix19 (Blade Dec 17/19): the ROUTED SPECIALIST authors
     # the attempt. Scanner picked a doable bounty, pre-flight named the
     # specialist; that specialist now vets fetched source against its
+    state_history.append("TRIAGED")  # pre-flight doable passed
     # domain checklist and writes the PoC or honest NO REAL POC.
     # Generic analysis stamped with a specialist name is retired.
     agent_id, specialist_name, specialist_run = \
@@ -1486,6 +1490,7 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     execution_log = "\n".join(
         str(t.get("stdout") or "") for t in triple_run_results if isinstance(t, dict)
     )
+    state_history.append("SANDBOX_VALIDATED")  # Watchdog trials ran
 
     # Phase 4b: EVM math on the REAL trial logs (fix #6). The Boss also
     # gates on this; a log with no verifiable amounts fails closed.
@@ -1585,6 +1590,7 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             sandbox_destruction_hash=sandbox_destruction_hash,
         )
 
+    state_history.append("TRIPLE_RUN_VERIFIED")  # Boss APPROVED 3/3
     # Phase 6.5: Finding-level severity (fix #10 / F2-H1). The Boss
     # passed on real trials, but no severity or payout has been
     # established yet — the scanner's program tier and the program max
@@ -1698,12 +1704,15 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             sandbox_destruction_hash=sandbox_destruction_hash,
         )
 
+    state_history += ["FORMATTED", "READY_FOR_REVIEW"]
     # Phase 8: Closer (final status + program-guideline check, fix #7).
     # The runner must NOT stage when the closer errors (fix #5).
     closer_payload = {
         "bounty": bounty,
         "target": target,
-        "state": "READY_FOR_REVIEW",
+        "state": state_history[-1],
+        "state_history": list(state_history),
+        "poc_code": poc_code,
         "verified_hash": boss_res.get("verified_consensus_hash"),
         "verified_consensus_hash": boss_res.get("verified_consensus_hash"),
         "accountant": accountant_res,
@@ -1721,6 +1730,41 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         return await _stage_denied(
             comms, bounty, target,
             f"Closer refused: {closer_res.get('error') or closer_res.get('status') or 'no PENDING status'}",
+            poc_code=poc_code, cycle_index=cycle_index,
+            attempt_count=attempt_count,
+            analysis=analysis, source_analysis=analysis,
+            trial_results=triple_run_results,
+            sandbox_build_hash=sandbox_build_hash,
+            sandbox_destruction_hash=sandbox_destruction_hash,
+        )
+
+    # Fix20 Phase 9: Evidence FINAL seal over the complete package
+    # (post-Boss/Broadcaster/Closer). Failure denies staging.
+    final_package = {
+        "bounty_id": bounty_id, "platform": platform,
+        "repo_url": bounty.get("repo_url"),
+        "target_commit": target.get("repo_commit") or "",
+        "poc_code": poc_code,
+        "draft": specialist_res.get("draft") or "",
+        "formatted_submission": broadcaster_res.get("formatted_submission"),
+        "boss_verdict": boss_res.get("verdict"),
+        "trials_passed": boss_res.get("trials_passed"),
+        "consensus_trials": boss_res.get("consensus_trials"),
+        "verified_consensus_hash": boss_hash,
+        "evidence_bundle_hash": evidence_res.get("sha256_hash"),
+        "evidence_bundle_id": evidence_res.get("bundle_id"),
+        "guideline_check": closer_res.get("guideline_check"),
+        "state_history": closer_res.get("state_history"),
+        "finding_severity": bounty.get("finding_severity"),
+        "target_file": analysis.get("target_file", ""),
+        "target_function": analysis.get("target_function", ""),
+    }
+    final_seal_res = await run_b2_evidence(
+        comms, {"phase": "final_seal", "package": final_package})
+    if final_seal_res.get("error"):
+        return await _stage_denied(
+            comms, bounty, target,
+            f"Evidence final seal failed: {final_seal_res.get('error')}",
             poc_code=poc_code, cycle_index=cycle_index,
             attempt_count=attempt_count,
             analysis=analysis, source_analysis=analysis,
@@ -1786,6 +1830,8 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             "boss": boss_res,
             "broadcaster": broadcaster_res,
             "closer": closer_res,
+            "final_seal": final_seal_res.get("final_seal"),
+            "final_seal_hash": final_seal_res.get("sha256_hash"),
             "poc_code": poc_code,
             "trial_results": triple_run_results,
             "source_analysis": analysis,

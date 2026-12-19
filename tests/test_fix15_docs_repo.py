@@ -193,8 +193,12 @@ class ScannerGate(unittest.TestCase):
         self.assertEqual(b["repo_source"],
                          "program_scope_after_docs_only")
         self.assertTrue(b["repo_source_verified"])
-        self.assertTrue(b["attemptable"])
-        self.assertIsNotNone(b["assigned_agent_id"])
+        # Fix20: scope repo resolved + verified, but Go/TS source with
+        # no contract scope = no specialist can do it. The old
+        # platform-stamped smart_contract_audit made it attemptable
+        # and assigned the Minter to a web app.
+        self.assertFalse(b["attemptable"])
+        self.assertIsNone(b["assigned_agent_id"])
         self.assertEqual(b["rejected_repos"][0]["status"],
                          "no_supported_source")
 
