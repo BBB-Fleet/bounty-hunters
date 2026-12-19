@@ -456,8 +456,11 @@ def _enrichment_key(raw: dict):
 # is never double-counted through a payout-derived tier term.
 # ---------------------------------------------------------------------------
 
-DETAIL_ENRICH_LIMIT = 24
-ORG_RESOLUTION_LIMIT = 20
+# Fix21: 24 detail pages/source left Bugcrowd 72 open -> 0 repo
+# (only 24 briefs ever fetched) and disclose enrichment at 2/23.
+# 48 fetched 8-wide is still bounded; org resolution likewise.
+DETAIL_ENRICH_LIMIT = 48
+ORG_RESOLUTION_LIMIT = 40
 
 _RESERVED_GITHUB_OWNERS = {
     "settings", "orgs", "marketplace", "features", "pricing", "about",
@@ -480,12 +483,21 @@ def _github_org_url(url: str) -> str:
     return f"https://github.com/{m.group(1)}"
 
 
+def _unescape_url_text(text) -> str:
+    """Fix21: brief/detail pages embed JSON with escaped slashes
+    (github.com\\/owner\\/repo) and percent-encoding; the plain
+    regex saw zero repos on Bugcrowd briefs. Normalize first."""
+    text = str(text or "")
+    return (text.replace("\\/", "/").replace("%2F", "/")
+            .replace("%2f", "/").replace("&quot;", '"'))
+
+
 def _extract_github_repos(text) -> list:
     """All distinct owner/repo URLs mentioned in text/HTML, in order."""
     repos = []
     for m in re.finditer(
             r"github\.com/([A-Za-z0-9_.\-]+)/([A-Za-z0-9_.\-]+)",
-            str(text or "")):
+            _unescape_url_text(text)):
         owner, repo = m.group(1), re.sub(r"\.git$", "", m.group(2))
         repo = repo.rstrip(".,);\"'")
         if owner.lower() in _RESERVED_GITHUB_OWNERS or not repo:
@@ -504,7 +516,7 @@ def _extract_github_orgs(text) -> list:
     orgs = []
     for m in re.finditer(
             r"https?://github\.com/([A-Za-z0-9_.\-]+)(?=[\"'\s<>\\)]|$)",
-            str(text or "")):
+            _unescape_url_text(text)):
         org = _github_org_url(f"https://github.com/{m.group(1)}")
         if org and org not in orgs:
             orgs.append(org)
@@ -521,6 +533,18 @@ def _pick_github_repo(candidates, program_name="", corroboration_text=""):
     scope/asset text (corroboration_text), uniquely. Generic tokens
     (protocol/labs/finance/...) never corroborate alone."""
     candidates = [c for c in (candidates or []) if _github_repo_url(c)]
+    # Fix21: website/landing/audit-reports repos are never the
+    # auditable code (origin-website, usdt0-audit-reports burned
+    # verify budget). Policy repos (bugbounty/security) stay
+    # adoptable — scope resolution starts from them.
+    non_code = {"website", "landing", "homepage", "audit", "audits",
+                "reports", "docs", "documentation", "blog",
+                "frontend", "marketing", "whitepaper"}
+    candidates = [
+        c for c in candidates
+        if not (set(re.split(r"[^a-z0-9]+",
+                             _github_repo_url(c).rsplit("/", 1)[-1].lower()))
+                & non_code)]
     if not candidates:
         return ""
     generic = {"protocol", "labs", "lab", "finance", "network",
@@ -715,8 +739,16 @@ async def _enrich_from_detail(session, raw: dict) -> dict:
     if not html:
         return raw
     text = _html_to_text(html)
-    repo = _pick_github_repo(_extract_github_repos(html),
-                             raw.get("program_name", ""))
+    # Fix21: corroborate against the page's published scope lines
+    # too — program name alone rejected repos named for the
+    # product/asset rather than the program (Bugcrowd briefs).
+    # Scope lines only, never whole-page text (a footer link's own
+    # name would corroborate itself).
+    repo = _pick_github_repo(
+        _extract_github_repos(html), raw.get("program_name", ""),
+        corroboration_text=" ".join(
+            _extract_scope_from_text(text)
+            + normalize_str_list(raw.get("scope"))))
     if repo:
         raw["repo_url"] = repo
         raw["repo_source"] = "detail_page"
@@ -961,10 +993,17 @@ async def _fetch_disclose(session, api_url, tier_name, reason, platform_key):
     if not eligible:
         _log("disclose.io: 0 eligible programs")
         return []
+    # Fix21: the rotating alphabetical slice spent the whole
+    # enrichment budget on thin listings (2/23 gained a repo)
+    # while listings already naming a GitHub org/scope waited.
+    # Solvability signals first (org link, scope, on-chain), the
+    # daily rotation only breaks ties / covers the long tail.
     day = datetime.now(timezone.utc).timetuple().tm_yday
     start = (day * DETAIL_ENRICH_LIMIT) % len(eligible)
-    slice_ = [eligible[(start + i) % len(eligible)]
-              for i in range(min(DETAIL_ENRICH_LIMIT, len(eligible)))]
+    rotated = [eligible[(start + i) % len(eligible)]
+               for i in range(len(eligible))]
+    rotated.sort(key=_enrichment_key, reverse=True)
+    slice_ = rotated[:DETAIL_ENRICH_LIMIT]
     await _enrich_many(session, slice_)
     await _resolve_org_repos(session, slice_)
     # Return repo-bearing programs (attemptable) plus the enriched
@@ -1495,11 +1534,18 @@ def normalize_bounty(raw, platform_key, url):
     return bounty
 
 
-# Bounded tree-verification budget per scan: candidates are
-# priority-ordered, the run attempts at most 16 bounties, and
-# demoted docs-only repos need backfill — 64 verifications (cached
-# per repo, 2 GitHub calls each) covers that with headroom.
-SOURCE_VERIFY_LIMIT = 64
+# Fix21 (Blade Dec 19 log): a flat 64-verification cap left 42
+# candidates unverified/not picked while docs-only demotions and
+# GitHub read failures burned the budget. Verification now runs in
+# batches and BACKFILLS: it keeps checking (priority order,
+# non-Immunefi first for diversity) until enough attemptable
+# bounties exist for the 16-cycle run plus headroom, or candidates
+# run out, or the hard cap is hit. It also stops early when the
+# target is met instead of always spending the full budget.
+SOURCE_VERIFY_LIMIT = 192          # hard cap per scan
+SOURCE_VERIFY_BATCH = 16
+SOURCE_VERIFY_ATTEMPTABLE_TARGET = 40
+SOURCE_VERIFY_NON_IMMUNEFI_TARGET = 4
 
 
 async def _verify_attemptable_repos(bounties, verify_fn=None,
@@ -1532,8 +1578,18 @@ async def _verify_attemptable_repos(bounties, verify_fn=None,
     ]
     candidates.sort(key=lambda b: b.get("priority_score", 0),
                     reverse=True)
+    # Fix21: non-Immunefi candidates verify first (priority order
+    # within each group). The pool was 55/55 Immunefi partly
+    # because disclose/Bugcrowd repos sat behind the verify cap;
+    # diversity slots are useless if non-Immunefi never verifies.
+    candidates = ([b for b in candidates
+                   if b.get("platform") != "immunefi"]
+                  + [b for b in candidates
+                     if b.get("platform") == "immunefi"])
     cache = {}
-    semaphore = asyncio.Semaphore(8)
+    # 4, not 8: parallel GitHub reads at 8-wide trip secondary
+    # rate limits, which read as "could not read repo".
+    semaphore = asyncio.Semaphore(4)
 
     async def verify(repo_url):
         if repo_url not in cache:
@@ -1585,14 +1641,37 @@ async def _verify_attemptable_repos(bounties, verify_fn=None,
         apply_source_verification(bounty, verification,
                                   rejected_repos=rejected)
 
-    await asyncio.gather(*(verify_one(b) for b in candidates[:limit]))
-    if len(candidates) > limit:
-        _log(f"source verification budget {limit} reached; "
-             f"{len(candidates) - limit} candidate(s) stay "
-             f"unverified, not picked this scan")
+    # Fix21 backfill loop: batch-verify until the attemptable
+    # target (and non-Immunefi target, when such candidates exist)
+    # is met, candidates are exhausted, or the hard cap is hit.
+    # Docs-only demotions no longer starve the pool.
+    non_immunefi_total = sum(1 for b in candidates
+                             if b.get("platform") != "immunefi")
+    checked = 0
+    while checked < min(len(candidates), limit):
+        batch = candidates[checked:checked + SOURCE_VERIFY_BATCH]
+        await asyncio.gather(*(verify_one(b) for b in batch))
+        checked += len(batch)
+        attemptable = [b for b in bounties if b.get("attemptable")]
+        non_immunefi = sum(1 for b in attemptable
+                           if b.get("platform") != "immunefi")
+        # Non-Immunefi candidates are ordered first, so once
+        # checked passes their count every one had its chance —
+        # zero yield there must not force verifying everything.
+        non_immunefi_done = checked >= non_immunefi_total
+        if len(attemptable) >= SOURCE_VERIFY_ATTEMPTABLE_TARGET and (
+                non_immunefi >= SOURCE_VERIFY_NON_IMMUNEFI_TARGET
+                or non_immunefi_done):
+            break
+    if checked < len(candidates):
+        _log(f"source verification: stopped after {checked} of "
+             f"{len(candidates)} candidate(s) (attemptable target "
+             f"met or hard cap {limit}); "
+             f"{len(candidates) - checked} stay unverified, "
+             f"not picked this scan")
     verified = sum(1 for b in bounties if b.get("attemptable"))
     _log(f"source verification: {verified} attemptable after "
-         f"tree check of {min(len(candidates), limit)} candidate(s)")
+         f"tree check of {checked} candidate(s)")
     return bounties
 
 

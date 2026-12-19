@@ -30,6 +30,8 @@ optional GITHUB_TOKEN to api.github.com for rate limits.
 import ast
 import json
 import re
+import threading
+import time
 import urllib.request
 import urllib.error
 from typing import Dict, List, Optional
@@ -93,18 +95,43 @@ for _cname, _cinfo in chain_registry.CHAINS.items():
 EXECUTABLE_CHAINS = tuple(chain_registry.CHAINS.keys())
 
 
+# Fix21: HTTP failures were swallowed whole — a GitHub rate-limit
+# 403, a 404, and a DNS failure all became the same "could not read
+# repo" (Blade Dec 19 log: spark-dev-docs, ensdomains-landing,
+# debridge-contracts-v1). Record the last status per thread so
+# callers can say WHY, and rate limits can be waited out.
+_http_local = threading.local()
+
+
+def last_http_status() -> Optional[int]:
+    return getattr(_http_local, "status", None)
+
+
 def _http_get_json(url: str, headers: Optional[dict] = None):
-    """GET + parse JSON. Returns parsed object or None on ANY failure."""
+    """GET + parse JSON. Returns parsed object or None on ANY failure.
+    The HTTP status (or None for transport failure) is recorded in
+    last_http_status(); Retry-After in _http_local.retry_after."""
     req = urllib.request.Request(
         url,
         headers=headers or {"User-Agent": "BBB-Fleet2-TargetIntake/1.0"},
         method="GET",
     )
+    _http_local.status = None
+    _http_local.retry_after = None
     try:
         with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT) as resp:
+            _http_local.status = resp.status
             if resp.status != 200:
                 return None
             return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        _http_local.status = e.code
+        try:
+            retry = e.headers.get("Retry-After") if e.headers else None
+            _http_local.retry_after = float(retry) if retry else None
+        except (TypeError, ValueError):
+            _http_local.retry_after = None
+        return None
     except Exception:
         return None
 
@@ -213,6 +240,44 @@ def _github_org_from_link(url: str) -> str:
     return f"https://github.com/{org}"
 
 
+# Fix21 (Blade Dec 19 log): org matching adopted website repos
+# (OriginProtocol/origin-website score 150, Synthetixio/
+# synthetix-website) over contract repos because "Origin Website"
+# is a published in-scope asset and asset scores stacked, while
+# Solidity language was worth only +5. A website/docs/audit repo
+# is never the code a specialist can audit, however well its name
+# matches a website asset. These name tokens make a repo
+# ineligible for org adoption; code tokens/language break toward
+# the contracts repo instead.
+_NON_CODE_REPO_TOKENS = {
+    "website", "landing", "homepage", "docs", "doc", "documentation",
+    "audit", "audits", "reports", "report", "bugbounty", "bounty",
+    "bounties", "security", "blog", "frontend", "marketing",
+    "whitepaper", "brand", "design", "site", "advisories",
+    "disclosure", "policy", "guides", "tutorials",
+}
+_CODE_REPO_TOKENS = {
+    "contracts", "contract", "core", "protocol", "vault", "vaults",
+    "pool", "pools", "token", "tokens", "bridge", "lending",
+    "staking", "governance", "periphery", "v2", "v3", "v4",
+}
+# Assets naming a website/docs surface are scope, but they are not
+# evidence for adopting a code repo and must not score.
+_NON_CODE_ASSET_TOKENS = {
+    "website", "landing", "homepage", "docs", "documentation",
+    "blog", "frontend", "marketing", "whitepaper",
+}
+_CODE_LANGUAGES = {"solidity", "rust", "vyper", "move", "cairo"}
+_WEB_LANGUAGES = {"html", "css", "scss"}
+
+
+def _raw_name_tokens(text) -> set:
+    """All name tokens, no stopword removal (code/non-code signal)."""
+    text = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", " ", str(text or ""))
+    return {tok for tok in re.split(r"[^A-Za-z0-9]+", text.lower())
+            if len(tok) >= 2}
+
+
 def _name_tokens(text) -> set:
     """Significant identity tokens of a program/asset/repo name.
 
@@ -259,9 +324,15 @@ def match_org_repo(repos, asset_names, program_name=""):
             html = f"https://github.com/{full}"
         if not _repo_url_from_link(html):
             continue
+        raw_tokens = _raw_name_tokens(name)
         candidates.append({
             "name": name, "url": _repo_url_from_link(html),
             "tokens": _name_tokens(name),
+            "raw_tokens": raw_tokens,
+            # Fix21: website/docs/audit-named repos are ineligible
+            # for org adoption — they are not auditable code,
+            # however well they match a website asset.
+            "non_code": bool(raw_tokens & _NON_CODE_REPO_TOKENS),
             "concat": re.sub(r"[^a-z0-9]", "", name.lower()),
             "fork": bool(repo.get("fork")),
             "language": str(repo.get("language") or "").lower(),
@@ -271,6 +342,10 @@ def match_org_repo(repos, asset_names, program_name=""):
 
     asset_token_sets = []
     for asset in asset_names or []:
+        # Fix21: website/docs assets never score toward adopting a
+        # code repo ("Origin Website" adopted origin-website).
+        if _raw_name_tokens(asset) & _NON_CODE_ASSET_TOKENS:
+            continue
         toks = _name_tokens(asset)
         if toks:
             asset_token_sets.append((str(asset), toks,
@@ -280,30 +355,50 @@ def match_org_repo(repos, asset_names, program_name=""):
     program_concat = re.sub(r"[^a-z0-9]", "", str(program_name or "").lower())
 
     scored = []
+    non_code_matches = []
     for cand in candidates:
-        score = 0
+        # Best asset score + small corroboration, never a stack:
+        # brand-token assets ("Origin Governance" -> {origin})
+        # matched every origin-* repo and inflated website repos
+        # to 150. Additional matched assets add at most +20.
+        asset_scores = []
         matched_assets = []
         for asset, toks, concat in asset_token_sets:
             if concat and concat == cand["concat"]:
-                score += 100
+                asset_scores.append(100)
                 matched_assets.append(asset)
             elif toks and toks.issubset(cand["tokens"]):
-                # All significant asset tokens in the repo name.
-                # Longer (more specific) assets score higher.
-                score += 40 + 10 * len(toks)
+                asset_scores.append(40 + 10 * len(toks))
                 matched_assets.append(asset)
+        score = 0
+        if asset_scores:
+            asset_scores.sort(reverse=True)
+            score = asset_scores[0] + min(20, 10 * (len(asset_scores) - 1))
         if program_concat and program_concat == cand["concat"]:
             score += 60
         elif program_tokens and program_tokens == cand["tokens"]:
             score += 60
-        if score:
-            if cand["language"] in ("solidity", "rust", "vyper", "move",
-                                    "cairo"):
-                score += 5
-            if cand["fork"]:
-                score -= 25
-            scored.append((score, cand, matched_assets))
+        if not score:
+            continue
+        if cand["non_code"]:
+            non_code_matches.append(cand["name"])
+            continue
+        # Fix21: code evidence must outweigh name coincidence.
+        if cand["raw_tokens"] & _CODE_REPO_TOKENS:
+            score += 30
+        if cand["language"] in _CODE_LANGUAGES:
+            score += 25
+        elif cand["language"] in _WEB_LANGUAGES:
+            score -= 20
+        if cand["fork"]:
+            score -= 25
+        scored.append((score, cand, matched_assets))
     if not scored:
+        if non_code_matches:
+            return "", ("org_unmatched: only website/docs/audit-named "
+                        "repo(s) matched in-scope assets ("
+                        + ", ".join(non_code_matches[:3])
+                        + "); not auditable code, adopting none")
         return "", ("org_unmatched: no org repo name matches any "
                     "in-scope asset name")
     scored.sort(key=lambda item: -item[0])
@@ -398,14 +493,43 @@ def _get_immunefi_entry(slug: str) -> Optional[dict]:
     return None
 
 
-def _http_get_json_retry(url, headers=None, attempts=2):
-    """GET JSON with one retry — a transient GitHub failure must not
-    silently become 'no source' (gap 2)."""
-    for _ in range(attempts):
+def _http_get_json_retry(url, headers=None, attempts=3):
+    """GET JSON with retries — a transient GitHub failure must not
+    silently become 'no source' (gap 2). Fix21: 403/429 rate limits
+    wait out Retry-After (bounded 30s) instead of retrying instantly
+    into the same limit; 404 is final and never retried."""
+    for attempt in range(attempts):
         data = _http_get_json(url, headers)
         if data is not None:
             return data
+        status = last_http_status()
+        if status == 404:
+            return None
+        if attempt < attempts - 1:
+            wait = 1.0
+            if status in (403, 429):
+                retry_after = getattr(_http_local, "retry_after", None)
+                wait = min(30.0, retry_after) if retry_after else 5.0
+            time.sleep(wait)
     return None
+
+
+def _github_failure_reason(owner, repo, what="read repo"):
+    """Why a GitHub API read failed, with status + token presence.
+    Token value is never printed, only whether one was sent."""
+    status = last_http_status()
+    token_note = "token present" if GITHUB_TOKEN else "NO GITHUB_TOKEN"
+    if status in (403, 429):
+        return (f"GitHub API rate-limited ({status}, {token_note}) "
+                f"could not {what} {owner}/{repo}; source unverified")
+    if status == 404:
+        return (f"GitHub API 404 ({token_note}): repo {owner}/{repo} "
+                f"not found or private; source unverified")
+    if status:
+        return (f"GitHub API HTTP {status} ({token_note}) could not "
+                f"{what} {owner}/{repo}; source unverified")
+    return (f"GitHub API transport failure ({token_note}) could not "
+            f"{what} {owner}/{repo}; source unverified")
 
 
 def _fetch_file_content(owner, repo, branch, path, headers):
@@ -454,9 +578,16 @@ _NON_CODE_TOP_DIRS = {".github", "docs", "doc", "documentation"}
 
 
 def is_policy_docs_repo(repo_url: str) -> bool:
-    """True when the repo NAME is a policy/docs convention name."""
+    """True when the repo NAME is a policy/docs convention name.
+    Fix21: also website/landing/audit-reports style names
+    (origin-website, usdt0-audit-reports) — same not-code signal,
+    triggers scope-repo resolution when the tree cannot be read."""
     _owner, repo = _parse_github_repo(repo_url or "")
-    return bool(repo) and repo.lower() in POLICY_DOCS_REPO_NAMES
+    if not repo:
+        return False
+    if repo.lower() in POLICY_DOCS_REPO_NAMES:
+        return True
+    return bool(_raw_name_tokens(repo) & _NON_CODE_REPO_TOKENS)
 
 
 def classify_repo_tree(tree_entries) -> dict:
@@ -536,16 +667,21 @@ def verify_repo_source(repo_url: str, fetch_json=None) -> dict:
         lambda url: _http_get_json_retry(url, _github_headers()))
     meta = fetch(f"https://api.github.com/repos/{owner}/{repo}")
     if not isinstance(meta, dict):
-        result["reason"] = (f"GitHub API could not read repo "
-                            f"{owner}/{repo}; source unverified")
+        result["reason"] = (
+            _github_failure_reason(owner, repo) if fetch_json is None
+            else f"GitHub API could not read repo {owner}/{repo}; "
+                 f"source unverified")
         return result
     branch = meta.get("default_branch") or "main"
     result["default_branch"] = branch
     tree = fetch(f"https://api.github.com/repos/{owner}/{repo}"
                  f"/git/trees/{branch}?recursive=1")
     if not isinstance(tree, dict) or not isinstance(tree.get("tree"), list):
-        result["reason"] = (f"GitHub API could not list repo tree for "
-                            f"{owner}/{repo}; source unverified")
+        result["reason"] = (
+            _github_failure_reason(owner, repo, "list repo tree for")
+            if fetch_json is None
+            else f"GitHub API could not list repo tree for "
+                 f"{owner}/{repo}; source unverified")
         return result
     classified = classify_repo_tree(tree["tree"])
     result.update({
@@ -713,8 +849,7 @@ def _fetch_repo_source_files(repo_url: str, notes: List[str],
     repo_meta = _http_get_json_retry(
         f"https://api.github.com/repos/{owner}/{repo}", headers)
     if not isinstance(repo_meta, dict):
-        info["reason"] = (f"GitHub API could not read repo {owner}/{repo} "
-                          f"after retry")
+        info["reason"] = _github_failure_reason(owner, repo) + " after retry"
         notes.append(info["reason"])
         return [], "", info
     default_branch = repo_meta.get("default_branch") or "main"
@@ -730,8 +865,8 @@ def _fetch_repo_source_files(repo_url: str, notes: List[str],
         f"https://api.github.com/repos/{owner}/{repo}/git/trees/"
         f"{default_branch}?recursive=1", headers)
     if not isinstance(tree, dict) or not isinstance(tree.get("tree"), list):
-        info["reason"] = (f"GitHub API could not list repo tree for "
-                          f"{owner}/{repo} after retry")
+        info["reason"] = (_github_failure_reason(
+            owner, repo, "list repo tree for") + " after retry")
         notes.append(info["reason"])
         return [], head_sha, info
 
