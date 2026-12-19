@@ -3,11 +3,10 @@ BBB Fleet 2: Bounty Hunters — Agent 7: Minter (Smart Contract Specialist)
 ========================================================================
 Phase 3 agent. EVM smart-contract vulnerability specialist.
 
-Generates real EVM/Solidity PoCs that verify target contract state on-chain
-via Alchemy JSON-RPC over HTTPS. The generated PoC is a standalone Python script
-executable via stdlib only (urllib.request + json) that queries real chain state
-(eth_getCode, eth_call, eth_getStorageAt) and exits 0 ONLY when on-chain state
-confirms the vulnerability (or target state condition), and exits 1 otherwise.
+Fix19: this specialist AUTHORS the attempt -- vets fetched source
+against its mint/token/vault checklist and writes a pure-Python
+simulation PoC (no network, no on-chain verification claimed) or
+honest NO REAL POC.
 """
 
 import os
@@ -23,13 +22,15 @@ try:
     from agents.b2_3_bridge import (extract_specialist_context,
                                     honest_no_target_poc, pick_structural_function,
                                     resolve_evm_chain, honest_not_applicable_poc, no_real_poc_artifact,
-                                    specialist_grounded_poc,
+                                    specialist_grounded_poc, author_specialist_analysis,
+                                    specialist_author_fields,
                                     evm_rpc_poc_block, strip_internal_residue)
 except ImportError:  # standalone module execution
     from b2_3_bridge import (extract_specialist_context,
                              honest_no_target_poc, pick_structural_function,
                              resolve_evm_chain, honest_not_applicable_poc, no_real_poc_artifact,
-                                    specialist_grounded_poc,
+                                    specialist_grounded_poc, author_specialist_analysis,
+                                    specialist_author_fields,
                                     evm_rpc_poc_block, strip_internal_residue)
 
 
@@ -102,6 +103,7 @@ async def run(comms=None, context: dict = None) -> dict:
     payload = context or {}
     print(f"[{AGENT_NAME}] Phase 3: SMART CONTRACT DOMAIN TRIAGE started...")
 
+    payload, _authored = await author_specialist_analysis(payload, AGENT_ID)
     ctx = extract_specialist_context(payload)
     contract_address = ctx["contract_address"]
     repo_url = ctx["repo_url"]
@@ -128,6 +130,7 @@ async def run(comms=None, context: dict = None) -> dict:
             "asset_class": chain_info["asset_class"],
             "not_applicable": True, "outcome_kind": "not_applicable",
             "structural_attempt": False,
+            **specialist_author_fields(payload, _authored),
             "timestamp": datetime.utcnow().isoformat(),
         }
     poc_code, no_poc_reason, what_tried = specialist_grounded_poc(
@@ -147,6 +150,7 @@ async def run(comms=None, context: dict = None) -> dict:
             "asset_class": chain_info["asset_class"],
             "no_real_poc": True, "outcome_kind": "no_real_poc",
             "what_tried": what_tried, "structural_attempt": False,
+            **specialist_author_fields(payload, _authored),
             "timestamp": datetime.utcnow().isoformat(),
         }
     target_file, draft_text, poc_code = generate_dynamic_poc_and_draft(
@@ -175,6 +179,7 @@ async def run(comms=None, context: dict = None) -> dict:
         "asset_class": chain_info["asset_class"],
         "structural_attempt": False, "grounded": True,
         "what_tried": what_tried,
+        **specialist_author_fields(payload, _authored),
         "timestamp": timestamp,
     }
 

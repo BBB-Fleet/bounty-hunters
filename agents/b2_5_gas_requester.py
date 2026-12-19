@@ -1,10 +1,11 @@
 """
 BBB Fleet 2: Bounty Hunters — Agent 5: Gas Requester (Optimization & DoS Specialist)
 =====================================================================================
-Phase 3 agent. Domain specialist for gas optimization, block limit analysis,
-and DoS vulnerability verification on the target's named EVM chain
-via live JSON-RPC queries.
-Generates standalone executable PoC scripts for Agent 8 (Watchdog).
+Phase 3 agent. Domain specialist for gas / DoS.
+Fix19: this specialist AUTHORS the attempt -- vets fetched source
+against its gas/DoS checklist (unbounded loops, block-limit scaling)
+and writes a pure-Python simulation PoC (no network/RPC) or honest
+NO REAL POC. gas_analysis/is_dos_viable stay None/{} unless measured.
 """
 
 import asyncio
@@ -23,14 +24,16 @@ try:
     from agents.b2_3_bridge import (extract_specialist_context,
                                     honest_no_target_poc, pick_structural_function,
                                     resolve_evm_chain, honest_not_applicable_poc, no_real_poc_artifact,
-                                    specialist_grounded_poc,
+                                    specialist_grounded_poc, author_specialist_analysis,
+                                    specialist_author_fields,
                                     evm_rpc_poc_block, strip_internal_residue,
                                     rpc_url_for_chain_info)
 except ImportError:
     from b2_3_bridge import (extract_specialist_context,
                              honest_no_target_poc, pick_structural_function,
                              resolve_evm_chain, honest_not_applicable_poc, no_real_poc_artifact,
-                                    specialist_grounded_poc,
+                                    specialist_grounded_poc, author_specialist_analysis,
+                                    specialist_author_fields,
                                     evm_rpc_poc_block, strip_internal_residue,
                                     rpc_url_for_chain_info)
 
@@ -223,11 +226,12 @@ def generate_gas_poc(target_address: str = "", calldata: str = "0x",
 async def run(comms=None, context: dict = None) -> dict:
     """
     Fleet 2 Standard Agent Entrypoint.
-    Executes Phase 3 Gas Optimization analysis and generates PoC using real Alchemy RPC.
+    Authors Phase 3 gas/DoS analysis + simulation PoC (no RPC).
     """
     print(f"[{AGENT_NAME}] Phase 3: GAS SPECIALIST analysis started...")
 
     payload = context or {}
+    payload, _authored = await author_specialist_analysis(payload, AGENT_ID)
     ctx = extract_specialist_context(payload)
     repo_url = ctx["repo_url"]
     bounty_title = ctx["title"] or "unknown (not provided)"
@@ -252,6 +256,7 @@ async def run(comms=None, context: dict = None) -> dict:
             "asset_class": chain_info["asset_class"],
             "not_applicable": True, "outcome_kind": "not_applicable",
             "structural_attempt": False,
+            **specialist_author_fields(payload, _authored),
             "timestamp": timestamp_str,
         }
     poc_code, no_poc_reason, what_tried = specialist_grounded_poc(
@@ -271,6 +276,7 @@ async def run(comms=None, context: dict = None) -> dict:
             "asset_class": chain_info["asset_class"],
             "no_real_poc": True, "outcome_kind": "no_real_poc",
             "what_tried": what_tried, "structural_attempt": False,
+            **specialist_author_fields(payload, _authored),
             "timestamp": timestamp_str,
         }
     source_files = ctx["source_files"]
@@ -300,6 +306,7 @@ async def run(comms=None, context: dict = None) -> dict:
         "asset_class": chain_info["asset_class"],
         "structural_attempt": False, "grounded": True,
         "what_tried": what_tried,
+        **specialist_author_fields(payload, _authored),
     }
 
     if comms:

@@ -3,8 +3,10 @@ BBB Fleet 2: Bounty Hunters — Agent 6: Solana Ghost (Solana / Rust / Anchor Sp
 =======================================================================================
 Phase 2 & Phase 3 Agent.
 1. Performs Phase 2 repository safety pre-scan (honeypot, miner, obfuscation heuristics).
-2. Performs Phase 3 Solana specialist analysis & real PoC generation.
-   Queries real Solana mainnet state via Alchemy Solana RPC using stdlib urllib.request + json.
+2. Performs Phase 3 Solana specialist analysis & PoC generation.
+   Fix19: AUTHORS the attempt against its Anchor checklist; PoC is a
+   pure-Python simulation (no network/RPC, no mainnet queries) or
+   honest NO REAL POC. BLOCKED risk pre-scan aborts authoring.
 """
 
 import asyncio
@@ -21,13 +23,15 @@ try:
     from agents.b2_3_bridge import (extract_specialist_context,
                                     honest_no_target_poc, pick_structural_function,
                                     honest_not_applicable_poc, no_real_poc_artifact,
-                                    specialist_grounded_poc, strip_internal_residue,
+                                    specialist_grounded_poc, author_specialist_analysis,
+                                    specialist_author_fields, strip_internal_residue,
                                     normalize_chain_name, _has_source_suffix)
 except ImportError:
     from b2_3_bridge import (extract_specialist_context,
                              honest_no_target_poc, pick_structural_function,
                              honest_not_applicable_poc, no_real_poc_artifact,
-                                    specialist_grounded_poc, strip_internal_residue,
+                                    specialist_grounded_poc, author_specialist_analysis,
+                                    specialist_author_fields, strip_internal_residue,
                              normalize_chain_name, _has_source_suffix)
 
 # Base58 alphabet (no 0, O, I, l). A Solana program ID is a base58
@@ -123,6 +127,19 @@ async def run(comms, context: dict = None) -> dict:
     print(f"[{AGENT_NAME}] Solana Security Assessment & Risk Scoring started...")
 
     ctx = extract_specialist_context(payload)
+    _pre_risk = calculate_repository_risk_score({"source_files": ctx["source_files"] or []})
+    if _pre_risk.get("state") == "BLOCKED":
+        return {"agent": AGENT_NAME, "agent_name": AGENT_NAME, "agent_id": AGENT_ID,
+                "error": "repository safety pre-scan BLOCKED; specialist refused to author",
+                "poc_code": honest_not_applicable_poc(AGENT_NAME, "safety pre-scan BLOCKED", None, len(ctx["source_files"] or [])),
+                "draft": "Solana attempt refused: safety pre-scan BLOCKED.",
+                "risk_score": _pre_risk["score"], "risk_state": _pre_risk["state"],
+                "flags": _pre_risk["flags"], "not_applicable": True,
+                "outcome_kind": "not_applicable", "structural_attempt": False,
+                "analysis": {}, "author_mode": bool(payload.get("author_mode")),
+                "timestamp": datetime.utcnow().isoformat()}
+    payload, _authored = await author_specialist_analysis(payload, AGENT_ID)
+    ctx = extract_specialist_context(payload)
     repo_data = {"source_files": ctx["source_files"] or []}
     risk_assessment = calculate_repository_risk_score(repo_data)
     print(f"[{AGENT_NAME}] Pre-scan Risk Score: {risk_assessment['score']} -> {risk_assessment['state']}")
@@ -168,6 +185,7 @@ async def run(comms, context: dict = None) -> dict:
             "asset_class": _asset,
             "not_applicable": True, "outcome_kind": "not_applicable",
             "structural_attempt": False,
+            **specialist_author_fields(payload, _authored),
             "timestamp": datetime.utcnow().isoformat(),
         }
     poc_code, no_poc_reason, what_tried = specialist_grounded_poc(
@@ -190,6 +208,7 @@ async def run(comms, context: dict = None) -> dict:
             "asset_class": _asset,
             "no_real_poc": True, "outcome_kind": "no_real_poc",
             "what_tried": what_tried, "structural_attempt": False,
+            **specialist_author_fields(payload, _authored),
             "timestamp": datetime.utcnow().isoformat(),
         }
     draft = (
@@ -216,6 +235,8 @@ async def run(comms, context: dict = None) -> dict:
         "target_function": (picked or {}).get("name", ""),
         "structural_attempt": False, "grounded": True,
         "what_tried": what_tried,
+        "program_id_valid": is_valid_program_id(program_id) if program_id else None,
+        **specialist_author_fields(payload, _authored),
         "timestamp": datetime.utcnow().isoformat()
     }
 

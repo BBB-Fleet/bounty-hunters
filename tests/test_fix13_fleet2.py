@@ -80,7 +80,8 @@ SIM_POC = (
     "def withdraw(amount, balance):\n"
     "    gain = amount * 2\n"
     "    print(f'attacker gain {gain} wei')\n"
-    "    print('SIM_VALUE ' + json.dumps({'kind': 'wei', 'value': gain}))\n"
+    "    print('SIM_VALUE ' + json.dumps({'kind': 'wei', 'value': gain, 'computed_from': 'withdraw', 'role': 'attacker_gain'}))\n"
+    "    print('SIM_VALUE ' + json.dumps({'kind': 'wei', 'value': gain, 'computed_from': 'vault', 'role': 'vault_loss'}))\n"
     "    assert gain > balance\n"
     "    return gain\n"
     "withdraw(600, 1000)\n"
@@ -155,16 +156,20 @@ class ChainGrounding(unittest.TestCase):
     def test_math_gate_accepts_grounding_plus_amount(self):
         log = ('CHAIN_GROUNDING {"method": "eth_chainId", "chain": '
                '"ethereum", "chain_id": 1}\n'
-               'RPC_VALUE {"method": "eth_getBalance", "kind": "wei", '
-               '"value": 1000}\n')
+               'SIM_VALUE {"kind": "wei", "value": 1000, '
+               '"computed_from": "withdraw(1000)", "role": "attacker_gain"}\n'
+               'SIM_VALUE {"kind": "wei", "value": 1000, '
+               '"computed_from": "vault.withdraw", "role": "vault_loss"}\n')
         ok, _ = accountant.validate_evm_math(log)
         self.assertTrue(ok)
 
     def test_math_gate_skips_legacy_chain_id_amount_line(self):
         log = ('RPC_VALUE {"method": "eth_chainId", "kind": "chain_id", '
                '"value": 1}\n'
-               'RPC_VALUE {"method": "eth_call", "kind": "raw_uint256", '
-               '"value": 42}\n')
+               'SIM_VALUE {"kind": "raw_uint256", "value": 42, "decimals": 18, '
+               '"computed_from": "withdraw(42)", "role": "attacker_gain"}\n'
+               'SIM_VALUE {"kind": "raw_uint256", "value": 42, "decimals": 18, '
+               '"computed_from": "vault.withdraw", "role": "vault_loss"}\n')
         ok, _ = accountant.validate_evm_math(log)
         self.assertTrue(ok)
 
@@ -731,7 +736,7 @@ class RunnerFlow(unittest.TestCase):
             raise AssertionError("analysis must not run with no source")
 
         with patch.object(runner, "resolve_target", return_value=target), \
-             patch.object(runner, "analyze_source", boom), \
+             patch("core.source_analysis.analyze_source", boom), \
              patch.object(runner, "validate_evm_math",
                           side_effect=AssertionError("math gate on NA")):
             outcome = run(runner.process_single_bounty(
@@ -780,7 +785,7 @@ class RunnerFlow(unittest.TestCase):
                     "excerpt_files": ["contracts/Vault.sol"]}
 
         with patch.object(runner, "resolve_target", return_value=target), \
-             patch.object(runner, "analyze_source", fake_analysis):
+             patch("core.source_analysis.analyze_source", fake_analysis):
             outcome = run(runner.process_single_bounty(
                 comms, self._bounty(), 1, attempt_count=1, prior_attempts=[]))
         self.assertEqual(outcome["outcome_kind"], "no_real_poc")
@@ -813,7 +818,7 @@ class RunnerFlow(unittest.TestCase):
                   "reason": "boss denied",
                   "poc_hash": hashlib.sha256(SIM_POC.encode()).hexdigest()}]
         with patch.object(runner, "resolve_target", return_value=target), \
-             patch.object(runner, "analyze_source", fake_analysis):
+             patch("core.source_analysis.analyze_source", fake_analysis):
             outcome = run(runner.process_single_bounty(
                 comms, self._bounty(), 3, attempt_count=3,
                 prior_attempts=prior))

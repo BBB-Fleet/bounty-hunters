@@ -306,7 +306,7 @@ class RunnerGate(unittest.TestCase):
             "analysis must not run for docs-only repo"))
         with mock.patch.object(runner, "resolve_target",
                                return_value=target), \
-                mock.patch.object(runner, "analyze_source", analyze):
+                mock.patch("core.source_analysis.analyze_source", analyze):
             out = asyncio.run(runner.process_single_bounty(
                 comms, bounty, 1, attempt_count=1, prior_attempts=[]))
         analyze.assert_not_called()

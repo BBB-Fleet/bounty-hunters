@@ -57,6 +57,8 @@ SIM_GOOD = (
     "assert gain > 0\n"
     "print('SIM_VALUE ' + json.dumps({'kind': 'wei', 'value': int(gain), "
     "'computed_from': 'withdraw(1000,400)', 'role': 'attacker_gain'}))\n"
+    "print('SIM_VALUE ' + json.dumps({'kind': 'wei', 'value': int(gain), "
+    "'computed_from': 'vault loss', 'role': 'vault_loss'}))\n"
 )
 SIM_BAD = (
     "def withdraw(balance, amount):\n"

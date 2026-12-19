@@ -421,6 +421,52 @@ def pick_structural_function(ctx, keywords=()):
     return best
 
 
+
+def _safe_doc(text) -> str:
+    """Text safe to splice into a generated artifact docstring (Fix19:
+    a reason containing triple-quotes produced live injected code)."""
+    return str(text or "").replace(chr(92), "/").replace('"' * 3, "'" * 3)
+
+async def author_specialist_analysis(payload, agent_id):
+    """Fix19: routed specialist AUTHORS the attempt (Blade Dec 17 flow).
+
+    When payload author_mode is set and no grounded simulation exists
+    yet, this specialist invokes source analysis with its own domain
+    profile/checklist, vets the fetched source, and the resulting
+    analysis (grounded PoC or honest confidence-0) is ITS work product
+    -- not a generic prompt stamped with its name afterward. Returns
+    (payload, analysis); payload is updated in place for ctx re-extract.
+    """
+    payload = payload if isinstance(payload, dict) else {}
+    ctx = extract_specialist_context(payload)
+    existing = ctx.get("analysis") or {}
+    if not payload.get("author_mode"):
+        return payload, existing
+    if existing.get("grounded") and existing.get("simulation_poc"):
+        return payload, existing
+    from core.source_analysis import analyze_source, SPECIALIST_PROFILES
+    target = dict(ctx.get("target") or {})
+    if ctx.get("source_files") and not target.get("source_files"):
+        target["source_files"] = ctx["source_files"]
+    bounty = dict(ctx.get("bounty") or {})
+    if not bounty.get("bounty_title") and ctx.get("title"):
+        bounty["bounty_title"] = ctx["title"]
+    analysis = await analyze_source(
+        target, bounty,
+        prior_attempts=payload.get("prior_attempts") or ctx.get("prior_attempts"),
+        attempt_count=int(payload.get("attempt_count") or 1),
+        specialist=SPECIALIST_PROFILES.get(agent_id) or agent_id)
+    payload["analysis"] = analysis
+    payload["target"] = target
+    payload["bounty"] = bounty
+    payload["poc_author_agent_id"] = agent_id
+    return payload, analysis
+
+def specialist_author_fields(payload, analysis):
+    return {"analysis": analysis or {},
+            "poc_author_agent_id": (payload or {}).get("poc_author_agent_id"),
+            "author_mode": bool((payload or {}).get("author_mode"))}
+
 def honest_no_target_poc(agent_name, reason, picked=None, source_count=0):
     """Non-empty PoC artifact for a truly un-aimable attempt.
 
@@ -430,6 +476,8 @@ def honest_no_target_poc(agent_name, reason, picked=None, source_count=0):
     """
     fn = (picked or {}).get("signature") or ""
     fn_file = (picked or {}).get("file") or ""
+    reason, agent_name = _safe_doc(reason), _safe_doc(agent_name)
+    fn, fn_file = _safe_doc(fn), _safe_doc(fn_file)
     return f'''#!/usr/bin/env python3
 """NO REAL POC — honest no-target artifact ({agent_name}).
 Reason: {reason}
@@ -645,6 +693,8 @@ def honest_not_applicable_poc(agent_name, reason, picked=None, source_count=0):
     """
     fn = (picked or {}).get("signature") or (picked or {}).get("name") or ""
     fn_file = (picked or {}).get("file") or ""
+    reason, agent_name = _safe_doc(reason), _safe_doc(agent_name)
+    fn, fn_file = _safe_doc(fn), _safe_doc(fn_file)
     return f'''#!/usr/bin/env python3
 """NO REAL POC — not-applicable artifact.
 Reason: {reason}
@@ -681,8 +731,10 @@ def no_real_poc_artifact(agent_name, reason, picked=None, source_count=0,
     """
     fn = (picked or {}).get("signature") or (picked or {}).get("name") or ""
     fn_file = (picked or {}).get("file") or ""
+    reason, agent_name = _safe_doc(reason), _safe_doc(agent_name)
+    fn, fn_file = _safe_doc(fn), _safe_doc(fn_file)
     tried_lines = "\n".join(
-        f"- {step}" for step in (what_tried or []) if step) or "- (nothing recorded)"
+        f"- {_safe_doc(step)}" for step in (what_tried or []) if step) or "- (nothing recorded)"
     return f'''#!/usr/bin/env python3
 """NO REAL POC — DENIED ATTEMPT ARTIFACT (NOT A FINDING, NOT A SAMPLE)
 Agent: {agent_name}
@@ -878,6 +930,7 @@ async def run(comms=None, context: dict = None) -> dict:
     print(f"[{AGENT_NAME}] Phase 3: BRIDGE SPECIALIST analysis started...")
     
     payload = context or {}
+    payload, _authored = await author_specialist_analysis(payload, AGENT_ID)
     ctx = extract_specialist_context(payload)
     bounty_title = ctx["title"] or "unknown (not provided)"
     repo_url = ctx["repo_url"]
@@ -903,6 +956,7 @@ async def run(comms=None, context: dict = None) -> dict:
             "asset_class": chain_info["asset_class"],
             "not_applicable": True, "outcome_kind": "not_applicable",
             "structural_attempt": False,
+            **specialist_author_fields(payload, _authored),
             "timestamp": datetime.utcnow().isoformat(),
         }
     # Grounded-bug gate (Blade, Dec 17): the only PoC emitted is the
@@ -927,6 +981,7 @@ async def run(comms=None, context: dict = None) -> dict:
             "asset_class": chain_info["asset_class"],
             "no_real_poc": True, "outcome_kind": "no_real_poc",
             "what_tried": what_tried, "structural_attempt": False,
+            **specialist_author_fields(payload, _authored),
             "timestamp": datetime.utcnow().isoformat(),
         }
     is_checksummed = validate_eip55_checksum(contract_address) if contract_address else False
@@ -934,7 +989,7 @@ async def run(comms=None, context: dict = None) -> dict:
         "is_cross_chain": "bridge" in vulnerability_type.lower() or "cross-chain" in vulnerability_type.lower(),
         "target_contract": contract_address,
         "eip55_compliant": is_checksummed,
-        "validated": bool(contract_address),
+        "validated": bool(contract_address and is_checksummed and ("bridge" in vulnerability_type.lower() or "cross-chain" in vulnerability_type.lower())),
     }
     _analysis = ctx["analysis"]
     vulnerability_draft = (
@@ -958,6 +1013,7 @@ async def run(comms=None, context: dict = None) -> dict:
         "asset_class": chain_info["asset_class"],
         "structural_attempt": False, "grounded": True,
         "what_tried": what_tried,
+        **specialist_author_fields(payload, _authored),
         "timestamp": datetime.utcnow().isoformat(),
     }
     if comms:

@@ -25,6 +25,24 @@ any chain or computation, so it is ignored entirely — a log with no
 typed lines FAILS. The old keyword/number regex scanned free text and
 even paired a keyword on one line with a number on a later line; both
 holes are closed here.
+
+Fix #19 (Agent 2 audit, CRITICAL): a single typed line used to satisfy
+this gate — `SIM_VALUE {"kind": "wei", "value": 0}`, a lone price_feed
+value of 1, and an RPC_VALUE with no method all PASSED, so one typed
+zero put "EVM math verified" into the Boss approval chain. The gate
+now requires a complete, role-tagged gain/loss pair with provenance
+and checked arithmetic. The exact contract a PoC must emit (one pair
+per trial; see validate_evm_math):
+
+    print('SIM_VALUE ' + json.dumps({'kind': 'wei', 'value': int(gain),
+        'computed_from': '<target_function>(<inputs>)',
+        'role': 'attacker_gain'}))
+    print('SIM_VALUE ' + json.dumps({'kind': 'wei', 'value': int(loss),
+        'computed_from': '<target_function>(<inputs>)',
+        'role': 'victim_loss'}))
+
+with 0 < gain <= loss, same kind (and decimals/asset) on both lines.
+RPC_VALUE lines instead carry "method": "<rpc method>" as provenance.
 """
 
 import asyncio
@@ -40,56 +58,242 @@ getcontext().prec = 28
 AGENT_ID = 2
 AGENT_NAME = "B2 Accountant"
 
-# Structured, typed value lines in a trial stdout. A PoC emits one of
-# these next to the RPC call / computation that produced the value, e.g.
-#   RPC_VALUE {"method": "eth_getBalance", "kind": "wei", "value": 1500000000000000000}
+# Structured, typed value lines in a trial stdout. A PoC emits these
+# next to the RPC call / computation that produced the value, e.g.
+#   RPC_VALUE {"method": "eth_getBalance", "kind": "wei", "value": 1500000000000000000, "role": "victim_loss"}
 #   SIM_VALUE {"kind": "wei", "value": 200000000000000000000, "computed_from": "withdraw(vault_balance, deposit)", "role": "attacker_gain"}
 # Only these lines are validated amounts (fix #11 A-M3). Free-text
 # stdout is never an amount, however keyword-shaped it looks.
 _RPC_VALUE_RE = re.compile(r"^\s*RPC_VALUE\s+(\{.*\})\s*$")
 _SIM_VALUE_RE = re.compile(r"^\s*SIM_VALUE\s+(\{.*\})\s*$")
-# Integer units a typed line may carry. "wei" is an EVM transfer unit;
-# "lamports" is Solana's; "token_units" / "price_feed" / "raw_uint256"
-# are raw on-chain uint256 reads labelled with their true unit (fix #11
-# A-M4 — never relabelled "wei").
-_TYPED_KINDS = {"wei", "lamports", "token_units", "price_feed", "raw_uint256"}
+_TYPED_LINE_RE = re.compile(r"^\s*(RPC_VALUE|SIM_VALUE)\b")
+# Amount units a typed line may carry. "wei" is an EVM transfer unit;
+# "lamports" is Solana's; "token_units" / "raw_uint256" are raw
+# on-chain integer units labelled with their true unit (fix #11 A-M4 —
+# never relabelled "wei"). Fix #19: "price_feed" is deliberately NOT
+# an amount kind — a price is not a gain or a loss, and a lone
+# price_feed value used to pass this gate.
+_TYPED_KINDS = {"wei", "lamports", "token_units", "raw_uint256"}
+# Implicit decimals per kind; kinds absent here have no universal
+# decimals, so their lines must state "decimals" explicitly.
+_KIND_DECIMALS = {"wei": 18, "lamports": 9}
+# Widest value each kind can hold on-chain.
+_KIND_MAX_VALUE = {
+    "wei": 2 ** 256 - 1,
+    "token_units": 2 ** 256 - 1,
+    "raw_uint256": 2 ** 256 - 1,
+    "lamports": 2 ** 64 - 1,
+}
 # Non-amount kinds that may appear on legacy RPC_VALUE lines: chain
-# grounding is not an amount, so it is skipped (noted by omission
-# from `amounts`), never a math-gate failure. New PoCs emit a
-# dedicated CHAIN_GROUNDING line instead, which this parser ignores
-# as free text.
+# grounding is not an amount, so it is skipped, never a math-gate
+# pass or failure. New PoCs emit a dedicated CHAIN_GROUNDING line
+# instead, which this parser ignores as free text.
 _NON_AMOUNT_KINDS = {"chain_id"}
+# Role aliases -> canonical role. Fix #19: BOTH a gain role and a
+# loss role are mandatory; "net"/"cost" are optional extras whose
+# arithmetic is checked when present. Any other role (or none) fails:
+# an unroled typed value proves nothing about who gained or lost.
+_ROLE_ALIASES = {
+    "attacker_gain": "gain",
+    "gain": "gain",
+    "attacker_profit": "gain",
+    "victim_loss": "loss",
+    "vault_loss": "loss",
+    "protocol_loss": "loss",
+    "loss": "loss",
+    "net": "net",
+    "net_gain": "net",
+    "net_profit": "net",
+    "net_attacker_gain": "net",
+    "cost": "cost",
+    "attacker_cost": "cost",
+    "gas_cost": "cost",
+}
+# Provenance strings that name no computation / method.
+_PLACEHOLDER_PROVENANCE = {
+    "", "...", "unknown", "n/a", "na", "none", "todo", "tbd",
+    "computed", "calculation", "sim", "simulation", "value",
+    "gain", "loss", "method", "rpc", "call",
+}
+_METHOD_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{2,}$")
+# The runner concatenates the Watchdog's 3 trial stdouts into one
+# execution_log, so a correct PoC's gain/loss pair appears 3 times,
+# byte-identical. Exact repeats are collapsed as trial repeats (at
+# most 3); a repeat of a role with ANY field changed is a conflicting
+# duplicate and fails — last-value-wins no longer hides conflicts.
+_MAX_TRIAL_REPEATS = 3
+
+
+def _valid_provenance(text) -> bool:
+    return (
+        isinstance(text, str)
+        and len(text.strip()) >= 3
+        and text.strip().lower() not in _PLACEHOLDER_PROVENANCE
+        # A bare literal ("1000", "1000-400") names no source value.
+        and re.search(r"[A-Za-z_]", text) is not None
+    )
 
 
 def _parse_typed_value(line: str):
     """Parse one RPC_VALUE / SIM_VALUE line.
 
-    Returns (kind, value, role, error). `error` is a fail-closed reason
-    when the line claims to be typed but is malformed or mistyped; a
-    non-typed line returns (None, None, None, None).
+    Returns (record, error): `record` is a dict for a validated typed
+    amount, None for a non-typed (free-text / chain-grounding) line.
+    `error` is a fail-closed reason when a line claims to be typed
+    but is malformed, unroled, or carries no provenance.
     """
     m = _RPC_VALUE_RE.match(line) or _SIM_VALUE_RE.match(line)
     if not m:
-        return None, None, None, None
+        if _TYPED_LINE_RE.match(line):
+            return None, (
+                "Malformed structured value line in execution log: "
+                "expected 'SIM_VALUE {json}' or 'RPC_VALUE {json}'."
+            )
+        return None, None
+
+    def _no_duplicate_keys(pairs):
+        data = {}
+        for key, val in pairs:
+            if key in data:
+                raise ValueError(f"duplicate key {key!r}")
+            data[key] = val
+        return data
+
     try:
-        data = json.loads(m.group(1))
-    except (json.JSONDecodeError, ValueError):
-        return None, None, None, "Malformed structured value line in execution log."
+        data = json.loads(m.group(1), object_pairs_hook=_no_duplicate_keys)
+    except (json.JSONDecodeError, ValueError) as exc:
+        return None, f"Malformed structured value line in execution log ({exc})."
     if not isinstance(data, dict):
-        return None, None, None, "Malformed structured value line in execution log."
+        return None, "Malformed structured value line in execution log."
+
     kind = data.get("kind")
-    if kind in _NON_AMOUNT_KINDS:
-        return None, None, None, None
-    if kind not in _TYPED_KINDS:
-        return None, None, None, f"Unknown typed value kind in execution log: {kind!r}."
+    if isinstance(kind, str) and kind in _NON_AMOUNT_KINDS:
+        return None, None
+    if not isinstance(kind, str) or kind not in _TYPED_KINDS:
+        return None, (
+            f"Unknown or non-amount typed value kind in execution log: "
+            f"{kind!r} (amount kinds: {sorted(_TYPED_KINDS)})."
+        )
     value = data.get("value")
     if isinstance(value, bool) or not isinstance(value, int):
-        return None, None, None, (
-            f"Non-integer typed value in execution log: {value!r} (precision loss)."
+        return None, (
+            f"Non-integer typed value in execution log: {value!r} "
+            "(precision loss)."
         )
     if value < 0:
-        return None, None, None, f"Negative typed value in execution log: {value}."
-    return kind, value, data.get("role"), None
+        return None, f"Negative typed value in execution log: {value}."
+    if value > _KIND_MAX_VALUE[kind]:
+        return None, (
+            f"Typed value {value} exceeds the maximum {kind} amount."
+        )
+
+    raw_role = data.get("role")
+    role = (_ROLE_ALIASES.get(raw_role.strip().lower())
+            if isinstance(raw_role, str) else None)
+    if role is None:
+        return None, (
+            f"Typed value has no recognised role: {raw_role!r} "
+            f"(expected one of {sorted(_ROLE_ALIASES)})."
+        )
+    # Zero proves no gain/loss/net; a zero-only or zero-padded pair
+    # must not pass. (A stated cost of 0 is arithmetically meaningful
+    # next to a positive gain/net, so cost alone may be 0.)
+    if role != "cost" and value == 0:
+        return None, f"Zero {role} value in execution log proves nothing."
+
+    # Provenance (fix #19): SIM_VALUE names its computation, RPC_VALUE
+    # names its RPC method. Either field, when present, must be real.
+    is_rpc = line.lstrip().startswith("RPC_VALUE")
+    computed_from = data.get("computed_from")
+    method = data.get("method")
+    if computed_from is not None and not _valid_provenance(computed_from):
+        return None, (
+            f"Typed {role} value has placeholder computed_from "
+            f"provenance: {computed_from!r}."
+        )
+    if method is not None and not (
+            isinstance(method, str) and _METHOD_RE.match(method.strip())
+            and method.strip().lower() not in _PLACEHOLDER_PROVENANCE):
+        return None, (
+            f"Typed {role} value has invalid method provenance: "
+            f"{method!r}."
+        )
+    if is_rpc and method is None:
+        return None, (
+            f"RPC_VALUE {role} value has no method provenance; an RPC "
+            "amount must name the RPC method that produced it."
+        )
+    if not is_rpc and computed_from is None:
+        return None, (
+            f"SIM_VALUE {role} value has no computed_from provenance; "
+            "a simulated amount must name the computation (target "
+            "function and inputs) that produced it."
+        )
+
+    # Decimals: explicit aliases must agree with each other and with
+    # the kind's implicit decimals; token/raw kinds must state it.
+    stated_decimals = [
+        data[key] for key in ("decimals", "token_decimals", "decimal")
+        if key in data
+    ]
+    for stated in stated_decimals:
+        if (isinstance(stated, bool) or not isinstance(stated, int)
+                or not 0 <= stated <= 255):
+            return None, (
+                f"Invalid decimals on typed {role} value: {stated!r}."
+            )
+    if len(set(stated_decimals)) > 1:
+        return None, (
+            f"Conflicting decimals on typed {role} value: "
+            f"{sorted(set(stated_decimals))}."
+        )
+    decimals = stated_decimals[0] if stated_decimals else None
+    implicit = _KIND_DECIMALS.get(kind)
+    if implicit is not None:
+        if decimals is not None and decimals != implicit:
+            return None, (
+                f"Decimals/kind mismatch: {kind} has {implicit} "
+                f"decimals, typed {role} value states {decimals}."
+            )
+        decimals = implicit
+    elif decimals is None:
+        return None, (
+            f"Typed {role} value of kind {kind!r} states no decimals; "
+            "raw token amounts must state their decimals."
+        )
+
+    # Asset identity, when stated under any alias, must be one asset.
+    if any(key in data and not isinstance(data[key], str)
+           for key in ("asset", "token", "symbol")):
+        return None, f"Invalid asset on typed {role} value."
+    stated_assets = {
+        data[key].strip().lower()
+        for key in ("asset", "token", "symbol") if key in data
+    }
+    if len(stated_assets) > 1 or "" in stated_assets:
+        return None, (
+            f"Conflicting asset on typed {role} value: "
+            f"{sorted(stated_assets)}."
+        )
+    asset = stated_assets.pop() if stated_assets else None
+    unit = data.get("unit")
+    if unit is not None and unit != kind:
+        return None, (
+            f"Unit/kind mismatch on typed {role} value: unit "
+            f"{unit!r} vs kind {kind!r}."
+        )
+
+    return {
+        "role": role,
+        "raw_role": raw_role.strip().lower(),
+        "kind": kind,
+        "value": value,
+        "decimals": decimals,
+        "asset": asset,
+        "source": "RPC_VALUE" if is_rpc else "SIM_VALUE",
+        "computed_from": computed_from.strip() if computed_from else None,
+        "method": method.strip() if method else None,
+    }, None
 
 
 def validate_evm_math(execution_log: str) -> tuple:
@@ -99,47 +303,137 @@ def validate_evm_math(execution_log: str) -> tuple:
     A-M3). Free-text stdout is ignored entirely: it is never evidence
     of a transfer or a computation, however keyword-shaped it looks.
 
-    Returns (True, reason) or (False, reason). Fail-closed: an empty
-    log, or a log with no typed values at all, FAILS. A typed line
-    with a non-integer or negative value FAILS. Conservation
-    (attacker gain == vault loss) is checked when both roles are
-    logged as typed wei values.
+    Fix #19 contract — returns (True, reason) only when the log holds
+    a complete role-tagged pair, emitted once per trial:
+
+        SIM_VALUE {"kind": "wei", "value": <int gain>,
+                   "computed_from": "<fn>(<inputs>)",
+                   "role": "attacker_gain"}
+        SIM_VALUE {"kind": "wei", "value": <int loss>,
+                   "computed_from": "<fn>(<inputs>)",
+                   "role": "victim_loss"}   (or "vault_loss")
+
+    Rules, all fail-closed:
+    * BOTH a gain role (attacker_gain/gain/attacker_profit) and a
+      loss role (victim_loss/vault_loss/protocol_loss/loss) are
+      required. A single typed value — zero or not — FAILS, as does
+      a gain with no loss (or vice versa).
+    * Every typed value carries provenance: computed_from on
+      SIM_VALUE, method on RPC_VALUE. No provenance, FAIL.
+    * gain/loss (and optional net/cost) are positive integers
+      (cost may be 0) in the SAME kind, with consistent decimals
+      (wei=18, lamports=9, token_units/raw_uint256 stated) and, when
+      stated, the same asset. A price_feed value is not an amount.
+    * Arithmetic: 0 < gain <= loss (conservation: the attacker
+      cannot gain more than the victim lost). Optional net must
+      satisfy 0 < net <= gain, and net == gain - cost when a cost
+      role is also present.
+    * Duplicates: the runner joins 3 trial stdouts, so an identical
+      pair repeated up to 3 times (every role the same number of
+      times) is one pair seen per trial. A role repeated with any
+      field changed, repeated more than 3 times, or repeated a
+      different number of times than the other roles FAILS.
     """
-    if not execution_log or not execution_log.strip():
+    if not isinstance(execution_log, str) or not execution_log.strip():
         return False, "Execution log is empty; no EVM amounts to validate."
 
-    amounts = []
-    wei_amounts = []
-    gain = None
-    loss = None
+    by_role = {}
+    repeat_counts = {}
     for line in execution_log.splitlines():
-        kind, value, role, error = _parse_typed_value(line)
+        record, error = _parse_typed_value(line)
         if error:
             return False, error
-        if kind is None:
-            continue  # free text: never a validated amount
-        amounts.append(value)
-        if kind == "wei":
-            wei_amounts.append(value)
-            if role == "attacker_gain":
-                gain = value
-            elif role == "vault_loss":
-                loss = value
-    if not amounts:
+        if record is None:
+            continue  # free text / chain grounding: never an amount
+        role = record["role"]
+        if role in by_role:
+            if by_role[role] != record:
+                return False, (
+                    f"Conflicting duplicate {role} values in execution "
+                    f"log: {by_role[role]} vs {record}."
+                )
+            repeat_counts[role] += 1
+            if repeat_counts[role] > _MAX_TRIAL_REPEATS:
+                return False, (
+                    f"Duplicate {role} value repeated "
+                    f"{repeat_counts[role]} times in execution log; at "
+                    f"most {_MAX_TRIAL_REPEATS} identical trial repeats "
+                    "are expected."
+                )
+        else:
+            by_role[role] = record
+            repeat_counts[role] = 1
+
+    if not by_role:
         return False, (
             "Execution log contains no structured RPC/simulation values "
             "to validate; free-text amounts are not evidence."
         )
-
-    # Conservation: attacker gain must equal vault loss when both logged
-    # as typed wei values with those roles.
-    if gain is not None and loss is not None and gain != loss:
+    if len(set(repeat_counts.values())) != 1:
         return False, (
-            f"Conservation failure: attacker gained {gain} wei but "
-            f"vault lost {loss} wei."
+            f"Inconsistent typed-value repeats {repeat_counts}: every "
+            "role must appear once per trial, so all roles repeat the "
+            "same number of times."
+        )
+    missing = [role for role in ("gain", "loss") if role not in by_role]
+    if missing:
+        return False, (
+            "Execution log is missing required role-tagged value(s): "
+            + ", ".join(missing)
+            + " (a gain AND a loss are both required; a single typed "
+            "value proves nothing)."
         )
 
-    return True, f"EVM math validated on {len(amounts)} structured value(s)."
+    # Kind / decimals / asset consistency across every role: comparing
+    # a wei gain against a token_units loss (or 6-decimal against
+    # 18-decimal) is meaningless arithmetic.
+    kinds = {record["kind"] for record in by_role.values()}
+    if len(kinds) != 1:
+        return False, (
+            f"Kind mismatch across typed values: {sorted(kinds)}; gain "
+            "and loss must be in the same unit."
+        )
+    decimals = {record["decimals"] for record in by_role.values()}
+    if len(decimals) != 1:
+        return False, (
+            f"Decimals mismatch across typed values: {sorted(decimals)}; "
+            "gain and loss must use the same decimals."
+        )
+    assets = {record["asset"] for record in by_role.values()
+              if record["asset"] is not None}
+    if len(assets) > 1:
+        return False, (
+            f"Asset mismatch across typed values: {sorted(assets)}; "
+            "gain and loss must be the same asset."
+        )
+
+    gain = by_role["gain"]["value"]
+    loss = by_role["loss"]["value"]
+    kind = by_role["gain"]["kind"]
+    if gain > loss:
+        return False, (
+            f"Conservation failure: attacker gained {gain} {kind} but "
+            f"victim lost only {loss} {kind}."
+        )
+    net = by_role["net"]["value"] if "net" in by_role else None
+    cost = by_role["cost"]["value"] if "cost" in by_role else None
+    if net is not None and net > gain:
+        return False, (
+            f"Net inconsistency: net {net} {kind} exceeds gain "
+            f"{gain} {kind}."
+        )
+    if net is not None and cost is not None and net != gain - cost:
+        return False, (
+            f"Net inconsistency: net {net} {kind} != gain {gain} - "
+            f"cost {cost} {kind}."
+        )
+
+    repeats = next(iter(repeat_counts.values()))
+    return True, (
+        f"EVM math validated: gain {gain} {kind} <= loss {loss} "
+        f"{kind} (role-tagged pair with provenance, seen in "
+        f"{repeats} trial repeat(s))."
+    )
 
 
 def calculate_roi(gas_used: int, gas_price_gwei: Decimal, eth_price_usd: Decimal, estimated_bounty_usd: Decimal, *, finding_level: bool = False) -> dict:

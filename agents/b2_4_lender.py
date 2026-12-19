@@ -3,10 +3,9 @@ agents/b2_4_lender.py
 BBB Fleet 2 'bounty-hunters' - Agent 4: B2 Lender Specialist
 
 Specialty: DeFi Lending & Price Oracle Vulnerability Analysis.
-Generates a standalone Proof-of-Concept Python script that queries real on-chain
-state on the target's named EVM chain via JSON-RPC HTTPS endpoints,
-asserting against reality
-without invented synthetic constants.
+Fix19: this specialist AUTHORS the attempt -- it vets fetched source
+against its lending/oracle checklist and writes a pure-Python
+simulation PoC (no network, no on-chain queries) or honest NO REAL POC.
 """
 
 import os
@@ -38,14 +37,16 @@ try:
     from agents.b2_3_bridge import (extract_specialist_context,
                                     honest_no_target_poc, pick_structural_function,
                                     resolve_evm_chain, honest_not_applicable_poc, no_real_poc_artifact,
-                                    specialist_grounded_poc,
+                                    specialist_grounded_poc, author_specialist_analysis,
+                                    specialist_author_fields,
                                     evm_rpc_poc_block, strip_internal_residue,
                                     rpc_url_for_chain_info)
 except ImportError:
     from b2_3_bridge import (extract_specialist_context,
                              honest_no_target_poc, pick_structural_function,
                              resolve_evm_chain, honest_not_applicable_poc, no_real_poc_artifact,
-                                    specialist_grounded_poc,
+                                    specialist_grounded_poc, author_specialist_analysis,
+                                    specialist_author_fields,
                                     evm_rpc_poc_block, strip_internal_residue,
                                     rpc_url_for_chain_info)
 
@@ -166,15 +167,14 @@ def generate_draft_writeup(
 ---
 
 ## Executive Summary
-This report describes the on-chain checks the PoC will perform on the target lending pool and price oracle infrastructure; nothing here is verified until the PoC exits 0.
-Synthetic estimates and fake figures have been replaced with direct HTTPS JSON-RPC queries against the chain above.
+UNVERIFIED simulation finding: the PoC is a pure-Python simulation that
+reimplements the named function from fetched source with its real
+constants. It makes NO on-chain/RPC queries and observes no live oracle
+state; nothing is verified until Watchdog trials + math/Boss gates pass.
 
 ## Verification Methodology
-The PoC probes the real function named above (from function_inventory/fetched
-source) on the real target address, and observes oracle getters, reserves and
-price feeds via `eth_call`. Read-only observations are never a pass: no health
-factor is computed from assumed thresholds/decimals, and no vulnerability is
-claimed until a PoC demonstrates one.
+The simulation asserts the invariant break on computed values and emits
+role-tagged SIM_VALUE gain/loss lines for the Accountant math gate.
 """
 
 
@@ -197,6 +197,7 @@ async def run(
       - 'timestamp'
     """
     context = context or {}
+    context, _authored = await author_specialist_analysis(context, AGENT_ID)
     ctx = extract_specialist_context(context)
     target, intel, analysis = ctx["target"], ctx["intel"], ctx["analysis"]
     source_files = ctx["source_files"]
@@ -222,6 +223,7 @@ async def run(
             "asset_class": chain_info["asset_class"],
             "not_applicable": True, "outcome_kind": "not_applicable",
             "structural_attempt": False,
+            **specialist_author_fields(context, _authored),
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
     poc_code, no_poc_reason, what_tried = specialist_grounded_poc(
@@ -240,6 +242,7 @@ async def run(
             "asset_class": chain_info["asset_class"],
             "no_real_poc": True, "outcome_kind": "no_real_poc",
             "what_tried": what_tried, "structural_attempt": False,
+            **specialist_author_fields(context, _authored),
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
     draft = generate_draft_writeup(
@@ -267,6 +270,7 @@ async def run(
         "asset_class": chain_info["asset_class"],
         "structural_attempt": False, "grounded": True,
         "what_tried": what_tried,
+        **specialist_author_fields(context, _authored),
         "timestamp": timestamp,
     }
 

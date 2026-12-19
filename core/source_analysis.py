@@ -160,6 +160,55 @@ _ANALYSIS_SCHEMA = """{
 }"""
 
 
+
+# Fix19 (Blade Dec 17/19): specialists 3-7 are PoC AUTHORS. The routed
+# specialist invokes analysis with its own domain profile; the prompt
+# carries its checklist and it must vet/write in-domain or honestly
+# return confidence 0. Generic unstamped analysis is retired in runner.
+SPECIALIST_PROFILES = {
+    3: {"agent_id": 3, "name": "B2 Bridge Specialist", "domain": "cross-chain bridge",
+        "checklist": ["message/relay authentication and replay (nonce, chain-id, source chain binding)",
+                      "lock/mint and burn/unlock accounting conservation across chains",
+                      "validator/relayer signature threshold and signer-set rotation",
+                      "deposit/withdraw finality, reorg and failed-message retry/double-claim",
+                      "token mapping/decimals mismatch between chains"]},
+    4: {"agent_id": 4, "name": "B2 Lender Specialist", "domain": "lending / oracle",
+        "checklist": ["oracle price source, staleness, decimals and manipulation window",
+                      "collateral factor / health factor / liquidation threshold arithmetic",
+                      "borrow/supply/repay/redeem share accounting and rounding direction",
+                      "interest accrual, reserve factor and bad-debt socialization",
+                      "flash-loan / same-block price or balance manipulation"]},
+    5: {"agent_id": 5, "name": "B2 Gas Requester", "domain": "gas / DoS",
+        "checklist": ["unbounded loops over user-growable arrays/mappings",
+                      "batch/claim/distribute paths whose cost scales past block gas limit",
+                      "external calls inside loops and griefing via reverting recipients",
+                      "storage growth / dust entries an attacker can force others to iterate",
+                      "input-size sweep: name the size at which the function bricks"]},
+    6: {"agent_id": 6, "name": "B2 Solana Ghost", "domain": "Solana / Anchor",
+        "checklist": ["missing signer checks and writable-account enforcement",
+                      "PDA seed/bump canonicalization and account substitution",
+                      "owner/program checks on every account read or written",
+                      "CPI target validation and privilege escalation via invoked program",
+                      "lamport/token balance conservation and rent-exemption handling"]},
+    7: {"agent_id": 7, "name": "B2 Minter Specialist", "domain": "EVM token / mint / vault",
+        "checklist": ["mint/burn authorization, caps and supply accounting",
+                      "deposit/withdraw/redeem share-price and rounding (inflation/donation) attacks",
+                      "allowance/approve/transferFrom and permit signature replay",
+                      "reentrancy and callback ordering around balance updates",
+                      "access control on privileged setters and initializer front-running"]},
+}
+
+def specialist_profile(specialist):
+    """Normalize int id / name / dict specialist arg to a profile or None."""
+    if isinstance(specialist, dict):
+        sid = specialist.get("agent_id") or specialist.get("id")
+        if sid in SPECIALIST_PROFILES:
+            return SPECIALIST_PROFILES[sid]
+        return specialist if specialist.get("checklist") else None
+    if isinstance(specialist, int):
+        return SPECIALIST_PROFILES.get(specialist)
+    return None
+
 def _numbered_excerpt(content: str, max_bytes: int) -> str:
     """Truncate to max_bytes on a line boundary, prefixing 1-based lines."""
     text = content[:max_bytes]
@@ -1006,7 +1055,8 @@ def _prior_attempts_section(prior_attempts) -> str:
 
 def _build_prompt(target: dict, bounty: dict, prior_attempts=None,
                   attempt_count: int = 1, repair_of: str = "",
-                  selection: Optional[dict] = None) -> str:
+                  selection: Optional[dict] = None,
+                  specialist=None) -> str:
     """Prompt: rules + inventory + scope-ranked function bodies."""
     source_files = target.get("source_files") or []
     rules = (target.get("program_rules") or "")[:MAX_RULES_CHARS]
@@ -1026,6 +1076,17 @@ def _build_prompt(target: dict, bounty: dict, prior_attempts=None,
         f"{'YES on ' + executable if executable else 'NO — chain unknown or no reachable deployment; never assume a chain'}.",
         f"In-scope contract addresses: {', '.join(in_scope) if in_scope else 'none published'}",
     ]
+    _profile = specialist_profile(specialist)
+    if _profile:
+        parts.append(
+            f"You are {_profile.get('name')} (Agent {_profile.get('agent_id')}), "
+            f"the routed {_profile.get('domain')} specialist and the AUTHOR of "
+            "this attempt. Vet the fetched source against your domain "
+            "checklist, then write the PoC yourself or honestly return "
+            "confidence 0 with empty simulation_poc (NO REAL POC). Do not "
+            "claim a bug outside your domain or one you cannot ground in "
+            "the excerpts.\nDomain checklist:\n"
+            + "\n".join(f"- {c}" for c in _profile.get("checklist") or []))
     if rules:
         parts.append(f"Program rules (excerpt):\n{rules}")
     inventory = [f.get("path", "") for f in source_files if isinstance(f, dict)]
@@ -1115,12 +1176,14 @@ def _build_prompt(target: dict, bounty: dict, prior_attempts=None,
         "print('SIM_VALUE ' + json.dumps({'kind': 'wei', "
         "'value': int(gain), 'computed_from': "
         "'<target_function>(<inputs>)', 'role': 'attacker_gain'}))\n"
-        "value MUST be a non-negative int computed by the script "
+        "value MUST be a positive int computed by the script "
         "(never a pasted literal, never a float/string); kind is "
         "'wei' for EVM, 'lamports' for Solana, 'token_units' / "
-        "'raw_uint256' for other raw integer units. Emit a second "
-        "SIM_VALUE line with role 'vault_loss' when the victim loss "
-        "is computed too; gain and loss must then be equal. "
+        "'raw_uint256' for other raw integer units; for 'token_units'/'raw_uint256' include 'decimals': <int> same on both lines, for 'wei'/'lamports' omit decimals (18/9 implied). You MUST emit "
+        "BOTH role lines: a second SIM_VALUE with role 'vault_loss', "
+        "value int(loss) computed by the script, computed_from naming "
+        "the victim-side computation; gain and loss must be equal and "
+        "both > 0. A single SIM_VALUE, or a zero, FAILS the math gate. "
         "This simulation is the PoC; a "
         "read-only on-chain observation probe is not a PoC and is never "
         "substituted. Keep simulation_poc compact (short script, no "
@@ -1396,6 +1459,15 @@ def _validate_simulation_poc(poc: str, target_function: str = "") -> tuple:
             "free-text wei amounts fail the math gate)"
         ], ""
 
+    # Fix19: math gate requires role-tagged gain AND loss; catch a
+    # single-line sim here so repair retry can fix it.
+    if "attacker_gain" not in poc or not ("vault_loss" in poc or "victim_loss" in poc):
+        return False, [
+            "simulation PoC must emit BOTH SIM_VALUE roles "
+            "'attacker_gain' and 'vault_loss' (equal, >0, computed); "
+            "a single typed value fails the Accountant math gate"
+        ], ""
+
     # The PoC must reimplement the grounded target function (when one
     # is known): define it, or call it.
     if target_function:
@@ -1576,6 +1648,7 @@ async def _analyze_source_once(
     repair_of: str = "",
     meta_out: Optional[list] = None,
     selection: Optional[dict] = None,
+    specialist=None,
 ) -> dict:
     target = target or {}
     bounty = bounty or {}
@@ -1590,7 +1663,8 @@ async def _analyze_source_once(
 
     prompt = _build_prompt(target, bounty, prior_attempts=prior_attempts,
                            attempt_count=attempt_count,
-                           repair_of=repair_of, selection=selection)
+                           repair_of=repair_of, selection=selection,
+                           specialist=specialist)
 
     def _usage_meta(outcome, error=None):
         # Fix18: capture LAST_USAGE attempts/chain_config on EVERY
@@ -1881,6 +1955,7 @@ async def _analyze_source_impl(
     query_llm: Optional[Callable] = None,
     prior_attempts=None,
     attempt_count: int = 1,
+    specialist=None,
 ) -> dict:
     """One analysis, plus ONE repair retry on empty/unparseable.
 
@@ -1902,7 +1977,8 @@ async def _analyze_source_impl(
     result = await _analyze_source_once(
         target, bounty, query_llm=query_llm,
         prior_attempts=prior_attempts, attempt_count=attempt_count,
-        meta_out=meta, selection=selection)
+        meta_out=meta, selection=selection,
+        specialist=specialist)
     notes_text = " ".join(result.get("validation_notes") or [])
     repair_of = ""
     if result.get("llm_error") == "empty response":
@@ -1913,7 +1989,8 @@ async def _analyze_source_impl(
         retry = await _analyze_source_once(
             target, bounty, query_llm=query_llm,
             prior_attempts=prior_attempts, attempt_count=attempt_count,
-            repair_of=repair_of, meta_out=meta, selection=selection)
+            repair_of=repair_of, meta_out=meta, selection=selection,
+        specialist=specialist)
         retry_notes = list(retry.get("validation_notes") or [])
         retry_notes.append(
             f"repair retry after {repair_of} first response: "
@@ -1942,13 +2019,15 @@ async def _analyze_source_impl(
             "define/call the target function, assert on a computed "
             "value, and emit print('SIM_VALUE ' + json.dumps("
             "{'kind': 'wei', 'value': int(gain), 'computed_from': "
-            "'...', 'role': 'attacker_gain'}))."
+            "'...', 'role': 'attacker_gain'}) AND a second SIM_VALUE "
+            "with role 'vault_loss', equal computed value > 0)."
             + (f" Rejected script was:\n{rejected[:2000]}"
                if rejected else " No script was provided."))
         retry = await _analyze_source_once(
             target, bounty, query_llm=query_llm,
             prior_attempts=prior_attempts, attempt_count=attempt_count,
-            repair_of=repair_text, meta_out=meta, selection=selection)
+            repair_of=repair_text, meta_out=meta, selection=selection,
+        specialist=specialist)
         if retry.get("grounded") and retry.get("simulation_poc"):
             retry_notes = list(retry.get("validation_notes") or [])
             retry_notes.append(
@@ -1973,6 +2052,10 @@ async def _analyze_source_impl(
         # whether the runner supplied it or analysis computed it.
         result["preflight"] = selection.get("preflight")
         result["doability"] = selection.get("preflight")
+    _prof = specialist_profile(specialist)
+    result["poc_author_agent_id"] = _prof.get("agent_id") if _prof else None
+    result["poc_author"] = _prof.get("name") if _prof else ""
+    result["specialist_domain"] = _prof.get("domain") if _prof else ""
     result["excerpt_attempt"] = int(attempt_count or 1)
     result["llm_attempts"] = meta
     result["llm_provider_attempts"] = [
@@ -1995,6 +2078,7 @@ async def analyze_source(
     query_llm: Optional[Callable] = None,
     prior_attempts=None,
     attempt_count: int = 1,
+    specialist=None,
 ) -> dict:
     """Analyze the fetched source for one bounty. Never raises.
 
@@ -2014,7 +2098,8 @@ async def analyze_source(
     try:
         result = await _analyze_source_impl(
             target, bounty, query_llm=query_llm,
-            prior_attempts=prior_attempts, attempt_count=attempt_count
+            prior_attempts=prior_attempts, attempt_count=attempt_count,
+            specialist=specialist
         )
     except Exception as e:  # never raise: record and return ungrounded
         result = _not_grounded("source analysis failed unexpectedly")

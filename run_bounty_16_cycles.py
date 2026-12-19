@@ -967,12 +967,7 @@ async def run_practice_cycle(comms: BountyComms) -> None:
             "in_scope_addresses": target.get("in_scope_addresses", []),
         }
         agent_id, specialist_name, specialist_run = select_specialist_agent(bounty, target)
-        # Practice follows the same rule as real bounties: analysis
-        # grounds a real bug + simulation PoC, or the specialist
-        # honestly returns NO REAL POC. No template practice PoC.
-        analysis = await analyze_source(target, bounty, attempt_count=1)
-        target["analysis"] = analysis
-        intel["analysis"] = analysis
+        # Fix19: practice specialist AUTHORS (own checklist), same as real.
         if specialist_run is None:
             findings = "NO REAL POC: no specialist applies to practice target."
             result = await review_and_file_practice_submission(
@@ -984,14 +979,16 @@ async def run_practice_cycle(comms: BountyComms) -> None:
             print(f"[PIPELINE] Practice cycle done: {result.get('status')}")
             return
         specialist_res = await specialist_run(comms, {
+            "author_mode": True, "attempt_count": 1, "prior_attempts": [],
             "bounty_title": bounty.get("bounty_title"),
             "repo_url": target.get("repo_url") or bounty.get("repo_url"),
             "vulnerability_type": bounty.get("vulnerability_type"),
             "bounty": bounty,
             "target": target,
             "intel": intel,
-            "analysis": analysis,
         })
+        target["analysis"] = specialist_res.get("analysis") or {}
+        intel["analysis"] = target["analysis"]
         findings = (
             specialist_res.get("draft")
             or specialist_res.get("poc_code")
@@ -1222,16 +1219,31 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     bounty["assigned_specialist"] = preflight["specialist"]
     print(f"[PIPELINE] {bounty_id}: {preflight['reason']}")
 
-    # Phase 2.5: LLM source analysis on fetched source, excerpt
-    # window rotating per attempt, one repair retry on
-    # empty/unparseable. Grounded + vetted simulation PoC is the
-    # only PoC path; ungrounded is an honest NO REAL POC denial
-    # below (counts as a try — the next try sees a new excerpt
-    # window and the prior denial). Only LLM cap exhaustion is
-    # distinct.
-    analysis = await analyze_source(target, bounty,
-                                    prior_attempts=prior_attempts,
-                                    attempt_count=attempt_count)
+    # Phase 2.5 Fix19 (Blade Dec 17/19): the ROUTED SPECIALIST authors
+    # the attempt. Scanner picked a doable bounty, pre-flight named the
+    # specialist; that specialist now vets fetched source against its
+    # domain checklist and writes the PoC or honest NO REAL POC.
+    # Generic analysis stamped with a specialist name is retired.
+    agent_id, specialist_name, specialist_run = \
+        select_specialist_agent(bounty, target)
+    if specialist_run is None:
+        analysis = {"grounded": False, "confidence": 0.0,
+                    "simulation_poc": "", "llm_error": "",
+                    "validation_notes": ["no specialist applies to this asset class"]}
+        authored_res = {"agent_id": agent_id, "agent_name": "not run",
+                        "routed_specialist": specialist_name,
+                        "analysis": analysis}
+    else:
+        authored_res = await specialist_run(comms, {
+            "author_mode": True, "attempt_count": attempt_count,
+            "prior_attempts": prior_attempts,
+            "bounty_title": bounty.get("bounty_title"),
+            "repo_url": bounty.get("repo_url") or target.get("repo_url"),
+            "vulnerability_type": bounty.get("vulnerability_type"),
+            "bounty": bounty, "target": target, "intel": intel,
+        })
+        analysis = authored_res.get("analysis") or {}
+    bounty["_authored_res"] = authored_res
     source_inventory = _source_inventory(target)
     target["analysis"] = analysis
     target["source_analysis"] = analysis
@@ -1251,7 +1263,7 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             f"{' '.join(analysis.get('validation_notes') or [])}"):
         cap_reason = (f"{LLM_CAP_EXHAUSTED}: LLM rate limit exhausted "
                       f"during source analysis")
-        _agent_id, _spec_name, _ = select_specialist_agent(bounty, target)
+        _agent_id, _spec_name = agent_id, specialist_name
         denied = await _stage_denied(
             comms, bounty, target, cap_reason,
             poc_code=_honest_no_poc_artifact(
@@ -1288,12 +1300,13 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
                 "analysis-chosen in-scope target"
 
     asset_class = str(target.get("asset_class") or "").strip().lower()
-    agent_id, specialist_name, specialist_run = \
-        select_specialist_agent(bounty, target)
     specialist_record = {
         "agent_id": agent_id,
-        "agent_name": f"B2 {specialist_name.title()}" if specialist_name else "not run",
+        "agent_name": authored_res.get("agent_name") or (
+            f"B2 {specialist_name.title()}" if specialist_name else "not run"),
         "routed_specialist": specialist_name,
+        "poc_author_agent_id": authored_res.get("poc_author_agent_id"),
+        "author_mode": True,
         "target_file": analysis.get("target_file", ""),
         "target_function": analysis.get("target_function", ""),
     }
@@ -1386,23 +1399,29 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     }
     accountant_res = await run_b2_accountant(comms, accountant_payload)
 
-    # Phase 3: the grounded simulation PoC is the specialist output.
-    # The routed specialist is recorded; no template specialist runs.
-    specialist_res = {
-        "agent": "B2 Source Analysis",
-        "agent_name": "B2 Source Analysis",
+    # Phase 3 Fix19: specialist output is the authored result itself.
+    specialist_res = dict(authored_res)
+    specialist_res.update({
+        "agent": authored_res.get("agent_name") or f"B2 {specialist_name.title()}",
+        "agent_name": authored_res.get("agent_name") or f"B2 {specialist_name.title()}",
         "agent_id": agent_id,
         "routed_specialist": specialist_name,
-        "poc_code": simulation_poc,
-        "draft": _analysis_draft(analysis, bounty, target),
+        "poc_code": authored_res.get("poc_code") or simulation_poc,
+        "draft": authored_res.get("draft") or _analysis_draft(analysis, bounty, target),
         "target_file": analysis.get("target_file", ""),
         "target_function": analysis.get("target_function", ""),
         "function_selector": analysis.get("function_selector", ""),
         "contract_address": analysis.get("target_address", ""),
         "grounded": True,
-        "what_tried": analysis_tried,
+        "what_tried": authored_res.get("what_tried") or analysis_tried,
         "analysis": analysis,
-    }
+    })
+    # Canonical PoC text: specialist may strip trailing newline; keep
+    # analysis text when identical modulo strip so ledger repeat-hash
+    # comparison matches prior tries.
+    if (specialist_res["poc_code"] or "").strip() == (simulation_poc or "").strip():
+        specialist_res["poc_code"] = simulation_poc
+    simulation_poc = specialist_res["poc_code"]
     bounty["_specialist_res"] = specialist_res
     poc_code = simulation_poc
 
@@ -1430,7 +1449,7 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
                         "does_not_count_toward_attempt_cap": True,
                         "what_tried": analysis_tried,
                         "specialist": _specialist_summary(specialist_res),
-                        "agent_name": "B2 Source Analysis",
+                        "agent_name": specialist_res.get("agent_name", ""),
                         "attempt_started_at": attempt_started_at,
                         "trial_results": [],
                         "source_analysis": analysis,

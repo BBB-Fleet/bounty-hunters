@@ -145,7 +145,7 @@ class RunnerGate(unittest.TestCase):
             "LLM analysis must not run before doable=yes"))
         with mock.patch.object(runner, "resolve_target", return_value=tgt), \
                 mock.patch.object(runner, "_stage_denied", fake_stage), \
-                mock.patch.object(runner, "analyze_source", analyze):
+                mock.patch("core.source_analysis.analyze_source", analyze):
             out = asyncio.run(runner.process_single_bounty(
                 object(), bounty(), 1, attempt_count=1))
         return out, staged, analyze
