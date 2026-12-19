@@ -2046,6 +2046,13 @@ async def run_bounty_loop(comms=None, scanner_fn=None, process_fn=None,
     scanner_fn = scanner_fn or run_b2_scanner
     process_fn = process_fn or process_single_bounty
     sleep_fn = sleep_fn or asyncio.sleep
+    # Fix16 NIM diagnosis: key PRESENCE only (never values), so a
+    # missing/empty NVIDIA_API_KEY secret is visible in run logs.
+    print("[PIPELINE] LLM keys present: "
+          f"nvidia={bool(os.environ.get('NVIDIA_API_KEY'))} "
+          f"groq={bool(os.environ.get('GROQ_API_KEY'))} "
+          f"gemini={bool(os.environ.get('GEMINI_API_KEY'))} "
+          "(chain NIM -> Groq; Gemini skipped)")
     own_comms = comms is None
     if own_comms:
         comms = BountyComms(agent_id=99, agent_name="Fleet2 Pipeline")

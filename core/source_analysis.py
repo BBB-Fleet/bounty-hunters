@@ -155,7 +155,7 @@ _ANALYSIS_SCHEMA = """{
   "function_signature": "canonical signature like price(uint256,uint256), or empty",
   "target_address": "0x address from the in-scope list or the source, or empty",
   "poc_plan": "concrete steps to demonstrate the bug, or empty",
-  "simulation_poc": "pure-Python stdlib-only deterministic script reimplementing the vulnerable function and showing the invariant break, or empty (only when on-chain execution is NOT available)",
+  "simulation_poc": "REQUIRED non-empty whenever confidence >= 0.5 (you claim a bug), whether or not on-chain execution is available; empty ONLY when confidence is 0 / no bug claimed. Pure-Python stdlib-only deterministic script reimplementing the vulnerable function and showing the invariant break",
   "confidence": 0.0
 }"""
 
@@ -820,10 +820,24 @@ def _select_excerpts(target: dict, bounty: dict, prior_attempts=None,
 
     functions.sort(key=lambda fn: (-_fn_score(fn), fn["file"],
                                    fn["line_start"]))
-    if attempt > 1 and len(functions) > 1:
-        offset = ((attempt - 1) * max(1, len(functions) // 5)) \
-            % len(functions)
-        functions = functions[offset:] + functions[:offset]
+    # Fix16: the pre-flight candidate is PINNED first on every
+    # attempt. Rotation (below) previously rotated it out of the
+    # excerpt on attempts 2-3 (ledger IDs 582-583: candidate file
+    # absent, model grounded on code it was never shown).
+    pinned = [fn for fn in functions
+              if fn["file"] == candidate_file
+              and fn["name"] == candidate_fn]
+    rest = [fn for fn in functions if fn not in pinned]
+    if attempt > 1 and len(rest) > 1:
+        offset = ((attempt - 1) * max(1, len(rest) // 5)) % len(rest)
+        rest = rest[offset:] + rest[:offset]
+    if pinned and candidate_fn.lower() in tried:
+        # Already tried: still always excerpted (never dropped),
+        # but fresh bodies lead so the try is not a repeat.
+        pos = min(3, len(rest))
+        functions = rest[:pos] + pinned + rest[pos:]
+    else:
+        functions = pinned + rest
 
     first_fn_line = {}
     for fn in functions:
@@ -833,34 +847,55 @@ def _select_excerpts(target: dict, bounty: dict, prior_attempts=None,
     picked: List[dict] = []
     per_file_bytes: Dict[str, int] = {}
     total = 0
-    for fn in functions:
-        if len(picked) >= MAX_EXCERPT_FUNCTIONS:
-            break
-        if (fn["file"] not in per_file_bytes
+
+    def _try_pick(fn, enforce_caps):
+        nonlocal total
+        if fn in picked:
+            return False
+        if enforce_caps and len(picked) >= MAX_EXCERPT_FUNCTIONS:
+            return False
+        if (enforce_caps and fn["file"] not in per_file_bytes
                 and len(per_file_bytes) >= MAX_EXCERPT_FILES):
-            continue
+            return False
         rendered = _render_function_excerpt(by_path[fn["file"]], fn)
         extra = len(rendered)
+        context = ""
         if fn["file"] not in per_file_bytes:
             context = _file_context_excerpt(
                 by_path[fn["file"]],
                 first_fn_line.get(fn["file"], fn["line_start"]))
-            fn["_context"] = context
             extra += len(context) + len(fn["file"]) + 16
         is_candidate = (fn["file"] == candidate_file
                         and fn["name"] == candidate_fn)
         if total + extra > MAX_EXCERPT_TOTAL_BYTES and picked:
-            continue  # a smaller body later may still fit
-        if (per_file_bytes.get(fn["file"], 0) + extra
+            return False  # a smaller body later may still fit
+        if (enforce_caps
+                and per_file_bytes.get(fn["file"], 0) + extra
                 > MAX_EXCERPT_BYTES_PER_FILE
                 and not is_candidate and fn["file"] in per_file_bytes):
-            continue
+            return False
+        if context:
+            fn["_context"] = context
         fn["_rendered"] = rendered
         fn["_bytes"] = extra
         picked.append(fn)
         per_file_bytes[fn["file"]] = \
             per_file_bytes.get(fn["file"], 0) + extra
         total += extra
+        return True
+
+    for fn in functions:
+        _try_pick(fn, enforce_caps=True)
+    # Fix16: fill the excerpt budget. Caps above spread the first
+    # pass across files, but excerpts were landing at ~15 KiB of
+    # the 56 KiB budget (per-file/count caps stopped picking while
+    # ranked bodies remained). Second pass ignores spread caps and
+    # keeps adding ranked bodies until the total budget is used.
+    if total < MAX_EXCERPT_TOTAL_BYTES:
+        for fn in functions:
+            if total >= MAX_EXCERPT_TOTAL_BYTES:
+                break
+            _try_pick(fn, enforce_caps=False)
 
     if not picked:
         # No bodies discovered anywhere (interface-only fetch,
@@ -1070,8 +1105,23 @@ def _build_prompt(target: dict, bounty: dict, prior_attempts=None,
         "script (stdlib only, no network, no files, no timestamps, no "
         "randomness) that reimplements the target function with the "
         "source's real constants and demonstrates the invariant break "
-        "with integer wei amounts logged (SIM_VALUE typed lines) and "
-        "asserted on computed values. This simulation is the PoC; a "
+        "with integer wei amounts logged and asserted on computed "
+        "values. The math gate reads ONLY structured SIM_VALUE lines "
+        "in exactly this format (free-text amounts are ignored and "
+        "FAIL):\n"
+        "import json\n"
+        "gain = <computed integer, e.g. vault_balance - deposit>\n"
+        "assert gain > 0\n"
+        "print('SIM_VALUE ' + json.dumps({'kind': 'wei', "
+        "'value': int(gain), 'computed_from': "
+        "'<target_function>(<inputs>)', 'role': 'attacker_gain'}))\n"
+        "value MUST be a non-negative int computed by the script "
+        "(never a pasted literal, never a float/string); kind is "
+        "'wei' for EVM, 'lamports' for Solana, 'token_units' / "
+        "'raw_uint256' for other raw integer units. Emit a second "
+        "SIM_VALUE line with role 'vault_loss' when the victim loss "
+        "is computed too; gain and loss must then be equal. "
+        "This simulation is the PoC; a "
         "read-only on-chain observation probe is not a PoC and is never "
         "substituted. Keep simulation_poc compact (short script, no "
         "commentary) so the whole JSON fits the output budget. If no "
@@ -1079,7 +1129,7 @@ def _build_prompt(target: dict, bounty: dict, prior_attempts=None,
     )
     if repair_of:
         parts.append(
-            f"REPAIR: your previous response was {repair_of}. Return ONLY "
+            f"REPAIR: {repair_of}. Return ONLY "
             "one strict JSON object matching the schema above — no "
             "markdown fences, no commentary before or after it.")
     return "\n\n".join(parts)
@@ -1162,7 +1212,11 @@ def _find_function_lines(content: str, function_name: str) -> Optional[tuple]:
     # func receiver, then name(...) — anchored at line start with
     # a type/modifier prefix so call sites do not match.
     pattern = re.compile(
-        r"(?:^|\b)(?:function|def|fun)\s+" + re.escape(function_name) + r"\s*\("
+        # Fix16: Rust `pub fn` / `pub(crate) async fn`, Move
+        # `public entry fun`, Cairo `fn` never matched before, so
+        # every Rust finding died ungrounded at this gate.
+        r"(?:^|\b)(?:function|def|fun|fn)\s+" + re.escape(function_name)
+        + r"\s*(?:<[^>{}]*>)?\s*\("
         r"|^\s*(?:public|private|protected|internal|static|final|"
         r"synchronized|abstract|virtual|override|async|\w[\w<>\[\],.?*&]*)"
         r"(?:\s+\w[\w<>\[\],.?*&]*)*\s+" + re.escape(function_name)
@@ -1314,9 +1368,13 @@ def _validate_simulation_poc(poc: str, target_function: str = "") -> tuple:
             "(an assert on bare literals, or no assert at all, proves nothing)"
         ], ""
 
-    # A print that logs a COMPUTED integer wei value: the printed text
-    # must mention "wei" and reference a computed variable.
-    has_computed_wei_print = False
+    # Fix16: the Accountant math gate reads ONLY SIM_VALUE typed
+    # lines; a free-text "gain X wei" print passes nothing there.
+    # Require the exact shape here so a sim that would die at the
+    # math gate is caught (and repair-retried) at analysis instead:
+    # print('SIM_VALUE ' + json.dumps({'kind': 'wei', 'value':
+    # int(<computed>), ...})) referencing a computed variable.
+    has_sim_value_print = False
     for node in ast.walk(tree):
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) \
                 and node.func.id == "print":
@@ -1324,15 +1382,18 @@ def _validate_simulation_poc(poc: str, target_function: str = "") -> tuple:
                 segment = ast.get_source_segment(poc, node) or ""
             except Exception:
                 segment = ""
-            if "wei" in segment and any(
+            if "SIM_VALUE" in segment and "json.dumps" in segment and any(
                 name in computed_names for name in re.findall(r"[A-Za-z_][A-Za-z0-9_]*", segment)
             ):
-                has_computed_wei_print = True
+                has_sim_value_print = True
                 break
-    if not has_computed_wei_print:
+    if not has_sim_value_print:
         return False, [
-            "simulation PoC logs no computed wei amount "
-            "(a string literal containing 'wei' is not a logged amount)"
+            "simulation PoC emits no SIM_VALUE typed line with a "
+            "computed value (required format: print('SIM_VALUE ' + "
+            "json.dumps({'kind': 'wei', 'value': int(gain), "
+            "'computed_from': '...', 'role': 'attacker_gain'})); "
+            "free-text wei amounts fail the math gate)"
         ], ""
 
     # The PoC must reimplement the grounded target function (when one
@@ -1436,6 +1497,8 @@ def _not_grounded(reason: str, notes: Optional[List[str]] = None) -> dict:
         "impact": "",
         "poc_plan": "",
         "simulation_poc": "",
+        "simulation_poc_rejected": "",
+        "simulation_poc_notes": [],
         "confidence": 0.0,
         "validation_notes": [reason] + (notes or []),
         "llm_error": "",
@@ -1455,6 +1518,53 @@ def _not_grounded(reason: str, notes: Optional[List[str]] = None) -> dict:
         "preflight": None,
         "doability": None,
     }
+
+
+def _normalize_target_file(raw, by_path):
+    """Map the model's target_file to a fetched path (Fix16).
+
+    Models return ./contracts/Vault.sol, contracts\\Vault.sol,
+    /contracts/Vault.sol, or a bare Vault.sol. Exact-string match
+    false-rejected all of those. Normalize separators/prefix, then
+    accept a unique suffix or unique basename match — ambiguous
+    (two Vault.sol) still fails closed, never a guess.
+    """
+    text = str(raw or "").strip().replace("\\", "/")
+    text = re.sub(r"^\./", "", text).lstrip("/")
+    if text in by_path:
+        return text
+    lowered = {path.lower(): path for path in by_path}
+    if text.lower() in lowered:
+        return lowered[text.lower()]
+    suffix = [path for path in by_path
+              if path.lower().endswith("/" + text.lower())]
+    if len(suffix) == 1:
+        return suffix[0]
+    base = text.rsplit("/", 1)[-1].lower()
+    by_base = [path for path in by_path
+               if path.rsplit("/", 1)[-1].lower() == base]
+    if len(by_base) == 1:
+        return by_base[0]
+    return ""
+
+
+def _normalize_function_name(raw):
+    """'withdraw(uint256)' / 'Vault.withdraw' -> 'withdraw'."""
+    text = str(raw or "").strip()
+    text = text.split("(")[0].strip()
+    if "." in text:
+        text = text.rsplit(".", 1)[-1]
+    return text if IDENT_RE.match(text) else ""
+
+
+def _normalize_confidence(raw):
+    try:
+        value = float(str(raw).strip().rstrip("%"))
+    except (TypeError, ValueError):
+        return 0.0
+    if 1 < value <= 100:  # model answered 90 meaning 90%
+        value /= 100.0
+    return max(0.0, min(1.0, value))
 
 
 async def _analyze_source_once(
@@ -1506,8 +1616,31 @@ async def _analyze_source_once(
                 model = str(usage.get("model") or "")
         except Exception:
             pass
+        usage_attempts = []
+        chain_config = {}
+        try:
+            from core import llm_client as _lc2
+            usage2 = getattr(_lc2, "LAST_USAGE", None) or {}
+            if isinstance(usage2, dict):
+                # Fix16: record EVERY provider attempt (NIM failure
+                # reason included) + key-presence config. Before,
+                # only the serving provider survived, so NIM
+                # failing then Groq serving looked like Groq-only.
+                usage_attempts = [
+                    {k: a.get(k) for k in (
+                        "provider", "model", "status", "error", "cap",
+                        "skipped", "empty_content", "max_tokens",
+                        "content_from_reasoning")
+                     if a.get(k) is not None}
+                    for a in (usage2.get("attempts") or [])
+                    if isinstance(a, dict)]
+                chain_config = usage2.get("chain_config") or {}
+        except Exception:
+            pass
         meta_out.append({
             "provider": provider, "model": model,
+            "provider_attempts": usage_attempts,
+            "chain_config": chain_config,
             "repair_of": repair_of,
             "outcome": ("none" if raw is None else
                         "empty" if not (isinstance(raw, str) and raw.strip())
@@ -1544,10 +1677,7 @@ async def _analyze_source_once(
     result["validation_notes"] = notes
 
     # --- confidence gate ---
-    try:
-        confidence = float(parsed.get("confidence", 0) or 0)
-    except (TypeError, ValueError):
-        confidence = 0.0
+    confidence = _normalize_confidence(parsed.get("confidence", 0))
     if confidence < 0.5:
         # Record the model's actual confidence/hypothesis on the
         # denial instead of flattening it to 0.0 with no trace
@@ -1558,7 +1688,7 @@ async def _analyze_source_once(
         result["confidence"] = confidence
         result["hypothesis"] = str(parsed.get("hypothesis") or "").strip()[:2000]
         result["impact"] = str(parsed.get("impact") or "").strip()[:2000]
-        vuln_class = str(parsed.get("vulnerability_class") or "other").strip().lower()
+        vuln_class = re.sub(r"[\s-]+", "_", str(parsed.get("vulnerability_class") or "other").strip().lower())
         result["vulnerability_class"] = (
             vuln_class if vuln_class in VULNERABILITY_CLASSES else "other"
         )
@@ -1566,7 +1696,7 @@ async def _analyze_source_once(
     result["confidence"] = confidence
 
     # --- vulnerability class (descriptive only) ---
-    vuln_class = str(parsed.get("vulnerability_class") or "other").strip().lower()
+    vuln_class = re.sub(r"[\s-]+", "_", str(parsed.get("vulnerability_class") or "other").strip().lower())
     result["vulnerability_class"] = (
         vuln_class if vuln_class in VULNERABILITY_CLASSES else "other"
     )
@@ -1582,19 +1712,22 @@ async def _analyze_source_once(
         for f in source_files
         if isinstance(f, dict)
     }
-    target_file = str(parsed.get("target_file") or "").strip()
-    if target_file not in by_path:
+    target_file = _normalize_target_file(parsed.get("target_file"), by_path)
+    if not target_file:
         return _not_grounded(
-            f"target file not in fetched source: {target_file!r}"
+            f"target file not in fetched source: "
+            f"{str(parsed.get('target_file') or '')!r}"
         )
     result["target_file"] = target_file
     content = by_path[target_file]
     n_lines = max(1, len(content.splitlines()))
 
     # --- target function must occur in that file; repair its lines ---
-    function_name = str(parsed.get("target_function") or "").strip()
-    if not function_name or not IDENT_RE.match(function_name):
-        return _not_grounded(f"invalid target function name: {function_name!r}")
+    function_name = _normalize_function_name(parsed.get("target_function"))
+    if not function_name:
+        return _not_grounded(
+            f"invalid target function name: "
+            f"{str(parsed.get('target_function') or '')!r}")
     found = _find_function_lines(content, function_name)
     if found is None:
         return _not_grounded(
@@ -1720,6 +1853,13 @@ async def _analyze_source_once(
     if ok:
         result["simulation_poc"] = cleaned
         sim_ok = True
+    else:
+        # Fix16: keep the failed sim (bounded) instead of discarding
+        # it — the repair retry and the ledger both need to see
+        # what was actually produced and why it failed.
+        result["simulation_poc_rejected"] = str(
+            parsed.get("simulation_poc") or "")[:4096]
+        result["simulation_poc_notes"] = list(sim_notes)
 
     result["grounded"] = True
     result["validation_notes"] = notes
@@ -1762,9 +1902,9 @@ async def _analyze_source_impl(
     notes_text = " ".join(result.get("validation_notes") or [])
     repair_of = ""
     if result.get("llm_error") == "empty response":
-        repair_of = "empty"
+        repair_of = "your previous response was empty"
     elif "not parseable JSON" in notes_text:
-        repair_of = "not parseable JSON"
+        repair_of = "your previous response was not parseable JSON"
     if repair_of:
         retry = await _analyze_source_once(
             target, bounty, query_llm=query_llm,
@@ -1776,6 +1916,48 @@ async def _analyze_source_impl(
             + ("grounded" if retry.get("grounded") else "still ungrounded"))
         retry["validation_notes"] = retry_notes
         result = retry
+    # Fix16 sim-repair: grounded hypothesis, invalid/missing sim.
+    # All 4 grounded rows in the Dec 18 diagnosis died exactly here
+    # with no retry and the failed sim discarded. One retry feeding
+    # back the exact vetting notes + the rejected script; keep the
+    # grounded original if the retry does worse. Never on cap.
+    if (result.get("grounded") and not result.get("simulation_poc")
+            and not result.get("llm_error")):
+        sim_notes = result.get("simulation_poc_notes") or [
+            n for n in (result.get("validation_notes") or [])
+            if "simulation" in str(n).lower()]
+        rejected = result.get("simulation_poc_rejected") or ""
+        repair_text = (
+            "your previous response grounded a real bug in "
+            f"{result.get('target_file')}:{result.get('target_function')} "
+            f"(confidence {result.get('confidence')}) but its "
+            "simulation_poc failed vetting: "
+            + ("; ".join(str(n) for n in sim_notes) or "missing/invalid")
+            + ". Keep the SAME target_file, target_function and "
+            "hypothesis; rewrite ONLY simulation_poc so it passes: "
+            "define/call the target function, assert on a computed "
+            "value, and emit print('SIM_VALUE ' + json.dumps("
+            "{'kind': 'wei', 'value': int(gain), 'computed_from': "
+            "'...', 'role': 'attacker_gain'}))."
+            + (f" Rejected script was:\n{rejected[:2000]}"
+               if rejected else " No script was provided."))
+        retry = await _analyze_source_once(
+            target, bounty, query_llm=query_llm,
+            prior_attempts=prior_attempts, attempt_count=attempt_count,
+            repair_of=repair_text, meta_out=meta, selection=selection)
+        if retry.get("grounded") and retry.get("simulation_poc"):
+            retry_notes = list(retry.get("validation_notes") or [])
+            retry_notes.append(
+                "sim-repair retry succeeded after vetting failure: "
+                + ("; ".join(str(n) for n in sim_notes) or "invalid sim"))
+            retry["validation_notes"] = retry_notes
+            result = retry
+        else:
+            notes2 = list(result.get("validation_notes") or [])
+            notes2.append(
+                "sim-repair retry did not produce a valid simulation "
+                "PoC; grounded original kept")
+            result["validation_notes"] = notes2
     if selection is not None:
         result["excerpt_files"] = selection.get("files") or []
         result["excerpt_functions"] = selection.get("functions") or []
@@ -1789,6 +1971,12 @@ async def _analyze_source_impl(
         result["doability"] = selection.get("preflight")
     result["excerpt_attempt"] = int(attempt_count or 1)
     result["llm_attempts"] = meta
+    result["llm_provider_attempts"] = [
+        attempt for entry in meta
+        for attempt in (entry.get("provider_attempts") or [])]
+    result["llm_chain_config"] = next(
+        (entry.get("chain_config") for entry in reversed(meta)
+         if entry.get("chain_config")), {})
     for entry in reversed(meta):
         if entry.get("provider") or entry.get("model"):
             result["llm_provider"] = entry.get("provider", "")
@@ -1843,6 +2031,10 @@ async def analyze_source(
         ("llm_provider", ""),
         ("llm_model", ""),
         ("llm_attempts", []),
+        ("llm_provider_attempts", []),
+        ("llm_chain_config", {}),
+        ("simulation_poc_rejected", ""),
+        ("simulation_poc_notes", []),
         ("excerpt_files", []),
         ("excerpt_functions", []),
         ("excerpt_bytes", 0),

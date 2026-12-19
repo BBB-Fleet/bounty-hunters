@@ -131,7 +131,9 @@ def match_specialist(bounty):
 
 _FUNC_RE = re.compile(
     r"function\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(([^)]*)\)([^{;]*)", re.S)
-_RUST_FN_RE = re.compile(r"(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(")
+_RUST_FN_RE = re.compile(
+    r"(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+"
+    r"([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^>{}]*>)?\s*\(")
 _SKIP_PATH = ("test", "mock", "interface", "/interfaces/", "script/",
               ".t.sol", "fixture")
 
@@ -190,8 +192,17 @@ def preflight_doability(bounty, target, match=None):
     candidates = []
     for path, content in pool:
         low = path.lower()
-        if any(s in low for s in _SKIP_PATH) or low.startswith("i") \
-                and "interface" in content[:2000].lower():
+        components = [c for c in re.split(r"[/\\]", low) if c]
+        stem = components[-1].rsplit(".", 1)[0] if components else ""
+        # Fix16: component match, not substring — "test" as a
+        # substring skipped LatestVault.sol / Contest.sol.
+        if (any(c in ("test", "tests", "mock", "mocks", "interface",
+                      "interfaces", "script", "scripts", "fixture",
+                      "fixtures") for c in components)
+                or low.endswith(".t.sol")
+                or stem.endswith(("test", "tests")) and len(stem) > 4
+                or low.startswith("i")
+                and "interface" in content[:2000].lower()):
             continue
         if agent_id == 6:
             for m in _RUST_FN_RE.finditer(content):

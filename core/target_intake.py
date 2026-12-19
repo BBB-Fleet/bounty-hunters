@@ -614,7 +614,84 @@ def scope_repo_candidates(texts, exclude=()) -> List[str]:
     return candidates
 
 
-def _fetch_repo_source_files(repo_url: str, notes: List[str]):
+_FETCH_DEPRIORITIZED = (
+    ({"archive", "archived", "legacy", "deprecated", "old", "backup"}, -80),
+    ({"script", "scripts", "deploy", "deployments", "migrations"}, -70),
+    ({"test", "tests", "spec", "fixtures", "__tests__"}, -70),
+    ({"mock", "mocks", "fake", "stub", "stubs"}, -70),
+    ({"interface", "interfaces"}, -60),
+    ({"node_modules", "vendor", "third_party"}, -70),
+    ({"lib", "libs"}, -25),
+)
+
+
+def _scope_tokens_for_fetch(asset_names=None, scope=None):
+    """Normalized in-scope name tokens for fetch ranking (Fix16)."""
+    tokens = set()
+    entries = list(asset_names or [])
+    for item in scope or []:
+        text = str(item or "")
+        entries.extend(re.findall(r"[\w./-]+\.(?:sol|vy|rs|move)\b", text))
+        entries.extend(re.findall(r"\b[A-Z][a-z]+(?:[A-Z][a-z0-9]+)+\b", text))
+    for entry in entries:
+        base = str(entry or "").replace("\\", "/").rsplit("/", 1)[-1]
+        if "." in base:
+            base = base.rsplit(".", 1)[0]
+        whole = re.sub(r"[^a-z0-9]", "", base.lower())
+        if len(whole) >= 3:
+            tokens.add(whole)
+        tokens.update(t for t in _name_tokens(base) if len(t) >= 4)
+    return tokens
+
+
+def rank_fetch_candidates(paths, asset_names=None, scope=None,
+                          sizes=None):
+    """Scope-ranked fetch order (Fix16, replaces alphabetical).
+
+    In-scope asset-name match dominates; archive/script/test/mock/
+    interface/vendor/old-version trees sink. Alphabetical within a
+    tier meant 30 A*.sol files fetched and the in-scope ZVault.sol
+    never was (e2e audit). Returns [(path, score, reasons)] best
+    first, deterministic tie-break by path.
+    """
+    tokens = _scope_tokens_for_fetch(asset_names, scope)
+    sizes = sizes or {}
+    ranked = []
+    for path in paths or []:
+        components = [c for c in str(path).split("/") if c]
+        low = [c.lower() for c in components]
+        stem = components[-1].rsplit(".", 1)[0] if components else ""
+        stem_norm = re.sub(r"[^a-z0-9]", "", stem.lower())
+        score, reasons = 0, []
+        if stem_norm and stem_norm in tokens:
+            score += 100; reasons.append("in-scope asset name")
+        elif stem_norm and any(len(t) >= 5 and t in stem_norm
+                               for t in tokens):
+            score += 60; reasons.append("in-scope name substring")
+        if any(re.sub(r"[^a-z0-9]", "", c) in tokens for c in low[:-1]):
+            score += 40; reasons.append("in-scope name in path")
+        for names, penalty in _FETCH_DEPRIORITIZED:
+            if any(c in names for c in low):
+                score += penalty; reasons.append(sorted(names)[0] + " tree")
+        if any(re.match(r"^v?\d+(?:\.\d+){1,3}$", c) for c in low[:-1]):
+            score -= 70; reasons.append("old-version tree")
+        if stem.lower().endswith((".t", "test", "tests")) and len(stem) > 4:
+            score -= 70; reasons.append("test file")
+        if re.match(r"^I[A-Z]", stem):
+            score -= 50; reasons.append("interface-style name")
+        if any(c in ("contracts", "src", "programs", "program")
+               for c in low[:-1]):
+            score += 10; reasons.append("source tree")
+        size = sizes.get(path)
+        if isinstance(size, (int, float)) and size > MAX_FILE_BYTES:
+            score -= 10; reasons.append("oversize (truncated at fetch)")
+        ranked.append((path, score, reasons))
+    ranked.sort(key=lambda item: (-item[1], item[0]))
+    return ranked
+
+
+def _fetch_repo_source_files(repo_url: str, notes: List[str],
+                             asset_names=None, scope=None):
     """
     Fetch a bounded set of source files from a public GitHub repo.
     Returns (source_files, head_commit_sha, fetch_info) where
@@ -668,16 +745,6 @@ def _fetch_repo_source_files(repo_url: str, notes: List[str]):
     info["docs_only"] = classified["docs_only"]
     info["policy_docs_repo"] = is_policy_docs_repo(repo_url)
 
-    def _priority(path: str) -> int:
-        low = path.lower()
-        if "/test" in low or low.startswith("test"):
-            return 3
-        if "contracts/" in low or low.startswith("src/"):
-            return 0
-        if low.endswith(SOURCE_EXTENSIONS):
-            return 1
-        return 2
-
     candidates = list(classified["supported_paths"])
     if not candidates:
         top = ", ".join(f"{k}×{v}" for k, v in
@@ -698,8 +765,14 @@ def _fetch_repo_source_files(repo_url: str, notes: List[str]):
                 f"{SOURCE_EXTENSIONS} outside .github/docs")
         notes.append(info["reason"])
         return [], head_sha, info
-    candidates.sort(key=lambda p: (_priority(p), p))
-    candidates = candidates[:MAX_SOURCE_FILES]
+    sizes = {e.get("path"): e.get("size") for e in tree["tree"]
+             if isinstance(e, dict)}
+    ranked = rank_fetch_candidates(candidates, asset_names, scope, sizes)
+    info["fetch_ranking"] = [
+        {"path": path, "score": score, "reasons": reasons}
+        for path, score, reasons in ranked[:MAX_SOURCE_FILES]]
+    candidates = [path for path, _score, _reasons
+                  in ranked[:MAX_SOURCE_FILES]]
 
     source_files = []
     total = 0
@@ -1031,7 +1104,7 @@ def resolve_target(bounty: dict) -> dict:
     # a denied attempt.
     rejected_repos: List[dict] = []
     if repo_url:
-        source_files, repo_commit, fetch_info = _fetch_repo_source_files(repo_url, notes)
+        source_files, repo_commit, fetch_info = _fetch_repo_source_files(repo_url, notes, asset_names, scope_items)
         docs_only = (not source_files
                      and fetch_info.get("status") == "no_supported_source")
         policy_unreadable = (not source_files
@@ -1066,7 +1139,7 @@ def resolve_target(bounty: dict) -> dict:
                         })
                         continue
                 alt_files, alt_commit, alt_info = \
-                    _fetch_repo_source_files(alt_url, notes)
+                    _fetch_repo_source_files(alt_url, notes, asset_names, scope_items)
                 if alt_files:
                     notes.append(
                         f"policy/docs-only repo {repo_url} yielded no "
@@ -1095,7 +1168,7 @@ def resolve_target(bounty: dict) -> dict:
             if mapped != repo_url:
                 owner, repo = _parse_github_repo(mapped)
                 if _github_repo_exists(owner or "", repo or ""):
-                    alt_files, alt_commit, alt_info = _fetch_repo_source_files(mapped, notes)
+                    alt_files, alt_commit, alt_info = _fetch_repo_source_files(mapped, notes, asset_names, scope_items)
                     if alt_files:
                         notes.append(
                             f"resolved repo {repo_url} yielded no source; "
@@ -1274,6 +1347,7 @@ def resolve_target(bounty: dict) -> dict:
         "source_fetch_status": fetch_info.get("status", ""),
         "source_fetch_reason": fetch_info.get("reason", ""),
         "repo_extensions": fetch_info.get("extensions", {}),
+        "source_fetch_ranking": fetch_info.get("fetch_ranking", []),
         # Tree-verification verdict (Grafana gate): source_verified
         # only when supported source was actually fetched;
         # not_picked when the tree proved policy/docs-only and

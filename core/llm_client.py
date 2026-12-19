@@ -39,6 +39,13 @@ last_request_time = 0
 DEFAULT_GROQ_REQUEST_TOKEN_BUDGET = 8000
 DEFAULT_CLOUD_REQUEST_TOKEN_BUDGET = 32000
 MIN_MAX_TOKENS = 512
+# Fix16 (Dec 18): Groq is the fallback brain for analysis JSON that
+# must contain hypothesis + a full simulation_poc script. The old
+# 512-token floor (split-the-excess sizing) starved it: reasoning +
+# JSON + script cannot fit in 512 output tokens, so every Groq-served
+# analysis truncated/emptied. Groq requests now reserve at least
+# this many output tokens and truncate the prompt middle instead.
+GROQ_MIN_MAX_TOKENS = 2048
 
 # Statuses that mean "this provider cannot serve now, try the next".
 # 429/402 are cap-type (rate limit / quota / billing); 401/403/404
@@ -118,7 +125,8 @@ def _truncate_middle(text, max_chars):
     return text[:head] + _TRUNCATION_MARKER + (text[-tail:] if tail else "")
 
 
-def _fit_to_budget(prompt, system_prompt, max_tokens, budget):
+def _fit_to_budget(prompt, system_prompt, max_tokens, budget,
+                   min_max_tokens=None):
     """Size one request to `budget` estimated total tokens.
 
     Returns (prompt, max_tokens, sized_to_fit). When the estimated
@@ -130,14 +138,19 @@ def _fit_to_budget(prompt, system_prompt, max_tokens, budget):
     an oversize request is never sent.
     """
     max_tokens = int(max_tokens)
-    # The 512 floor bounds reductions; a caller that asked for less
-    # than the floor keeps its smaller cap.
-    floor = min(MIN_MAX_TOKENS, max_tokens)
+    # The floor bounds reductions; a caller that asked for less
+    # than the floor keeps its smaller cap. Groq passes a higher
+    # floor (GROQ_MIN_MAX_TOKENS) so fallback analysis JSON+sim
+    # is never squeezed to 512 tokens (Fix16).
+    floor = min(min_max_tokens or MIN_MAX_TOKENS, max_tokens)
     input_tokens = estimate_tokens(system_prompt) + estimate_tokens(prompt)
     if input_tokens + max_tokens <= budget:
         return prompt, max_tokens, False
 
     excess = input_tokens + max_tokens - budget
+    # Reserve the output floor first: when the floor is a large
+    # share of the budget (Groq fallback), the prompt middle gives
+    # way, not the output the PoC JSON needs.
     new_max = max(floor, max_tokens - excess // 2)
     allowed_input = budget - new_max
     if allowed_input < 128:
@@ -224,6 +237,7 @@ def _provider_chain():
             "model_fast": GROQ_MODEL_FAST,
             "model_quality": GROQ_MODEL_QUALITY,
             "budget": _request_token_budget(),
+            "min_max_tokens": GROQ_MIN_MAX_TOKENS,
             "timeout": 60,
         },
     ]
@@ -323,7 +337,8 @@ async def _call_provider(provider, prompt, system_prompt, temperature,
     }
     try:
         sized_prompt, sized_max, sized_to_fit = _fit_to_budget(
-            prompt, system_prompt, max_tokens, provider["budget"])
+            prompt, system_prompt, max_tokens, provider["budget"],
+            min_max_tokens=provider.get("min_max_tokens"))
     except ValueError as e:
         attempt["error"] = str(e)[:200]
         attempt["fit_error"] = True
@@ -358,10 +373,20 @@ async def _call_provider(provider, prompt, system_prompt, temperature,
                         url, headers=headers, json=payload,
                         timeout=provider["timeout"]) as resp:
                     attempt["status"] = resp.status
-                    if resp.status in _FALLTHROUGH_STATUSES or resp.status >= 500:
+                    if resp.status in _FALLTHROUGH_STATUSES or resp.status >= 500 or resp.status == 400:
                         attempt["cap"] = resp.status in _CAP_STATUSES
-                        attempt["error"] = f"HTTP {resp.status}"
-                        if try_index == 0 and resp.status not in (401, 403, 404):
+                        # Record the provider's own error text (bounded):
+                        # a bare "HTTP 404/400" hid WHY NIM never served
+                        # (bad model id vs rejected chat_template_kwargs
+                        # vs missing key) for days (Fix16).
+                        try:
+                            err_text = (await resp.text())[:300]
+                        except Exception:
+                            err_text = ""
+                        attempt["error"] = (
+                            f"HTTP {resp.status}"
+                            + (f": {err_text}" if err_text else ""))
+                        if try_index == 0 and resp.status not in (400, 401, 403, 404):
                             await asyncio.sleep(2.0)
                             continue
                         return None, attempt
@@ -377,6 +402,18 @@ async def _call_provider(provider, prompt, system_prompt, temperature,
                     if not (isinstance(content, str) and content.strip()):
                         reasoning = (message.get("reasoning_content")
                                      or message.get("reasoning") or "")
+                        # Fix16: some NIM/GLM responses put the whole
+                        # answer in reasoning_content with content null
+                        # even with thinking disabled. If it finished
+                        # normally and reasoning carries a JSON object,
+                        # that IS the answer — use it instead of
+                        # discarding it and falling to Groq.
+                        if (isinstance(reasoning, str)
+                                and "{" in reasoning
+                                and choice.get("finish_reason") != "length"):
+                            attempt["error"] = None
+                            attempt["content_from_reasoning"] = True
+                            return reasoning, attempt
                         attempt["error"] = (
                             "empty content on HTTP 200 "
                             f"(finish_reason={choice.get('finish_reason')}, "
@@ -486,6 +523,16 @@ async def query_llm(prompt: str, system_prompt: str = '', temperature: float = 0
     quality = model == GROQ_MODEL_QUALITY
     chain, skipped = _provider_chain()
     attempts = list(skipped)
+    # Fix16 NIM diagnosis: record which provider keys were PRESENT
+    # (booleans only) on every usage record, so a missing/empty
+    # NVIDIA_API_KEY secret in Actions is visible in the ledger
+    # instead of inferred from provider=groq rows.
+    chain_config = {
+        "nvidia_key_present": bool(os.environ.get("NVIDIA_API_KEY")),
+        "groq_key_present": bool(os.environ.get("GROQ_API_KEY")),
+        "gemini_key_present": bool(os.environ.get("GEMINI_API_KEY")),
+        "chain": [p["name"] for p in chain],
+    }
 
     if not chain:
         return await _query_ollama(
@@ -512,6 +559,7 @@ async def query_llm(prompt: str, system_prompt: str = '', temperature: float = 0
                 "max_tokens": attempt.get("max_tokens", max_tokens),
                 "budget": attempt["budget"],
                 "attempts": attempts,
+                "chain_config": chain_config,
             })
             return content
 
@@ -540,6 +588,7 @@ async def query_llm(prompt: str, system_prompt: str = '', temperature: float = 0
         "max_tokens": max_tokens,
         "budget": last_attempt["budget"] if last_attempt else None,
         "attempts": attempts,
+        "chain_config": chain_config,
         "error": ("rate limit exhausted (429) across provider chain: "
                   + error_summary) if cap_hit else error_summary,
     })

@@ -226,7 +226,7 @@ class IntakeGate(unittest.TestCase):
                 "scope": scope, "asset_names": []}
 
     def test_docs_only_no_scope_is_not_picked(self):
-        def fake_fetch(repo_url, notes):
+        def fake_fetch(repo_url, notes, *args, **kwargs):
             notes.append("docs only")
             return [], "abc123", {
                 "status": "no_supported_source",
@@ -246,7 +246,7 @@ class IntakeGate(unittest.TestCase):
                          "https://github.com/grafana/bugbounty")
 
     def test_docs_only_resolves_scope_code_repo(self):
-        def fake_fetch(repo_url, notes):
+        def fake_fetch(repo_url, notes, *args, **kwargs):
             if repo_url.endswith("/bugbounty"):
                 return [], "abc123", {
                     "status": "no_supported_source",
