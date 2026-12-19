@@ -48,7 +48,7 @@ import json
 import re
 from typing import Callable, Dict, List, Optional
 
-from core.bounty_shared_config import GROQ_MODEL_FAST
+from core.bounty_shared_config import GROQ_MODEL_QUALITY
 
 # Excerpt bounds (Dec 17, 2026, diagnosis rec 2): whole function
 # bodies from scope-ranked files, ~56 KiB total. The serving model
@@ -1591,61 +1591,65 @@ async def _analyze_source_once(
     prompt = _build_prompt(target, bounty, prior_attempts=prior_attempts,
                            attempt_count=attempt_count,
                            repair_of=repair_of, selection=selection)
-    try:
-        raw = await query_llm(
-            prompt,
-            system_prompt=SYSTEM_PROMPT,
-            temperature=ANALYSIS_TEMPERATURE,
-            max_tokens=ANALYSIS_MAX_TOKENS,
-            model=GROQ_MODEL_FAST,
-        )
-    except Exception as e:  # LLM unavailable / transport error: fail closed.
-        if meta_out is not None:
-            meta_out.append({"outcome": "exception", "error": str(e)[:200],
-                             "repair_of": repair_of})
-        result = _not_grounded("LLM call failed")
-        result["llm_error"] = str(e)[:200]
-        return result
-    if meta_out is not None:
+
+    def _usage_meta(outcome, error=None):
+        # Fix18: capture LAST_USAGE attempts/chain_config on EVERY
+        # path. Before, the exception branch dropped them, so rows
+        # where the whole chain failed recorded attempts=[] and
+        # chain_config={} — exactly the rows needing diagnosis.
         provider = model = ""
+        usage_attempts = []
+        chain_config = {}
         try:
             from core import llm_client as _llm_client
             usage = getattr(_llm_client, "LAST_USAGE", None) or {}
             if isinstance(usage, dict):
                 provider = str(usage.get("provider") or "")
                 model = str(usage.get("model") or "")
-        except Exception:
-            pass
-        usage_attempts = []
-        chain_config = {}
-        try:
-            from core import llm_client as _lc2
-            usage2 = getattr(_lc2, "LAST_USAGE", None) or {}
-            if isinstance(usage2, dict):
-                # Fix16: record EVERY provider attempt (NIM failure
-                # reason included) + key-presence config. Before,
-                # only the serving provider survived, so NIM
-                # failing then Groq serving looked like Groq-only.
                 usage_attempts = [
                     {k: a.get(k) for k in (
                         "provider", "model", "status", "error", "cap",
                         "skipped", "empty_content", "max_tokens",
-                        "content_from_reasoning")
+                        "content_from_reasoning", "error_type",
+                        "elapsed_ms", "timeout")
                      if a.get(k) is not None}
-                    for a in (usage2.get("attempts") or [])
+                    for a in (usage.get("attempts") or [])
                     if isinstance(a, dict)]
-                chain_config = usage2.get("chain_config") or {}
+                chain_config = usage.get("chain_config") or {}
         except Exception:
             pass
-        meta_out.append({
+        meta = {
             "provider": provider, "model": model,
             "provider_attempts": usage_attempts,
             "chain_config": chain_config,
             "repair_of": repair_of,
-            "outcome": ("none" if raw is None else
-                        "empty" if not (isinstance(raw, str) and raw.strip())
-                        else "response"),
-        })
+            "outcome": outcome,
+        }
+        if error is not None:
+            meta["error"] = error
+        return meta
+
+    try:
+        raw = await query_llm(
+            prompt,
+            system_prompt=SYSTEM_PROMPT,
+            temperature=ANALYSIS_TEMPERATURE,
+            max_tokens=ANALYSIS_MAX_TOKENS,
+            # Fix18: quality tier (Groq fallback = gpt-oss-120b,
+            # not the 20b fast tier; NIM maps both tiers to GLM).
+            model=GROQ_MODEL_QUALITY,
+        )
+    except Exception as e:  # LLM unavailable / transport error: fail closed.
+        if meta_out is not None:
+            meta_out.append(_usage_meta("exception", error=str(e)[:200]))
+        result = _not_grounded("LLM call failed")
+        result["llm_error"] = str(e)[:200]
+        return result
+    if meta_out is not None:
+        meta_out.append(_usage_meta(
+            "none" if raw is None else
+            "empty" if not (isinstance(raw, str) and raw.strip())
+            else "response"))
     if raw is None:
         # query_llm returns None when the provider chain is cap-
         # exhausted: fail closed, never retry into the cap.

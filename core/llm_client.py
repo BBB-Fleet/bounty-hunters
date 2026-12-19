@@ -9,6 +9,7 @@ from core.bounty_shared_config import (
     GEMINI_MODEL_QUALITY,
     GROQ_BASE_URL,
     GROQ_MODEL_FAST,
+    GROQ_MODEL_OVERFLOW,
     GROQ_MODEL_QUALITY,
     NVIDIA_BASE_URL,
     NVIDIA_MODEL_FAST,
@@ -36,7 +37,11 @@ last_request_time = 0
 # exhausted on cap-type failures does query_llm return None, which
 # the runner surfaces as LLM_CAP_EXHAUSTED with an honest NO-POC
 # artifact — fail closed, no evasion, no fabricated PoC.
-DEFAULT_GROQ_REQUEST_TOKEN_BUDGET = 8000
+# Fix18: 8000 equalled the whole 8K TPM free cap with zero
+# margin and the ~4-chars/token estimator undercounts code/JSON
+# (Dec 19 413: single request counted 8,107). 7000 leaves margin
+# and stretches the 200K TPD bucket further per call.
+DEFAULT_GROQ_REQUEST_TOKEN_BUDGET = 7000
 DEFAULT_CLOUD_REQUEST_TOKEN_BUDGET = 32000
 MIN_MAX_TOKENS = 512
 # Fix16 (Dec 18): Groq is the fallback brain for analysis JSON that
@@ -214,7 +219,14 @@ def _provider_chain():
             "budget": _budget_from_env(
                 "NVIDIA_REQUEST_TOKEN_BUDGET",
                 DEFAULT_CLOUD_REQUEST_TOKEN_BUDGET),
-            "timeout": 120,
+            # Fix18 root cause: 120s total timeout on a non-streaming
+            # ~57KB-excerpt + 6000-max-token request. Neon rows
+            # 614-643: 25/27 NIM attempts timed out (blank error =
+            # str(TimeoutError)), 1 served at ~95s, zero 4xx. GLM on
+            # free NIM usually needs >120s for this payload; one
+            # 360s try beats two 120s timeouts (242s burned, then
+            # Groq quota). Env-tunable.
+            "timeout": _budget_from_env("NVIDIA_TIMEOUT_SECONDS", 360),
         },
         {
             "name": "gemini",
@@ -234,8 +246,27 @@ def _provider_chain():
             "base_url": os.environ.get("GROQ_BASE_URL", GROQ_BASE_URL),
             "key": os.environ.get("GROQ_API_KEY"),
             "key_env": "GROQ_API_KEY",
-            "model_fast": GROQ_MODEL_FAST,
-            "model_quality": GROQ_MODEL_QUALITY,
+            "model_fast": os.environ.get("GROQ_MODEL_FAST", GROQ_MODEL_FAST),
+            "model_quality": os.environ.get(
+                "GROQ_MODEL_QUALITY", GROQ_MODEL_QUALITY),
+            "budget": _request_token_budget(),
+            "min_max_tokens": GROQ_MIN_MAX_TOKENS,
+            "timeout": 60,
+        },
+        {
+            # Fix18 overflow bucket: qwen3.8-27b has its own
+            # per-model 8K TPM / 200K TPD free bucket on the same
+            # Groq key. Tried only after gpt-oss-120b cannot serve
+            # (e.g. its daily bucket is spent). The 15K/500K
+            # llama-prompt-guard models are classifiers, not chat.
+            "name": "groq-qwen",
+            "base_url": os.environ.get("GROQ_BASE_URL", GROQ_BASE_URL),
+            "key": os.environ.get("GROQ_API_KEY"),
+            "key_env": "GROQ_API_KEY",
+            "model_fast": os.environ.get(
+                "GROQ_MODEL_OVERFLOW", GROQ_MODEL_OVERFLOW),
+            "model_quality": os.environ.get(
+                "GROQ_MODEL_OVERFLOW", GROQ_MODEL_OVERFLOW),
             "budget": _request_token_budget(),
             "min_max_tokens": GROQ_MIN_MAX_TOKENS,
             "timeout": 60,
@@ -298,7 +329,7 @@ def _build_payload(provider, model, prompt, system_prompt, temperature,
             "enable_thinking": thinking,
             "clear_thinking": True,
         }
-    elif provider["name"] == "groq":
+    elif provider["name"] in ("groq", "groq-qwen"):
         payload["reasoning_effort"] = os.environ.get(
             "GROQ_REASONING_EFFORT", "low")
     return payload
@@ -366,6 +397,8 @@ async def _call_provider(provider, prompt, system_prompt, temperature,
     # the provider budget, before the chain falls through; the empty
     # outcome is recorded by name, never as a bare "200".
     for try_index in range(2):
+        attempt["status"] = None  # no stale 200 surviving a retry
+        _try_started = time.monotonic()
         try:
             await _pace()
             async with aiohttp.ClientSession() as session:
@@ -386,6 +419,8 @@ async def _call_provider(provider, prompt, system_prompt, temperature,
                         attempt["error"] = (
                             f"HTTP {resp.status}"
                             + (f": {err_text}" if err_text else ""))
+                        attempt["elapsed_ms"] = int(
+                            (time.monotonic() - _try_started) * 1000)
                         if try_index == 0 and resp.status not in (400, 401, 403, 404):
                             await asyncio.sleep(2.0)
                             continue
@@ -436,9 +471,22 @@ async def _call_provider(provider, prompt, system_prompt, temperature,
                             continue
                         return None, attempt
                     attempt["error"] = None
+                    attempt["elapsed_ms"] = int(
+                        (time.monotonic() - _try_started) * 1000)
                     return content, attempt
         except Exception as e:
-            attempt["error"] = str(e)[:200]
+            # Fix18: str(asyncio.TimeoutError()) is "" — that blank
+            # hid the NIM timeout root cause for days. Always record
+            # the exception class + elapsed time. A timeout is NOT
+            # retried: the old loop burned a second full timeout
+            # (2x120s) before falling through to Groq.
+            attempt["error_type"] = type(e).__name__
+            attempt["elapsed_ms"] = int(
+                (time.monotonic() - _try_started) * 1000)
+            attempt["error"] = f"{type(e).__name__}: {e}"[:200]
+            if isinstance(e, (asyncio.TimeoutError, TimeoutError)):
+                attempt["timeout"] = True
+                return None, attempt
             if try_index == 0:
                 await asyncio.sleep(2.0)
                 continue
@@ -572,7 +620,7 @@ async def query_llm(prompt: str, system_prompt: str = '', temperature: float = 0
     cap_hit = any(a.get("cap") for a in tried)
     fit_only = tried and all(a.get("fit_error") for a in tried)
     error_summary = "; ".join(
-        f"{a['provider']}: {a.get('error') or a.get('status')}"
+        f"{a['provider']}: {a.get('error') or 'status=' + str(a.get('status'))}"
         for a in tried) or "no provider available"
     _record_usage({
         "model": last_attempt["model"] if last_attempt else None,

@@ -32,7 +32,8 @@ class ProviderChainTest(unittest.TestCase):
         chain, skipped = self._chain({
             "NVIDIA_API_KEY": "x", "GEMINI_API_KEY": "x",
             "GROQ_API_KEY": "x"})
-        self.assertEqual([p["name"] for p in chain], ["nvidia", "groq"])
+        self.assertEqual([p["name"] for p in chain],
+                         ["nvidia", "groq", "groq-qwen"])  # Fix18 overflow
         self.assertTrue(any(s["provider"] == "gemini" for s in skipped))
 
     def test_gemini_only_when_explicitly_enabled(self):
@@ -40,11 +41,11 @@ class ProviderChainTest(unittest.TestCase):
             "NVIDIA_API_KEY": "x", "GEMINI_API_KEY": "x",
             "GROQ_API_KEY": "x", "FLEET_LLM_ENABLE_GEMINI": "1"})
         self.assertEqual([p["name"] for p in chain],
-                         ["nvidia", "gemini", "groq"])
+                         ["nvidia", "gemini", "groq", "groq-qwen"])
 
     def test_missing_nim_key_falls_to_groq_and_says_why(self):
         chain, skipped = self._chain({"GROQ_API_KEY": "x"})
-        self.assertEqual([p["name"] for p in chain], ["groq"])
+        self.assertEqual([p["name"] for p in chain], ["groq", "groq-qwen"])
         self.assertTrue(any(
             s["provider"] == "nvidia" and "not set" in s["skipped"]
             for s in skipped))

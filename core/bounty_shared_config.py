@@ -102,8 +102,19 @@ OLLAMA_MODEL: str = os.environ.get("OLLAMA_MODEL", "llama3")
 # Both carry developer-plan rate limits (250K TPM / 1K RPM) and per-token
 # pricing ($0.17/$0.36 and $0.33/$0.71 per 1M input/output). Do not
 # reintroduce a retired llama* ID without re-checking the deprecation page.
-GROQ_MODEL_FAST: str = "openai/gpt-oss-20b"
-GROQ_MODEL_QUALITY: str = "openai/gpt-oss-120b"
+# Fix18 (Dec 19, 2026, Blade): Groq fallback runs the 120b on BOTH
+# tiers — the 20b fast tier was the weak brain burning the same
+# 8K TPM / 200K TPD free cap. The 15K/500K llama-prompt-guard-2
+# models are prompt-injection CLASSIFIERS (512-token context, score
+# output), not chat models, so they cannot do source analysis.
+# Overflow bucket: qwen3.8-27b, a real chat/reasoning model with
+# its own per-model 8K/200K free bucket, tried after gpt-oss-120b.
+GROQ_MODEL_FAST: str = os.environ.get(
+    "GROQ_MODEL_FAST", "openai/gpt-oss-120b")
+GROQ_MODEL_QUALITY: str = os.environ.get(
+    "GROQ_MODEL_QUALITY", "openai/gpt-oss-120b")
+GROQ_MODEL_OVERFLOW: str = os.environ.get(
+    "GROQ_MODEL_OVERFLOW", "qwen/qwen3.8-27b")
 
 # === LLM provider chain (Dec 15, 2026) ===
 # Groq free (200K tokens/day) cannot feed one 16-bounty run
