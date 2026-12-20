@@ -297,20 +297,50 @@ def _provider_chain():
     return chain, skipped
 
 
+# Reasoning-effort ladders, lowest first. Fix23 (Dec 20, 2026):
+# GLM on NIM always thinks at max effort unless told otherwise —
+# `enable_thinking` is NOT a supported chat_template_kwarg for this
+# template (sending it changed nothing; NIM still burned the whole
+# budget thinking, then timed out / 504'd / returned empty 200s).
+# The supported knob is chat_template_kwargs.reasoning_effort.
+# Groq gpt-oss accepts low/medium/high only (no minimal).
+_EFFORT_LADDERS = {
+    "nvidia": ("minimal", "low", "medium", "high"),
+    "groq": ("low", "medium", "high"),
+    "groq-qwen": ("low", "medium", "high"),
+}
+
+
+def _default_effort(provider_name):
+    env = ("NVIDIA_REASONING_EFFORT" if provider_name == "nvidia"
+           else "GROQ_REASONING_EFFORT")
+    effort = (os.environ.get(env) or "low").strip().lower()
+    ladder = _EFFORT_LADDERS.get(provider_name, ("low",))
+    return effort if effort in ladder else "low"
+
+
+def _lower_effort(provider_name, effort):
+    """One step down the provider's effort ladder (floor = lowest)."""
+    ladder = _EFFORT_LADDERS.get(provider_name, ("low",))
+    if effort in ladder:
+        return ladder[max(0, ladder.index(effort) - 1)]
+    return ladder[0]
+
+
 def _build_payload(provider, model, prompt, system_prompt, temperature,
-                   max_tokens):
+                   max_tokens, reasoning_effort=None):
     """Provider-shaped chat payload.
 
-    Dec 17, 2026 diagnosis (Neon ledger 574): NIM GLM was NOT
-    missing its key — rows record `nvidia: 200` in the chain-failure
-    summary, i.e. HTTP 200 with empty/null `content`, after which
-    the chain silently fell through to Groq gpt-oss-20b (which then
-    returned empty or 413). GLM on NIM is a reasoning model: without
-    chat_template_kwargs it spends the whole max_tokens budget on
-    reasoning_content and returns no answer. Thinking OFF is the
-    fix for strict-JSON analysis; NVIDIA_ENABLE_THINKING=1 restores
-    it. Groq gpt-oss is likewise a reasoning model — reasoning_effort
-    low keeps the fallback from returning empty content too.
+    Dec 17, 2026 diagnosis (Neon ledger 574): NIM GLM answered
+    HTTP 200 with empty/null `content` — a reasoning model spending
+    the whole max_tokens budget on reasoning_content. Fix23 root
+    cause: `enable_thinking: false` is unsupported by the GLM NIM
+    chat template, so GLM kept thinking at max effort. The fix is
+    chat_template_kwargs {"reasoning_effort": "low",
+    "clear_thinking": true} and NO enable_thinking key at all
+    (NVIDIA_REASONING_EFFORT overrides the level; the old
+    NVIDIA_ENABLE_THINKING env is dead and ignored). Groq gpt-oss
+    is likewise a reasoning model — top-level reasoning_effort low.
     """
     payload = {
         "model": model,
@@ -322,16 +352,13 @@ def _build_payload(provider, model, prompt, system_prompt, temperature,
         "max_tokens": max_tokens,
     }
     if provider["name"] == "nvidia":
-        thinking = os.environ.get(
-            "NVIDIA_ENABLE_THINKING", "").strip().lower() in (
-                "1", "true", "yes")
         payload["chat_template_kwargs"] = {
-            "enable_thinking": thinking,
+            "reasoning_effort": reasoning_effort or _default_effort("nvidia"),
             "clear_thinking": True,
         }
     elif provider["name"] in ("groq", "groq-qwen"):
-        payload["reasoning_effort"] = os.environ.get(
-            "GROQ_REASONING_EFFORT", "low")
+        payload["reasoning_effort"] = (
+            reasoning_effort or _default_effort(provider["name"]))
     return payload
 
 
@@ -384,18 +411,25 @@ async def _call_provider(provider, prompt, system_prompt, temperature,
         "Authorization": f"Bearer {provider['key']}",
         "Content-Type": "application/json",
     }
+    effort = _default_effort(provider["name"]) \
+        if provider["name"] in _EFFORT_LADDERS else None
     payload = _build_payload(provider, model, sized_prompt, system_prompt,
-                             temperature, sized_max)
+                             temperature, sized_max,
+                             reasoning_effort=effort)
+    attempt["reasoning_effort"] = effort
     attempt["request_bytes"] = len(json.dumps(payload).encode("utf-8"))
 
-    # Two tries per provider: a 429/5xx/timeout gets one short
-    # backoff, then the chain moves on — sleeping a full minute per
-    # provider (old Groq-only behavior) would stall every attempt
-    # when a daily cap is simply gone. An HTTP 200 with EMPTY content
-    # (reasoning model spent its budget thinking — the Dec 17 NIM
-    # failure) also gets one retry, with max_tokens doubled within
-    # the provider budget, before the chain falls through; the empty
-    # outcome is recorded by name, never as a bare "200".
+    # Two tries per provider: a 429/5xx gets one short backoff,
+    # then the chain moves on — sleeping a full minute per provider
+    # (old Groq-only behavior) would stall every attempt when a
+    # daily cap is simply gone. Exceptions: a client timeout is
+    # never retried (Fix18), and neither is a 504 (Fix23) — a NIM
+    # 504 means GLM already thought for minutes server-side;
+    # retrying just burns another full slow wait before Groq. An
+    # HTTP 200 with EMPTY content (reasoning model spent its budget
+    # thinking) gets one retry at LOWER reasoning effort with the
+    # SAME max_tokens (Fix23: doubling tokens fed the thinking,
+    # it did not produce an answer), recorded by name, never "200".
     for try_index in range(2):
         attempt["status"] = None  # no stale 200 surviving a retry
         _try_started = time.monotonic()
@@ -421,7 +455,8 @@ async def _call_provider(provider, prompt, system_prompt, temperature,
                             + (f": {err_text}" if err_text else ""))
                         attempt["elapsed_ms"] = int(
                             (time.monotonic() - _try_started) * 1000)
-                        if try_index == 0 and resp.status not in (400, 401, 403, 404):
+                        if try_index == 0 and resp.status not in (
+                                400, 401, 403, 404, 504):
                             await asyncio.sleep(2.0)
                             continue
                         return None, attempt
@@ -448,6 +483,8 @@ async def _call_provider(provider, prompt, system_prompt, temperature,
                                 and choice.get("finish_reason") != "length"):
                             attempt["error"] = None
                             attempt["content_from_reasoning"] = True
+                            attempt["elapsed_ms"] = int(
+                                (time.monotonic() - _try_started) * 1000)
                             return reasoning, attempt
                         attempt["error"] = (
                             "empty content on HTTP 200 "
@@ -456,17 +493,20 @@ async def _call_provider(provider, prompt, system_prompt, temperature,
                             f"max_tokens={payload['max_tokens']})")
                         attempt["empty_content"] = True
                         if try_index == 0:
-                            room = provider["budget"] - attempt[
-                                "estimated_input_tokens"]
-                            doubled = min(payload["max_tokens"] * 2,
-                                          max(room, payload["max_tokens"]))
-                            if doubled > payload["max_tokens"]:
-                                payload = _build_payload(
-                                    provider, model, sized_prompt,
-                                    system_prompt, temperature, doubled)
-                                attempt["max_tokens"] = doubled
-                                attempt["request_bytes"] = len(
-                                    json.dumps(payload).encode("utf-8"))
+                            # Fix23: lower the thinking effort, keep
+                            # max_tokens exactly as sized. Doubling
+                            # the cap (old behavior) gave max-effort
+                            # GLM twice as much room to think and
+                            # still return nothing, slower.
+                            effort = _lower_effort(provider["name"], effort)
+                            attempt["empty_retry_reasoning_effort"] = effort
+                            attempt["reasoning_effort"] = effort
+                            payload = _build_payload(
+                                provider, model, sized_prompt,
+                                system_prompt, temperature, sized_max,
+                                reasoning_effort=effort)
+                            attempt["request_bytes"] = len(
+                                json.dumps(payload).encode("utf-8"))
                             await asyncio.sleep(2.0)
                             continue
                         return None, attempt
@@ -510,6 +550,8 @@ async def _query_ollama(prompt, system_prompt, temperature, max_tokens,
     usage_record = {
         "model": OLLAMA_MODEL,
         "provider": "ollama",
+        "served_by": "ollama",
+        "serving_model": OLLAMA_MODEL,
         "prompt_tokens": None,
         "completion_tokens": None,
         "total_tokens": None,
@@ -596,7 +638,12 @@ async def query_llm(prompt: str, system_prompt: str = '', temperature: float = 0
         if content is not None:
             _record_usage({
                 "model": attempt["model"],
+                # Fix23 provider label: the provider that SERVED
+                # this call, never the chain head. (Rows labelled
+                # nvidia while Groq served hid NIM's failure.)
                 "provider": attempt["provider"],
+                "served_by": attempt["provider"],
+                "serving_model": attempt["model"],
                 "prompt_tokens": attempt["prompt_tokens"],
                 "completion_tokens": attempt["completion_tokens"],
                 "total_tokens": attempt["total_tokens"],
@@ -623,8 +670,17 @@ async def query_llm(prompt: str, system_prompt: str = '', temperature: float = 0
         f"{a['provider']}: {a.get('error') or 'status=' + str(a.get('status'))}"
         for a in tried) or "no provider available"
     _record_usage({
-        "model": last_attempt["model"] if last_attempt else None,
-        "provider": last_attempt["provider"] if last_attempt else None,
+        # Fix23: nobody served — provider/model are None, not the
+        # last provider tried. Labelling a failed chain with a
+        # provider name reads as "that provider answered".
+        "model": None,
+        "provider": None,
+        "served_by": None,
+        "serving_model": None,
+        "last_provider_attempted": (
+            last_attempt["provider"] if last_attempt else None),
+        "last_model_attempted": (
+            last_attempt["model"] if last_attempt else None),
         "prompt_tokens": None,
         "completion_tokens": None,
         "total_tokens": None,

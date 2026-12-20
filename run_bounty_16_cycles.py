@@ -472,6 +472,9 @@ def _specialist_summary(specialist) -> dict:
         return {}
     summary = {}
     for key in ("agent_id", "agent", "agent_name", "routed_specialist",
+                # Fix23: author identity was stripped here, so Neon
+                # rows lost who actually wrote the PoC.
+                "poc_author_agent_id", "poc_author",
                 "target_file", "target_function", "function_selector",
                 "contract_address", "chain", "chain_id", "asset_class",
                 "error", "not_applicable", "no_real_poc", "outcome_kind",
@@ -481,6 +484,90 @@ def _specialist_summary(specialist) -> dict:
     if "agent_name" not in summary and summary.get("agent"):
         summary["agent_name"] = summary["agent"]
     return summary
+
+
+def _fleet1_payload_fields(analysis=None, specialist_summary=None,
+                           verdict="", verdict_reason="",
+                           trial_results=None, scope_check=None,
+                           simulation_poc=None) -> dict:
+    """Top-level Neon payload fields Fleet 1 reads (Fix23 audit).
+
+    Audit vs the Fleet 1 renderer (fleet1_review_bridge
+    extract_fleet2_info / denial builder): it reads flat payload
+    keys (agent_name, agent_id, attempt_count, trial_results,
+    poc_code, program_url, repo_url, target_address,
+    target_function, chain, program_max_payout_usd,
+    finding_severity, hashes, submitted_at/denied_at) and the
+    denial_reason — everything else was buried in nested
+    analysis/closer dicts or absent: provider attempts, fidelity
+    gate result, PoC author, scope basis, verdict reason,
+    simulation_poc. Those now travel flat on BOTH denied and
+    pending rows, with honest not_run/empty values (never
+    invented) when a gate never ran. Nothing here submits
+    anywhere; Fleet 1 / Blade review only.
+    """
+    analysis = analysis if isinstance(analysis, dict) else {}
+    spec = specialist_summary if isinstance(specialist_summary, dict) else {}
+    trials = list(trial_results) if trial_results else []
+    fidelity = analysis.get("simulation_fidelity")
+    if not isinstance(fidelity, dict) or "passed" not in fidelity:
+        fidelity = {
+            "passed": None, "status": "not_run",
+            "notes": ["fidelity gate did not run for this attempt"],
+        }
+    if isinstance(scope_check, dict) and scope_check:
+        scope = {
+            "guideline_check": scope_check.get("guideline_check")
+                               or scope_check.get("status") or "",
+            "scope_basis": scope_check.get("scope_basis") or "",
+            "in_scope": scope_check.get("in_scope"),
+            "reason": scope_check.get("reason") or "",
+        }
+    else:
+        scope = {
+            "guideline_check": "not_run",
+            "scope_basis": "",
+            "in_scope": None,
+            "reason": ("Closer scope check did not run for this "
+                       "attempt (denied before Phase 8); scope is "
+                       "unproven, not assumed"),
+        }
+    author_id = analysis.get("poc_author_agent_id")
+    if author_id is None:
+        author_id = spec.get("poc_author_agent_id")
+    author_name = (analysis.get("poc_author") or spec.get("poc_author")
+                   or spec.get("agent_name") or "")
+    return {
+        "llm_provider": analysis.get("llm_provider") or "",
+        "llm_model": analysis.get("llm_model") or "",
+        "llm_provider_attempts":
+            list(analysis.get("llm_provider_attempts") or []),
+        "llm_chain_config": dict(analysis.get("llm_chain_config") or {}),
+        "simulation_fidelity": fidelity,
+        "fidelity_gate_result": fidelity,
+        "poc_author_agent_id": author_id,
+        "poc_author": author_name,
+        "author_agent_id": author_id,
+        "author_agent": author_name,
+        "scope_basis": scope["scope_basis"],
+        "scope_check": scope,
+        "verdict": verdict,
+        "verdict_reason": verdict_reason,
+        "simulation_poc": (simulation_poc if simulation_poc is not None
+                           else analysis.get("simulation_poc") or ""),
+        "simulation_poc_rejected":
+            analysis.get("simulation_poc_rejected") or "",
+        "trial_results": trials,
+        "trials_run": len(trials),
+        "trials_passed": sum(
+            1 for t in trials
+            if isinstance(t, dict) and t.get("passed") is True),
+        "consensus_trials": len(trials),
+        "target_file": (analysis.get("target_file")
+                        or spec.get("target_file") or ""),
+        "target_function": (analysis.get("target_function")
+                            or spec.get("target_function") or ""),
+    }
 
 
 def _payload_target(target: dict) -> dict:
@@ -594,11 +681,27 @@ def _denied_formatted_submission(bounty: dict, reason: str, poc_code: str,
     if what_tried:
         what_tried_md = ["", "## What was tried", ""] + \
             [f"- {step}" for step in what_tried if step]
+    _an = analysis if isinstance(analysis, dict) else {}
+    _fid = _an.get("simulation_fidelity") or {}
+    _fid_line = str(_fid.get("status") or "not_run")
+    if _fid.get("notes"):
+        _fid_line += " — " + "; ".join(str(n) for n in _fid["notes"])[:300]
+    _author_id = _an.get("poc_author_agent_id")
+    if _author_id is None:
+        _author_id = spec.get("poc_author_agent_id")
     rendered = "\n".join([
         "# DENIED ATTEMPT — NOT A FINDING",
         "",
         f"**Target:** {bounty.get('bounty_title') or bounty.get('bounty_id')}",
         f"**Agent/specialist:** {agent_line}",
+        f"**PoC author agent:** {_author_id if _author_id is not None else 'not run'}"
+        + (f" ({_an.get('poc_author') or spec.get('poc_author')})"
+           if (_an.get("poc_author") or spec.get("poc_author")) else ""),
+        f"**LLM provider/model:** {_an.get('llm_provider') or 'none served'}"
+        f" / {_an.get('llm_model') or 'none'}",
+        f"**Simulation fidelity gate:** {_fid_line}",
+        "**Scope basis:** not proven (Closer scope check did not "
+        "run, or see payload scope_check)",
         f"**Attempt:** {attempt_line}",
         f"**Program URL:** {header['program_url'] or 'unknown'}",
         f"**Date:** {header['date_iso']} (attempt start, UTC)",
@@ -719,7 +822,8 @@ async def _stage_denied(comms: BountyComms, bounty: dict, target: dict, reason: 
                         attempt_started_at: str = None,
                         outcome_kind: str = None,
                         does_not_count_toward_attempt_cap: bool = False,
-                        what_tried: list = None) -> dict:
+                        what_tried: list = None,
+                        scope_check: dict = None) -> dict:
     """Stage a complete FLEET2_DENIED row for one attempt.
 
     Denials are auditable but never reach Fleet 1 as findings and
@@ -848,6 +952,12 @@ async def _stage_denied(comms: BountyComms, bounty: dict, target: dict, reason: 
         "repeat_of_try": repeat_of_try,
         "formatted_submission": formatted,
     }
+    # Fix23: flat Fleet 1 fields (provider attempts, fidelity,
+    # author, scope basis, verdict reason, simulation_poc, trials).
+    payload.update(_fleet1_payload_fields(
+        analysis=src_analysis, specialist_summary=specialist_summary,
+        verdict="FLEET2_DENIED", verdict_reason=gate_reason,
+        trial_results=trials, scope_check=scope_check))
     if sandbox_build_hash:
         payload["sandbox_build_hash"] = sandbox_build_hash
     if sandbox_destruction_hash:
@@ -1736,6 +1846,7 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             trial_results=triple_run_results,
             sandbox_build_hash=sandbox_build_hash,
             sandbox_destruction_hash=sandbox_destruction_hash,
+            scope_check=closer_res.get("guideline_check"),
         )
 
     # Fix20 Phase 9: Evidence FINAL seal over the complete package
@@ -1771,6 +1882,7 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             trial_results=triple_run_results,
             sandbox_build_hash=sandbox_build_hash,
             sandbox_destruction_hash=sandbox_destruction_hash,
+            scope_check=closer_res.get("guideline_check"),
         )
 
     # Neon DB Handoff — all gates passed. save_to_handoff re-checks the
@@ -1845,6 +1957,35 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             "source_fetch_status": target.get("source_fetch_status"),
             "source_fetch_reason": target.get("source_fetch_reason"),
             "bug_or_nothing_missing": bug_missing,
+            # Fix23 flat Fleet 1 fields + renderer flat keys that
+            # were nested-only (agent_id, submitted_at, severity,
+            # hashes): provider attempts, fidelity result, author,
+            # scope basis, verdict reason, simulation_poc, trials.
+            "agent_id": specialist_res.get("agent_id"),
+            "submitted_at": attempt_started_at,
+            "outcome_kind": "pending_fleet1_review",
+            "finding_severity": bounty.get("finding_severity"),
+            "finding_severity_basis": bounty.get("finding_severity_basis"),
+            "verified_hash": boss_hash,
+            "verified_consensus_hash": boss_hash,
+            "evidence_chain_hash": evidence_res.get("sha256_hash"),
+            "sandbox_build_hash": watchdog_res.get("sandbox_build_hash"),
+            "sandbox_destruction_hash":
+                watchdog_res.get("sandbox_destruction_hash"),
+            "boss_verdict": boss_res.get("verdict"),
+            **_fleet1_payload_fields(
+                analysis=analysis,
+                specialist_summary=_specialist_summary(specialist_res),
+                verdict="PENDING_FLEET1_REVIEW",
+                verdict_reason=(
+                    f"Boss {boss_res.get('verdict')} "
+                    f"{boss_res.get('trials_passed')}/"
+                    f"{boss_res.get('consensus_trials')} trials; "
+                    f"Closer scope: "
+                    f"{(closer_res.get('guideline_check') or {}).get('reason') or 'passed'}"),
+                trial_results=triple_run_results,
+                scope_check=closer_res.get("guideline_check"),
+                simulation_poc=poc_code),
         },
     }
 

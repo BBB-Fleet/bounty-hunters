@@ -25,7 +25,7 @@ load_dotenv()
 # code gets fresh tries instead of inheriting tries burned by older
 # code. Older rows stay in the ledger as history (repeat detection
 # still sees them); they just don't count toward the cap.
-ATTEMPT_EPOCH = os.getenv("FLEET2_ATTEMPT_EPOCH", "").strip() or "fix22"
+ATTEMPT_EPOCH = os.getenv("FLEET2_ATTEMPT_EPOCH", "").strip() or "fix23"
 
 # ==============================================================================
 # BBB FLEET MASTER BUG BOUNTY & PoC DOCTRINE (HARDCODED INSTRUCTION BASE)

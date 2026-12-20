@@ -1757,6 +1757,16 @@ def _not_grounded(reason: str, notes: Optional[List[str]] = None) -> dict:
         "simulation_poc": "",
         "simulation_poc_rejected": "",
         "simulation_poc_notes": [],
+        # Fix23: fidelity gate result is structured on EVERY
+        # analysis (passed True/False, or None = gate never ran,
+        # with the reason) — before, a pass was silence and a fail
+        # was only a note string Fleet 1 could not read as a field.
+        "simulation_fidelity": {
+            "passed": None, "status": "not_run",
+            "notes": ["fidelity gate did not run: " + reason],
+        },
+        "poc_author_agent_id": None,
+        "poc_author": "",
         "confidence": 0.0,
         "validation_notes": [reason] + (notes or []),
         "llm_error": "",
@@ -1852,6 +1862,16 @@ async def _analyze_source_once(
                            repair_of=repair_of, selection=selection,
                            specialist=specialist)
 
+    # Fix23 provider label: snapshot LAST_USAGE identity BEFORE the
+    # call. Only a record written by THIS call may label it — a
+    # stale record from a previous attempt (e.g. nvidia) must never
+    # label a call Groq (or nobody) actually served.
+    try:
+        from core import llm_client as _llm_client_pre
+        _usage_before = getattr(_llm_client_pre, "LAST_USAGE", None)
+    except Exception:
+        _usage_before = None
+
     def _usage_meta(outcome, error=None):
         # Fix18: capture LAST_USAGE attempts/chain_config on EVERY
         # path. Before, the exception branch dropped them, so rows
@@ -1863,6 +1883,8 @@ async def _analyze_source_once(
         try:
             from core import llm_client as _llm_client
             usage = getattr(_llm_client, "LAST_USAGE", None) or {}
+            if usage is _usage_before:
+                usage = {}
             if isinstance(usage, dict):
                 provider = str(usage.get("provider") or "")
                 model = str(usage.get("model") or "")
@@ -1871,7 +1893,8 @@ async def _analyze_source_once(
                         "provider", "model", "status", "error", "cap",
                         "skipped", "empty_content", "max_tokens",
                         "content_from_reasoning", "error_type",
-                        "elapsed_ms", "timeout")
+                        "elapsed_ms", "timeout", "reasoning_effort",
+                        "empty_retry_reasoning_effort")
                      if a.get(k) is not None}
                     for a in (usage.get("attempts") or [])
                     if isinstance(a, dict)]
@@ -2122,6 +2145,13 @@ async def _analyze_source_once(
             content, target_file, function_name, cleaned,
             cited_start=result.get("line_start") or 0,
             cited_end=result.get("line_end") or 0)
+        result["simulation_fidelity"] = {
+            "passed": bool(fid_ok),
+            "status": "passed" if fid_ok else "failed",
+            "notes": list(fid_notes),
+            "target_file": target_file,
+            "target_function": function_name,
+        }
         if fid_ok:
             result["simulation_poc"] = cleaned
             sim_ok = True
@@ -2130,6 +2160,13 @@ async def _analyze_source_once(
             result["simulation_poc_rejected"] = cleaned[:4096]
             result["simulation_poc_notes"] = list(fid_notes)
     else:
+        result["simulation_fidelity"] = {
+            "passed": None, "status": "not_run",
+            "notes": ["fidelity gate did not run: simulation failed "
+                      "static vetting first"],
+            "target_file": target_file,
+            "target_function": function_name,
+        }
         # Fix16: keep the failed sim (bounded) instead of discarding
         # it — the repair retry and the ledger both need to see
         # what was actually produced and why it failed.
@@ -2221,6 +2258,16 @@ async def _analyze_source_impl(
             "with role 'vault_loss', equal computed value > 0)."
             + (f" Rejected script was:\n{rejected[:2000]}"
                if rejected else " No script was provided."))
+        # Fix23: remember who served the KEPT original. If the
+        # repair retry fails and the original is kept, the label
+        # must stay the original's provider — not the retry's
+        # (that mislabelled Groq-served analyses as nvidia).
+        _kept_provider = _kept_model = ""
+        for _entry in reversed(meta):
+            if _entry.get("provider") or _entry.get("model"):
+                _kept_provider = _entry.get("provider", "")
+                _kept_model = _entry.get("model", "")
+                break
         retry = await _analyze_source_once(
             target, bounty, query_llm=query_llm,
             prior_attempts=prior_attempts, attempt_count=attempt_count,
@@ -2239,6 +2286,8 @@ async def _analyze_source_impl(
                 "sim-repair retry did not produce a valid simulation "
                 "PoC; grounded original kept")
             result["validation_notes"] = notes2
+            result["_kept_llm_provider"] = _kept_provider
+            result["_kept_llm_model"] = _kept_model
     if selection is not None:
         result["excerpt_files"] = selection.get("files") or []
         result["excerpt_functions"] = selection.get("functions") or []
@@ -2267,6 +2316,12 @@ async def _analyze_source_impl(
             result["llm_provider"] = entry.get("provider", "")
             result["llm_model"] = entry.get("model", "")
             break
+    # Kept-original override (Fix23, see sim-repair above): the
+    # provider attempts list still shows every call honestly; the
+    # headline label names who served the analysis being stored.
+    if "_kept_llm_provider" in result:
+        result["llm_provider"] = result.pop("_kept_llm_provider")
+        result["llm_model"] = result.pop("_kept_llm_model", "")
     return result
 
 
@@ -2322,6 +2377,11 @@ async def analyze_source(
         ("llm_chain_config", {}),
         ("simulation_poc_rejected", ""),
         ("simulation_poc_notes", []),
+        ("simulation_fidelity", {
+            "passed": None, "status": "not_run",
+            "notes": ["fidelity gate did not run"]}),
+        ("poc_author_agent_id", None),
+        ("poc_author", ""),
         ("excerpt_files", []),
         ("excerpt_functions", []),
         ("excerpt_bytes", 0),

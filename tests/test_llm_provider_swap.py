@@ -6,7 +6,7 @@ content (reasoning budget spent, no answer) and the chain silently
 fell through to Groq gpt-oss-20b. These tests pin the swap fix:
 NIM first with thinking off, Gemini out unless re-enabled, Groq
 fallback only, empty-200 retried on the same provider with a
-doubled cap and recorded by name.
+lowered reasoning effort (Fix23) and recorded by name.
 """
 import asyncio
 import os
@@ -50,11 +50,17 @@ class ProviderChainTest(unittest.TestCase):
             s["provider"] == "nvidia" and "not set" in s["skipped"]
             for s in skipped))
 
-    def test_nim_payload_disables_thinking(self):
+    def test_nim_payload_low_reasoning_effort(self):
+        # Fix23: enable_thinking is unsupported by the GLM NIM
+        # template (GLM thought at max effort regardless); the
+        # supported knob is reasoning_effort low + clear_thinking.
         payload = llm_client._build_payload(
             {"name": "nvidia"}, "z-ai/glm-5.3-flash", "p", "s", 0.2, 6000)
         self.assertEqual(payload["chat_template_kwargs"],
-                         {"enable_thinking": False, "clear_thinking": True})
+                         {"reasoning_effort": "low",
+                          "clear_thinking": True})
+        self.assertNotIn("enable_thinking",
+                         payload["chat_template_kwargs"])
         self.assertEqual(payload["max_tokens"], 6000)
 
     def test_groq_payload_low_reasoning(self):
@@ -109,7 +115,7 @@ class EmptyContentRetryTest(unittest.TestCase):
             return asyncio.run(llm_client.query_llm(
                 "analyze", system_prompt="s", max_tokens=3000))
 
-    def test_empty_200_retries_nim_with_doubled_cap_not_groq(self):
+    def test_empty_200_retries_nim_lower_effort_same_cap_not_groq(self):
         empty = {"choices": [{"finish_reason": "length", "message": {
             "content": None, "reasoning_content": "thinking..."}}],
             "usage": {}}
@@ -120,8 +126,14 @@ class EmptyContentRetryTest(unittest.TestCase):
         urls = [u for u, _ in _FakeSession.payloads]
         self.assertEqual(len(urls), 2)
         self.assertTrue(all("nvidia" in u for u in urls))
+        # Fix23: same max_tokens, effort lowered low -> minimal.
         self.assertEqual(_FakeSession.payloads[0][1]["max_tokens"], 3000)
-        self.assertEqual(_FakeSession.payloads[1][1]["max_tokens"], 6000)
+        self.assertEqual(_FakeSession.payloads[1][1]["max_tokens"], 3000)
+        self.assertEqual(_FakeSession.payloads[0][1]
+                         ["chat_template_kwargs"]["reasoning_effort"], "low")
+        self.assertEqual(_FakeSession.payloads[1][1]
+                         ["chat_template_kwargs"]["reasoning_effort"],
+                         "minimal")
         self.assertEqual(llm_client.LAST_USAGE["provider"], "nvidia")
 
     def test_persistent_empty_falls_through_with_named_error(self):
