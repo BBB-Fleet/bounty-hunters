@@ -1382,6 +1382,35 @@ def resolve_target(bounty: dict) -> dict:
         if named:
             chain, chain_source = named, "program_name"
             notes.append(f"chain resolved from program name: {chain}")
+    if not chain and source_files:
+        # Fix24 (Raydium): Solana/Anchor specialist was assigned
+        # from fetched Rust source while structured intake still
+        # said chain_status=unknown (no program ID in scope, no
+        # chain word in slug/title) — Watchdog then denied on
+        # chain/scope metadata the pipeline already knew. Strong
+        # Anchor/Solana markers IN the fetched source resolve the
+        # chain (source is program-published code, not a guess);
+        # scope membership still requires a published in-scope
+        # program ID — this fixes chain metadata only.
+        _sol_markers = ("anchor_lang", "solana_program", "declare_id!",
+                        "#[program]", "anchor-lang", "solana-program",
+                        "spl_token", "spl-token")
+        _hits = []
+        for _f in source_files:
+            _path = str(_f.get("path") or "")
+            _content = str(_f.get("content") or "")
+            if _path.rsplit("/", 1)[-1] == "Anchor.toml":
+                _hits.append(_path)
+            elif _path.lower().endswith((".rs", ".toml")) and any(
+                    m in _content for m in _sol_markers):
+                _hits.append(_path)
+        if _hits:
+            chain, chain_source = "solana", "fetched_source"
+            notes.append(
+                "chain resolved as solana from fetched Anchor/"
+                f"Solana source markers in {_hits[0]} "
+                f"({len(_hits)} file(s)); in-scope program ID "
+                "still required for execution scope")
     chain_status = "resolved" if chain else "unknown"
     if not chain:
         notes.append("chain unknown: no asset explorer host and no "
@@ -1412,7 +1441,7 @@ def resolve_target(bounty: dict) -> dict:
     tree_exts = fetch_info.get("extensions") or {}
     node_files = sum(tree_exts.get(e, 0) for e in NODE_EXTENSIONS)
     contract_files = sum(tree_exts.get(e, 0) for e in CONTRACT_EXTENSIONS)
-    if program_ids:
+    if program_ids or chain == "solana":
         asset_class = "solana_program"
     elif has_contract_source or contract_files > node_files:
         asset_class = "smart_contract"

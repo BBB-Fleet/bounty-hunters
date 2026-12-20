@@ -78,6 +78,8 @@ from core.report_text import (
     strip_internal_comments,
 )
 from core.finding_gate import validate_bug_or_nothing
+from core.denial_category import (
+    admin_signer_assessment, classify_denial, ready_for_review)
 from core.practice_arena_fleet2 import (
     get_daily_practice_target,
     review_and_file_practice_submission,
@@ -489,7 +491,8 @@ def _specialist_summary(specialist) -> dict:
 def _fleet1_payload_fields(analysis=None, specialist_summary=None,
                            verdict="", verdict_reason="",
                            trial_results=None, scope_check=None,
-                           simulation_poc=None) -> dict:
+                           simulation_poc=None, target=None,
+                           category=None) -> dict:
     """Top-level Neon payload fields Fleet 1 reads (Fix23 audit).
 
     Audit vs the Fleet 1 renderer (fleet1_review_bridge
@@ -537,7 +540,28 @@ def _fleet1_payload_fields(analysis=None, specialist_summary=None,
         author_id = spec.get("poc_author_agent_id")
     author_name = (analysis.get("poc_author") or spec.get("poc_author")
                    or spec.get("agent_name") or "")
+    # Fix24: denial/review category + chain metadata flat, so
+    # Fleet 1 renders DENIED_SCOPE vs DENIED_EVIDENCE vs
+    # DENIED_VALIDITY vs READY_FOR_REVIEW and the resolved chain
+    # (status/source) without digging nested dicts.
+    if not isinstance(category, dict) or not category:
+        category = (ready_for_review()
+                    if verdict == "PENDING_FLEET1_REVIEW"
+                    else classify_denial(verdict_reason,
+                                         analysis=analysis,
+                                         scope_check=scope_check))
+    _target = target if isinstance(target, dict) else {}
     return {
+        "denial_category": category.get("denial_category", ""),
+        "review_category": category.get("review_category", ""),
+        "outcome_category": category.get("outcome_category", ""),
+        "validity_status": category.get("validity_status", ""),
+        "category_reason": category.get("category_reason", ""),
+        "admin_signer": category.get("admin_signer")
+                        or admin_signer_assessment(analysis),
+        "chain_status": _target.get("chain_status") or "",
+        "chain_source": _target.get("chain_source") or "",
+        "specialist_domain": analysis.get("specialist_domain") or "",
         "llm_provider": analysis.get("llm_provider") or "",
         "llm_model": analysis.get("llm_model") or "",
         "llm_provider_attempts":
@@ -686,6 +710,8 @@ def _denied_formatted_submission(bounty: dict, reason: str, poc_code: str,
     _fid_line = str(_fid.get("status") or "not_run")
     if _fid.get("notes"):
         _fid_line += " — " + "; ".join(str(n) for n in _fid["notes"])[:300]
+    _category = classify_denial(reason, root_cause=root_cause,
+                                analysis=_an)
     _author_id = _an.get("poc_author_agent_id")
     if _author_id is None:
         _author_id = spec.get("poc_author_agent_id")
@@ -713,6 +739,19 @@ def _denied_formatted_submission(bounty: dict, reason: str, poc_code: str,
         f"**Program maximum payout:** {program_max_line}",
         f"**Estimated payout (finding-level):** {estimated_line}",
         f"**Denial reason:** {reason}",
+        f"**Denial category:** {_category['denial_category']} — "
+        f"{_category['category_reason']}",
+        f"**Validity:** {_category['validity_status']}"
+        + (" (admin-signer hypothesis: authorized admin change "
+           "is not by itself a vulnerability; unauthorized-actor "
+           "evidence required)"
+           if _category["admin_signer"].get(
+               "requires_authorized_admin")
+           and not _category["admin_signer"].get(
+               "unauthorized_evidence") else ""),
+        f"**Chain status/source:** "
+        f"{target.get('chain_status') or 'unset'} / "
+        f"{target.get('chain_source') or 'unset'}",
         *root_cause_md,
         *what_tried_md,
         "",
@@ -954,10 +993,14 @@ async def _stage_denied(comms: BountyComms, bounty: dict, target: dict, reason: 
     }
     # Fix23: flat Fleet 1 fields (provider attempts, fidelity,
     # author, scope basis, verdict reason, simulation_poc, trials).
+    _category = classify_denial(gate_reason, root_cause=root_cause,
+                                analysis=src_analysis,
+                                scope_check=scope_check)
     payload.update(_fleet1_payload_fields(
         analysis=src_analysis, specialist_summary=specialist_summary,
         verdict="FLEET2_DENIED", verdict_reason=gate_reason,
-        trial_results=trials, scope_check=scope_check))
+        trial_results=trials, scope_check=scope_check,
+        target=target, category=_category))
     if sandbox_build_hash:
         payload["sandbox_build_hash"] = sandbox_build_hash
     if sandbox_destruction_hash:
@@ -1001,6 +1044,8 @@ async def _stage_denied(comms: BountyComms, bounty: dict, target: dict, reason: 
                "specialist": specialist_summary,
                "agent_name": specialist_summary.get("agent_name", ""),
                "outcome_kind": outcome_kind or "denied",
+               "denial_category": _category["denial_category"],
+               "validity_status": _category["validity_status"],
                "does_not_count_toward_attempt_cap":
                    bool(does_not_count_toward_attempt_cap),
                "what_tried": list(what_tried or []),
@@ -1744,6 +1789,26 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             root_cause=_root_cause_chain(target, analysis, gate_reason),
         )
 
+    # Fix24 admin-signer gate: a hypothesis that only works when
+    # the authorized admin/owner signs (Raydium update_amm_config)
+    # is not a finding without unauthorized-actor evidence. Deny
+    # as DENIED_EVIDENCE / not_disproven — never READY_FOR_REVIEW,
+    # never recorded as validity-disproven.
+    _admin = admin_signer_assessment(analysis)
+    if _admin["requires_authorized_admin"] \
+            and not _admin["unauthorized_evidence"]:
+        gate_reason = ("Admin-signer gate: " + _admin["note"])
+        return await _stage_denied(
+            comms, bounty, target, gate_reason,
+            poc_code=poc_code, cycle_index=cycle_index,
+            attempt_count=attempt_count,
+            analysis=analysis, source_analysis=analysis,
+            trial_results=triple_run_results,
+            sandbox_build_hash=sandbox_build_hash,
+            sandbox_destruction_hash=sandbox_destruction_hash,
+            root_cause=_root_cause_chain(target, analysis, gate_reason),
+        )
+
     header = program_header_fields(bounty, target, analysis)
 
     # Phase 7: Broadcaster (platform-specific markdown). Raises on
@@ -1985,7 +2050,8 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
                     f"{(closer_res.get('guideline_check') or {}).get('reason') or 'passed'}"),
                 trial_results=triple_run_results,
                 scope_check=closer_res.get("guideline_check"),
-                simulation_poc=poc_code),
+                simulation_poc=poc_code, target=target,
+                category=ready_for_review()),
         },
     }
 
