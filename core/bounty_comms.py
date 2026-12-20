@@ -53,12 +53,33 @@ def _is_real_hash(value) -> bool:
 
 class AgentComms:
     def __init__(self, agent_id: int, agent_name: str):
+        # Fix25 (Blade Dec 20): Fleet 2 is agents 1-11 only. There
+        # is no Agent 12 and no Agent 99 pipeline identity — every
+        # log/Neon write is attributed to the actual agent doing it
+        # (the Closer, 11, submits final results to Neon).
+        if agent_id not in range(1, 12):
+            raise ValueError(
+                f"Fleet 2 has agents 1-11 only; agent {agent_id!r} "
+                "does not exist (no Agent 12, no Agent 99)")
         self.agent_id = agent_id
         self.agent_name = agent_name
         self.redis_url = UPSTASH_REDIS_URL
         self.redis_token = UPSTASH_REDIS_TOKEN
         self.neon_conn = NEON_CONNECTION_STRING
         self._pg_conn = None
+
+    def for_agent(self, agent_id: int, agent_name: str):
+        """Same Neon connection, attributed to the actual agent
+        making the move (Fix25: no Agent 99 pipeline identity)."""
+        import copy
+        view = copy.copy(self)
+        if agent_id not in range(1, 12):
+            raise ValueError(
+                f"Fleet 2 has agents 1-11 only; agent {agent_id!r} "
+                "does not exist (no Agent 12, no Agent 99)")
+        view.agent_id = agent_id
+        view.agent_name = agent_name
+        return view
 
     async def _get_pg(self):
         """Creates or returns an active Neon Postgres connection with SSL."""
@@ -150,7 +171,7 @@ class AgentComms:
                 sandbox_destruction_hash TEXT,
                 verified_hash TEXT,
                 proof_hash TEXT,
-                status TEXT DEFAULT 'FLEET2_DENIED',
+                status TEXT DEFAULT 'FLEET2_UNSURE',
                 fleet1_review_notes TEXT,
                 payload JSONB,
                 created_at TIMESTAMP DEFAULT NOW(),
@@ -175,7 +196,7 @@ class AgentComms:
         """)
         # Fix #12: structured per-trial results + the source analysis
         # (including a failed analysis) are first-class columns, not
-        # buried in payload - denied attempts carry them too. ALTERs
+        # buried in payload - non-PASS attempts carry them too. ALTERs
         # are for ledgers created before these columns existed.
         await self._pg_execute("""
             ALTER TABLE bbb_bounty_master_ledger
@@ -250,8 +271,11 @@ class AgentComms:
         MUST carry a real verified/proof hash (64-hex SHA-256). Rows
         without one are refused here — the old code staged them anyway
         with a NULL/placeholder hash and the Fleet 1 bridge then had
-        nothing to verify against. FLEET2_DENIED rows (auditable
-        denials the bridge ignores) need no hash.
+        nothing to verify against. Fix25: Fleet 2 NEVER denies, so a
+        FLEET2_DENIED status is refused outright; non-PASS rows stage
+        as FLEET2_POSSIBLE / FLEET2_UNSURE /
+        FLEET2_MORE_RESEARCH_REQUIRED and need no verified hash.
+        Fleet 1 is the approval/denial side.
 
         Fix #12: every REAL_RUN attempt row MUST carry a non-empty
         poc_code (the real PoC, or the runner's honest no-PoC
@@ -293,12 +317,16 @@ class AgentComms:
         rec_type = submission.get('record_type', 'REAL_RUN')
         status_val = submission.get('status', 'PENDING_FLEET1_REVIEW')
 
+        if status_val == 'FLEET2_DENIED':
+            raise ValueError(
+                "Fleet 2 never denies (Fix25): stage POSSIBLE / "
+                "UNSURE / MORE_RESEARCH_REQUIRED; Fleet 1 denies.")
         # Canonical hash keys (fix #5): the Boss returns
         # verified_consensus_hash / verified_hash. Fix #11, item 10:
         # ONLY a Boss-derived hash counts as verified/proof here. The
-        # Evidence bundle's sha256_hash / evidence_chain_hash is stored
-        # in its own column and must never stand in as the verified
-        # hash — the old chain let it do exactly that.
+        # agent hash-chain seal (evidence_chain_hash column, legacy
+        # name) is stored in its own column and must never stand in
+        # as the verified hash.
         proof_hash_val = (
             submission.get('proof_hash')
             or submission.get('verified_consensus_hash')
@@ -341,7 +369,7 @@ class AgentComms:
             raise ValueError(
                 f"Refusing handoff for {rev_id}: PENDING_FLEET1_REVIEW requires a real "
                 f"verified/proof hash (64-hex SHA-256); got proof_hash={proof_hash_val!r}, "
-                f"verified_hash={verified_hash_val!r}. Deny the finding instead of staging it."
+                f"verified_hash={verified_hash_val!r}. Stage it UNSURE/POSSIBLE instead (Fleet 2 never denies)."
             )
 
         await self._pg_execute("""
@@ -374,9 +402,7 @@ class AgentComms:
                 consensus_trials = EXCLUDED.consensus_trials,
                 formatted_submission = EXCLUDED.formatted_submission,
                 -- Never overwrite a Fleet 1-side decision (fix #7): a
-                -- re-stage must not reset APPROVED/REJECTED/HOLD back
-                -- to PENDING — and must not resurrect a FLEET2_DENIED
-                -- row as PENDING either (fix #11).
+                -- re-stage must not reset APPROVED/REJECTED/HOLD.
                 status = CASE
                     WHEN bbb_bounty_master_ledger.status IN ('FLEET1_APPROVED', 'FLEET1_REJECTED', 'FLEET1_REVIEW_HOLD')
                     THEN bbb_bounty_master_ledger.status
@@ -530,10 +556,19 @@ class AgentComms:
             attempts.append({
                 "attempt_count": int(row["attempt_count"] or 0),
                 "attempt_epoch": payload.get("attempt_epoch") or "",
-                "outcome": ("approved" if row["status"] == "PENDING_FLEET1_REVIEW"
-                            else "denied"),
+                # Fix25: Fleet 2 outcome, never "denied". Legacy
+                # FLEET2_DENIED rows read back as UNSURE history.
+                "outcome": (payload.get("fleet2_outcome")
+                            or ("PASS" if row["status"] == "PENDING_FLEET1_REVIEW"
+                                else str(row["status"] or "").replace(
+                                    "FLEET2_", "") or "UNSURE")
+                            ).replace("DENIED", "UNSURE"),
+                "fleet2_outcome": (payload.get("fleet2_outcome")
+                                   or "UNSURE"),
                 "status": row["status"],
-                "reason": payload.get("denial_reason") or payload.get("gate_reason") or "",
+                "reason": (payload.get("outcome_reason")
+                           or payload.get("denial_reason")
+                           or payload.get("gate_reason") or ""),
                 "poc_hash": (hashlib.sha256(poc_code.encode("utf-8")).hexdigest()
                              if poc_code.strip() else None),
                 "target_function": (

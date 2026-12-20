@@ -1,7 +1,7 @@
 """Fix20: next-3 submittable-PoC blockers (Blade Dec 19 go).
 4 Closer scope bases/state/Boss truth; 8 Scanner derived type +
-solvability enrichment + repo corroboration; 6 Evidence final seal/
-verify + Broadcaster hash separation/APPROVED-only."""
+solvability enrichment + repo corroboration; 6 seal/verify (Fix25: Accountant/Boss/Watchdog seal, no Agent 12)
++ Broadcaster hash separation/PASS-only."""
 import asyncio
 import hashlib
 import os
@@ -28,7 +28,7 @@ if not hasattr(sys.modules["fpdf"], "FPDF"):
 from agents import b2_1_scanner as scanner
 from agents import b2_9_broadcaster as bc
 from agents import b2_11_closer as closer
-from agents import b2_12_evidence as evidence
+from core.agent_chain import AgentHashChain, seal_package, verify_seal
 
 H = "a" * 64
 HISTORY = ["DISCOVERED", "TRIAGED", "SANDBOX_VALIDATED",
@@ -92,8 +92,8 @@ class CloserFix20(unittest.TestCase):
         p = closer_payload(state_history=["DISCOVERED", "READY_FOR_REVIEW"])
         self.assertIn("error", self.run_closer(p))
 
-    def test_boss_denied_or_unknown_severity_denies(self):
-        p = closer_payload(boss={"verdict": "DENIED", "trials_passed": 0,
+    def test_boss_not_pass_or_unknown_severity_refuses(self):
+        p = closer_payload(boss={"verdict": "UNSURE", "trials_passed": 0,
                                  "consensus_trials": 3})
         self.assertIn("error", self.run_closer(p))
         p = closer_payload()
@@ -143,7 +143,7 @@ def bc_payload(**kw):
     p = {"bounty_id": "immunefi:x", "platform": "immunefi",
          "repo_url": "https://github.com/acme/contracts",
          "finding_severity": "MEDIUM", "draft": "bug", "poc_code": "assert 1",
-         "evidence": {"bundle_id": "EV-1", "sha256_hash": "b" * 64},
+         "chain_seal": {"seal_id": "SEAL-1", "sha256_hash": "b" * 64},
          "verified_consensus_hash": H,
          "sandbox_build_hash": "c" * 64,
          "sandbox_destruction_hash": "d" * 64,
@@ -156,13 +156,13 @@ def bc_payload(**kw):
 class PackageFix20(unittest.TestCase):
     def test_hashes_separated_and_full(self):
         out = bc.format_platform_submission(bc_payload())
-        self.assertIn("Evidence Bundle SHA-256:** `" + "b" * 64, out)
+        self.assertIn("Hash-Chain Seal SHA-256:** `" + "b" * 64, out)
         self.assertIn("Boss Verified Consensus Hash", out)
         self.assertIn(H, out)
         self.assertIn("c" * 64, out)
 
-    def test_denied_not_submission_ready(self):
-        p = bc_payload(boss={"verdict": "DENIED", "trials_passed": 0,
+    def test_non_pass_not_submission_ready(self):
+        p = bc_payload(boss={"verdict": "UNSURE", "trials_passed": 0,
                              "consensus_trials": 3})
         r = asyncio.run(bc.run(None, p))
         self.assertFalse(r["submission_ready"])
@@ -170,7 +170,7 @@ class PackageFix20(unittest.TestCase):
     def test_fake_hash_and_missing_platform_raise(self):
         with self.assertRaises(ValueError):
             bc.format_platform_submission(bc_payload(
-                evidence={"bundle_id": "EV-1", "sha256_hash": "nope"}))
+                chain_seal={"seal_id": "SEAL-1", "sha256_hash": "nope"}))
         p = bc_payload(); del p["platform"]
         with self.assertRaises(ValueError):
             bc.format_platform_submission(p)
@@ -181,17 +181,19 @@ class PackageFix20(unittest.TestCase):
         self.assertIn("`````python", out)
 
     def test_final_seal_and_verify(self):
+        # Fix25: Accountant seals; no Agent 12 bundle exists.
         os.environ["EVIDENCE_SIGNING_KEY"] = "11" * 32
         try:
-            seal = evidence.create_final_seal(
-                {"bounty_id": "x", "poc_code": "assert 1"})
-            self.assertTrue(evidence.verify_evidence_bundle(seal)["verified"])
+            chain = AgentHashChain("x")
+            seal = seal_package({"bounty_id": "x", "poc_code": "assert 1"},
+                                chain, signer_agent_id=2)
+            self.assertTrue(verify_seal(seal)["verified"])
             seal["sealed_record"]["poc_code"] = "tampered"
-            self.assertFalse(evidence.verify_evidence_bundle(seal)["verified"])
-            bundle = evidence.create_evidence_bundle(
-                "x", "sb", "abc", "poc", "", "log")
-            self.assertTrue(evidence.verify_evidence_bundle(bundle)["verified"])
-            self.assertGreaterEqual(len(bundle["bundle_id"].rsplit("-", 1)[-1]), 16)
+            self.assertFalse(verify_seal(seal)["verified"])
+            self.assertGreaterEqual(
+                len(seal["seal_id"].rsplit("-", 1)[-1]), 16)
+            with self.assertRaises(ValueError):
+                seal_package({"a": 1}, chain, signer_agent_id=12)
         finally:
             os.environ.pop("EVIDENCE_SIGNING_KEY", None)
 

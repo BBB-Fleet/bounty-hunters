@@ -3,7 +3,7 @@ BBB Fleet 2 — bug-or-nothing gate (gap 6).
 
 Before any attempt may be staged PENDING_FLEET1_REVIEW it must be an
 actual bug report, not a form with no bug in it (the RootstockLabs
-denial: no vulnerability named, no function, no impact, a read-only
+non-PASS: no vulnerability named, no function, no impact, a read-only
 PoC that exits 1 by design). This gate is explicit and fail-closed:
 every missing piece is named, and the runner denies listing them.
 

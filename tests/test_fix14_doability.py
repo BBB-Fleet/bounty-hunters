@@ -133,7 +133,9 @@ class RunnerGate(unittest.TestCase):
 
         async def fake_stage(comms, bounty_, target_, reason, **kw):
             staged.update(reason=reason, **kw)
-            return {"outcome": "denied", "reason": reason,
+            return {"outcome": "more_research_required",
+                    "fleet2_outcome": "MORE_RESEARCH_REQUIRED",
+                    "reason": reason,
                     "bounty_id": bounty_["bounty_id"],
                     "attempt_count": kw.get("attempt_count", 1),
                     "outcome_kind": kw.get("outcome_kind"),
@@ -144,7 +146,7 @@ class RunnerGate(unittest.TestCase):
         analyze = mock.AsyncMock(side_effect=AssertionError(
             "LLM analysis must not run before doable=yes"))
         with mock.patch.object(runner, "resolve_target", return_value=tgt), \
-                mock.patch.object(runner, "_stage_denied", fake_stage), \
+                mock.patch.object(runner, "_stage_outcome", fake_stage), \
                 mock.patch("core.source_analysis.analyze_source", analyze):
             out = asyncio.run(runner.process_single_bounty(
                 object(), bounty(), 1, attempt_count=1))

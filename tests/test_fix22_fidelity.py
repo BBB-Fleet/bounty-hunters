@@ -210,13 +210,13 @@ class TestFidelityEndToEnd(unittest.TestCase):
 
 
 class TestEpoch(unittest.TestCase):
-    def test_attempt_epoch_fix24(self):
-        # Fix23 (NIM effort + Fleet1 payload) bumped the epoch
-        # again per the config rule: fresh tries for fixed code.
+    def test_attempt_epoch_fix25(self):
+        # Fix25 (11-agent redesign, never-denied outcomes) bumped
+        # the epoch again: fresh tries for redesigned code.
         if os.getenv("FLEET2_ATTEMPT_EPOCH"):
             self.skipTest("epoch overridden by env")
         from core.bounty_shared_config import ATTEMPT_EPOCH
-        self.assertEqual(ATTEMPT_EPOCH, "fix24")
+        self.assertEqual(ATTEMPT_EPOCH, "fix25")
 
 
 if __name__ == "__main__":

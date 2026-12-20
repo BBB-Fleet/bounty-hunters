@@ -226,7 +226,8 @@ async def review_and_file_practice_submission(
         try:
             from core.bounty_comms import BountyComms
 
-            comms = BountyComms(agent_id=10, agent_name="B2 Boss Practice")
+            # Fix25: Closer submits final results to Neon.
+            comms = BountyComms(agent_id=11, agent_name="B2 Closer")
             await comms.startup()
             try:
                 await comms.save_to_handoff({
@@ -263,6 +264,8 @@ async def review_and_file_practice_submission(
                         "pdf_file_hash": pdf_file_hash,
                         "pdf_path": pdf_path,
                         "live_submission": False,
+                        "fleet2_outcome": "UNSURE",
+                        "submitted_to_neon_by_agent_id": 11,
                     },
                 })
             finally:

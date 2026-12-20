@@ -98,7 +98,9 @@ class Categories(unittest.TestCase):
 
 
 class PayloadAndRender(unittest.TestCase):
-    def test_denied_payload_and_markdown_carry_category(self):
+    def test_outcome_payload_and_markdown_carry_category(self):
+        # Fix25: scope unverifiable = MORE_RESEARCH_REQUIRED;
+        # DENIED_SCOPE is now only the Fleet 1 review suggestion.
         saved = []
         class Comms:
             async def save_to_handoff(self, sub):
@@ -111,7 +113,7 @@ class PayloadAndRender(unittest.TestCase):
                   "chain_source": "fetched_source",
                   "asset_class": "solana_program",
                   "repo_url": bounty["repo_url"], "source_files": []}
-        outcome = asyncio.run(runner._stage_denied(
+        outcome = asyncio.run(runner._stage_outcome(
             Comms(), bounty, target,
             "Watchdog failed: Scope violation: no published "
             "in-scope address/program list in structured intake",
@@ -128,7 +130,12 @@ class PayloadAndRender(unittest.TestCase):
                         ["requires_authorized_admin"])
         self.assertEqual(outcome["denial_category"], "DENIED_SCOPE")
         md = saved[0]["formatted_submission"]
-        self.assertIn("**Denial category:** DENIED_SCOPE", md)
+        self.assertEqual(payload["fleet2_outcome"],
+                         "MORE_RESEARCH_REQUIRED")
+        self.assertEqual(payload["fleet1_review_category"],
+                         "DENIED_SCOPE")
+        self.assertIn("**Fleet 1 review category (suggestion):** "
+                      "DENIED_SCOPE", md)
         self.assertIn("**Validity:** not_disproven", md)
         self.assertIn("admin-signer hypothesis", md)
 

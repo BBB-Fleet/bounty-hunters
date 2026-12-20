@@ -472,7 +472,7 @@ def honest_no_target_poc(agent_name, reason, picked=None, source_count=0):
 
     It states what was missing, names the real function it would have
     aimed at (if source supplied one), and exits 1 via a real assert on
-    the missing target — stored and denied, never a pass.
+    the missing target — stored as UNSURE, never a pass.
     """
     fn = (picked or {}).get("signature") or ""
     fn_file = (picked or {}).get("file") or ""
@@ -718,7 +718,7 @@ sys.exit(1)
 
 def no_real_poc_artifact(agent_name, reason, picked=None, source_count=0,
                          what_tried=None):
-    """Honest NO REAL POC denied artifact (Blade, Dec 17 2026).
+    """Honest NO REAL POC UNSURE artifact (Blade, Dec 17/20 2026).
 
     The observation/sample template PoC is retired: read-only probes
     (slot0/owner/balance, exit 1 by design) are not attempts at a bug
@@ -726,7 +726,7 @@ def no_real_poc_artifact(agent_name, reason, picked=None, source_count=0,
     ground a real bug with a demonstrable PoC, this artifact is the
     stored record instead: it says plainly that no real PoC exists,
     why, and what was actually tried. It claims no vulnerability and
-    exits nonzero; the runner stages it as a denial without burning
+    exits nonzero; the runner stages it as UNSURE without burning
     Watchdog trials or the math gate on it.
     """
     fn = (picked or {}).get("signature") or (picked or {}).get("name") or ""
@@ -736,7 +736,7 @@ def no_real_poc_artifact(agent_name, reason, picked=None, source_count=0,
     tried_lines = "\n".join(
         f"- {_safe_doc(step)}" for step in (what_tried or []) if step) or "- (nothing recorded)"
     return f'''#!/usr/bin/env python3
-"""NO REAL POC — DENIED ATTEMPT ARTIFACT (NOT A FINDING, NOT A SAMPLE)
+"""NO REAL POC — UNSURE ATTEMPT ARTIFACT (NOT A FINDING, NOT A SAMPLE)
 Agent: {agent_name}
 Reason no real PoC was produced: {reason}
 Real function from fetched source/inventory: {fn or "none available"}
@@ -802,7 +802,7 @@ def specialist_grounded_poc(ctx, agent_name, picked=None):
     prior = ctx.get("prior_attempts") or []
     if prior:
         what_tried.append(
-            f"prior attempts on this bounty: {len(prior)} (denied)")
+            f"prior attempts on this bounty: {len(prior)} (Fleet 2 outcomes)")
     if not analysis.get("grounded"):
         return None, (
             "source analysis did not ground a real bug in the fetched "
@@ -961,7 +961,7 @@ async def run(comms=None, context: dict = None) -> dict:
         }
     # Grounded-bug gate (Blade, Dec 17): the only PoC emitted is the
     # vetted simulation for a grounded hypothesis. Ungrounded (or no
-    # valid simulation) is an honest NO REAL POC denial with what was
+    # valid simulation) is an honest NO REAL POC UNSURE with what was
     # tried — never an observation template probing an arbitrary
     # address. A grounded simulation needs no contract address.
     poc_code, no_poc_reason, what_tried = specialist_grounded_poc(

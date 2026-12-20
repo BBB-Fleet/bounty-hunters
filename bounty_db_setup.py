@@ -53,7 +53,7 @@ async def setup_db():
             sandbox_destruction_hash TEXT,
             verified_hash TEXT,
             proof_hash TEXT,
-            status TEXT DEFAULT 'FLEET2_DENIED',
+            status TEXT DEFAULT 'FLEET2_UNSURE'  -- Fix25: Fleet 2 never denies,
             fleet1_review_notes TEXT,
             payload JSONB,
             created_at TIMESTAMP DEFAULT NOW(),

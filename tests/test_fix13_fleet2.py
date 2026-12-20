@@ -618,8 +618,9 @@ class FakeComms:
         return list(self._prior)
 
 
-class DeniedPayload(unittest.TestCase):
-    def test_complete_denied_payload_and_render(self):
+class OutcomePayload(unittest.TestCase):
+    # Fix25: Fleet 2 never denies — NO REAL POC stages UNSURE.
+    def test_complete_outcome_payload_and_render(self):
         comms = FakeComms()
         bounty = {"bounty_id": "immunefi:acme", "bounty_title": "Acme",
                   "bounty_platform": "immunefi",
@@ -635,7 +636,7 @@ class DeniedPayload(unittest.TestCase):
                   "asset_class": "smart_contract",
                   "source_fetch_status": "fetched",
                   "source_files": SOURCE}
-        outcome = run(runner._stage_denied(
+        outcome = run(runner._stage_outcome(
             comms, bounty, target, "NO REAL POC: ungrounded",
             poc_code="# NO REAL POC artifact\n",
             attempt_count=2,
@@ -676,7 +677,8 @@ class DeniedPayload(unittest.TestCase):
         self.assertEqual(outcome["agent_name"], "B2 Minter")
 
     def test_comms_payout_none_and_prior_attempts(self):
-        comms = comms_mod.AgentComms(99, "test")
+        # Fix25: no Agent 99 — Closer (11) submits to Neon.
+        comms = comms_mod.AgentComms(11, "B2 Closer")
         captured = {}
 
         async def fake_execute(query, *args):
@@ -686,7 +688,7 @@ class DeniedPayload(unittest.TestCase):
         comms._pg_execute = fake_execute
         run(comms.save_to_handoff({
             "review_id": "REV-x", "bounty_id": "immunefi:acme",
-            "status": "FLEET2_DENIED", "record_type": "REAL_RUN",
+            "status": "FLEET2_UNSURE", "record_type": "REAL_RUN",
             "poc_code": "# NO REAL POC\n", "estimated_payout": None,
             "submission_payload": {}}))
         # payout_val is the 10th bound arg (see INSERT column order)
@@ -694,13 +696,13 @@ class DeniedPayload(unittest.TestCase):
 
         async def fake_fetch(query, *args):
             captured["fetch_query"] = query
-            return [{"attempt_count": 1, "status": "FLEET2_DENIED",
+            return [{"attempt_count": 1, "status": "FLEET2_UNSURE",
                      "poc_code": SIM_POC,
                      "payload": json.dumps({
-                         "denial_reason": "denied",
+                         "outcome_reason": "unsure",
                          "specialist": {"target_function": "withdraw"},
                          "does_not_count_toward_attempt_cap": False,
-                         "outcome_kind": "denied"}),
+                         "outcome_kind": "no_real_poc"}),
                      "created_at": None}]
 
         comms._pg_fetch = fake_fetch

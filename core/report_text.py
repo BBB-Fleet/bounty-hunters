@@ -207,11 +207,11 @@ def program_header_fields(bounty, target, analysis, date_iso=None) -> dict:
 
 def hash_status(poc_hash=None, sandbox_build_hash=None,
                 sandbox_destruction_hash=None, trials_run=0) -> dict:
-    """Honest hash provenance for a denied/no-trial row.
+    """Honest hash provenance for a non-PASS/no-trial row.
 
     Real hashes are reported as present; hashes that cannot exist
-    (no Watchdog trials -> no sandbox hashes; denied -> no Boss
-    verified/proof hash, no Evidence bundle) are stated as
+    (no Watchdog trials -> no sandbox hashes; non-PASS -> no Boss
+    verified/proof hash, no sealed package) are stated as
     not-applicable with the reason — never rendered "MISSING",
     which reads like evidence was lost instead of never created.
     """
@@ -232,19 +232,20 @@ def hash_status(poc_hash=None, sandbox_build_hash=None,
                      "absent: no PoC/artifact text was stored"),
         "sandbox_build_hash": sandbox,
         "sandbox_destruction_hash": sandbox,
-        "verified_hash": ("not_applicable: denied attempt, no Boss "
+        "verified_hash": ("not_applicable: non-PASS attempt, no Boss "
                           "3-trial consensus, so no verified hash "
                           "exists"),
-        "proof_hash": ("not_applicable: denied attempt, no Boss "
+        "proof_hash": ("not_applicable: non-PASS attempt, no Boss "
                        "3-trial consensus, so no proof hash exists"),
-        "evidence_chain_hash": ("not_applicable: denied attempt, "
-                                "no Evidence bundle was sealed"),
+        "evidence_chain_hash": ("not_applicable: non-PASS attempt, "
+                                "no package was sealed by "
+                                "Accountant/Boss/Watchdog"),
     }
 
 
 def hash_lines(poc_hash=None, sandbox_build_hash=None,
                sandbox_destruction_hash=None, trials_run=0) -> list:
-    """Markdown hash lines for a denied report (see hash_status).
+    """Markdown hash lines for a non-PASS report (see hash_status).
 
     The PoC/artifact hash is real and always shown when the
     artifact exists; sandbox/verified hashes show their real
@@ -267,7 +268,7 @@ def hash_lines(poc_hash=None, sandbox_build_hash=None,
                      else f"- {label}: {status[key]}")
     lines.append(f"- Verified/proof hash: {status['verified_hash']}")
     lines.append(
-        f"- Evidence chain hash: {status['evidence_chain_hash']}")
+        f"- Agent hash-chain seal: {status['evidence_chain_hash']}")
     return lines
 
 

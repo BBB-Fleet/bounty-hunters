@@ -88,7 +88,7 @@ def generate_dynamic_poc_and_draft(target_title: str, repo_url: str, contract_ad
         )
         return target_file, draft, poc
     draft = (
-        f"# NO REAL POC — denied attempt (not a finding)\n\n"
+        f"# NO REAL POC — UNSURE attempt (not a finding)\n\n"
         f"**Target:** {target_title}\n"
         f"**Repository:** {repo_url or 'not provided'}\n"
         f"**Reason:** {reason}\n\n"

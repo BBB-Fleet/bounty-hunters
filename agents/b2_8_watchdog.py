@@ -1,8 +1,16 @@
 """
-BBB Fleet 2: Bounty Hunters — Agent 8: Watchdog (sandbox execution)
+BBB Fleet 2: Bounty Hunters — Agent 8: Watchdog
 ====================================================================
-Phase 4 agent. Executes an untrusted, LLM-written SIMULATION PoC three
-times and hands the three real trial records to the Boss.
+Fix25 (Blade Dec 20 2026): "Watchdog is the asset security hardcore
+fleet wallet security." The Watchdog guards the fleet's assets and
+wallets: no keys, no wallet material and no network ever reach a
+simulation; scope containment fails closed; it decides/runs the
+security validation of specialist drafts (agents 3-8) and seals
+hashes with the Accountant and Boss (no Agent 12). Executes an
+untrusted, LLM-written SIMULATION PoC three times and hands the
+three real trial records to the Boss. A containment/scope refusal
+is Fleet 2 MORE_RESEARCH_REQUIRED/UNSURE, never a denial — Fleet 1
+is the approval/denial side.
 
 Fix19 (Dec 19, 2026, Blade-approved top-3; Agent 8 audit CRITICAL):
 simulation PoCs need NO network and NO secrets, so they now get neither.
@@ -1052,6 +1060,47 @@ def destroy_isolated_sandbox(sandbox_path: str) -> tuple:
     return True, record_hash
 
 
+# Wallet/key material that must never appear in a draft PoC or the
+# sandbox. The Watchdog is fleet wallet security: a draft naming
+# key material is refused before execution, full stop.
+_KEY_MATERIAL_MARKERS = (
+    "private_key", "privatekey", "seed_phrase", "mnemonic",
+    "eip1559", "sign_transaction", "signtransaction",
+    "eth_sendrawtransaction", "send_raw_transaction",
+    "keypair.from_secret", "fromsecretkey", "wallet.dat",
+    "evidence_signing_key", "neon_connection_string",
+    "groq_api_key", "nvidia_api_key", "github_token",
+)
+
+
+def security_validate_draft(poc_code: str) -> dict:
+    """Agent 8's security decision on a specialist draft (3-8):
+    no network, no keys/wallet material, no subprocess. Refusal is
+    a containment outcome (UNSURE/MORE_RESEARCH), never a denial."""
+    text = str(poc_code or "").lower()
+    hits = [m for m in _KEY_MATERIAL_MARKERS if m in text]
+    net_hits = [m for m in ("import socket", "urllib", "requests.",
+                            "http.client", "subprocess", "os.system")
+                if m in text]
+    ok = not hits and not net_hits
+    return {
+        "agent_id": AGENT_ID, "agent_name": AGENT_NAME,
+        "security_validated": ok,
+        "fleet2_outcome_if_refused": "MORE_RESEARCH_REQUIRED",
+        "key_material_markers": hits,
+        "network_markers": net_hits,
+        "asset_security": {
+            "wallet_keys_in_sandbox": False,
+            "network": "none",
+            "secrets_in_env": False,
+        },
+        "reason": ("draft carries no key/wallet material and no "
+                   "network/subprocess surface" if ok else
+                   f"draft refused by Watchdog asset security: "
+                   f"key markers={hits} network markers={net_hits}"),
+    }
+
+
 # ------------------------------------------------------------------ run
 
 async def run(comms=None, context: dict = None) -> dict:
@@ -1162,6 +1211,15 @@ async def run(comms=None, context: dict = None) -> dict:
         "executed_trials": executed,
         "network_allowed_hosts": [],
         "network": "none",
+        # Fix25 asset/wallet security record.
+        "asset_security": {
+            "wallet_keys_in_sandbox": False,
+            "network": "none",
+            "secrets_in_env": False,
+            "scope_fail_closed": True,
+            "draft_security": security_validate_draft(
+                poc if isinstance(poc, str) else ""),
+        },
         "containment": _containment_record(),
         "error": error or None,
         "sandbox_destroyed": destroyed,

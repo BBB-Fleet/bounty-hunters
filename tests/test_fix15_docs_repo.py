@@ -368,7 +368,7 @@ class HashHonesty(unittest.TestCase):
                   "asset_class": "smart_contract",
                   "source_files": [{"path": "contracts/Vault.sol",
                                     "content": "contract Vault {}"}]}
-        out = asyncio.run(runner._stage_denied(
+        out = asyncio.run(runner._stage_outcome(
             comms, bounty, target, "NO REAL POC: ungrounded",
             poc_code="# NO REAL POC artifact\n", attempt_count=1, **kw))
         return comms, out

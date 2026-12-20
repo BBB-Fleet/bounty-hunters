@@ -551,12 +551,12 @@ def _fetch_file_content(owner, repo, branch, path, headers):
 #
 # grafana/bugbounty is 4 markdown files: the program's policy repo,
 # not its code. It passed the scanner's repo-URL check, was assigned
-# to the Minter, and staged a wasted denied report (no_supported_
+# to the Minter, and staged a wasted non-PASS report (no_supported_
 # source, 0 trials, no hashes). A repo URL is NOT source. Before any
 # specialist is assigned or an attempt slot consumed, the repo tree
 # must be checked for supported source; a policy/docs-only repo is
 # resolved to a real code repo named in the program's own scope when
-# possible, else the bounty is not picked — no denied report.
+# possible, else the bounty is not picked — no non-PASS report.
 # ---------------------------------------------------------------------------
 
 # Repo names that are policy/docs by convention. A name is only a
@@ -1236,7 +1236,7 @@ def resolve_target(bounty: dict) -> dict:
     # code repo named in the program's own scope — then the curated
     # mapping — and adopted only when that repo actually yields
     # source. No alternate source => not picked (below), never
-    # a denied attempt.
+    # a non-PASS attempt.
     rejected_repos: List[dict] = []
     if repo_url:
         source_files, repo_commit, fetch_info = _fetch_repo_source_files(repo_url, notes, asset_names, scope_items)
@@ -1345,7 +1345,7 @@ def resolve_target(bounty: dict) -> dict:
 
     # Discovery-only verdict: tree-proven policy/docs-only repo with
     # no real code repo resolvable from program scope. The runner
-    # skips it with this reason — no specialist assigned, no denied
+    # skips it with this reason — no specialist assigned, no non-PASS
     # report, no attempt slot — even if scope also lists contract
     # addresses (an address without source cannot ground a PoC).
     not_picked = bool(
@@ -1386,7 +1386,7 @@ def resolve_target(bounty: dict) -> dict:
         # Fix24 (Raydium): Solana/Anchor specialist was assigned
         # from fetched Rust source while structured intake still
         # said chain_status=unknown (no program ID in scope, no
-        # chain word in slug/title) — Watchdog then denied on
+        # chain word in slug/title) — Watchdog then refused on
         # chain/scope metadata the pipeline already knew. Strong
         # Anchor/Solana markers IN the fetched source resolve the
         # chain (source is program-published code, not a guess);

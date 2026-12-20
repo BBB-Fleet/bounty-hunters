@@ -662,7 +662,7 @@ async def query_llm(prompt: str, system_prompt: str = '', temperature: float = 0
     # failure and no provider served) returns None so the runner
     # stages LLM_CAP_EXHAUSTED + honest artifact and stops the run.
     # Pure transport/key/model failures raise — an ordinary failure
-    # is denied and retried, never dressed up as the cap.
+    # stages UNSURE and is retried, never dressed up as the cap.
     tried = [a for a in attempts if "skipped" not in a]
     cap_hit = any(a.get("cap") for a in tried)
     fit_only = tried and all(a.get("fit_error") for a in tried)

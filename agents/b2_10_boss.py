@@ -5,8 +5,11 @@ Phase 4/5 agent. Oversees deterministic consensus verification and PoC complianc
 
 Fail-closed (fix #5): the Boss NEVER invents trial results. If the
 Watchdog did not run the PoC three times and hand over the results, the
-bounty is DENIED. If the PoC has no asserts, is empty, or the EVM math
-check failed, the bounty is DENIED. Consensus requires all three trials
+outcome is UNSURE (Fix25: Fleet 2 NEVER denies — PASS / POSSIBLE /
+UNSURE / MORE_RESEARCH_REQUIRED only; Fleet 1 approves/denies). If the
+PoC has no asserts, is empty, or the EVM math check failed, the
+outcome is UNSURE, or POSSIBLE when some trials passed. Consensus
+requires all three trials
 to exit 0, all three to agree, AND all three stdouts to be identical
 (determinism) — a "consensus" that never compares outputs is not one.
 
@@ -17,7 +20,7 @@ Both entry points now run _evaluate_gate(); run() only adds
 agent/phase/timestamp and the comms log. Trial pass is DERIVED from
 exit_code/stdout/stderr (flags are a veto, never evidence;
 exit_code=False no longer passes as int 0; a traceback in stderr
-denies). Assert compliance is flow-aware: reachable, non-swallowed,
+fails the gate). Assert compliance is flow-aware: reachable, non-swallowed,
 scope-correct, literal reassignment invalidates, pure-builtin calls
 on constants (assert bool(1)) do not qualify, and asserts in
 never-called functions do not count. Residual static limits, stated
@@ -630,7 +633,8 @@ def _evaluate_gate(payload) -> dict:
     evaluate_consensus() and run() go through here; neither can
     approve what the other denies."""
     if not isinstance(payload, dict):
-        return {"consensus_passed": False, "verdict": "DENIED",
+        return {"consensus_passed": False, "verdict": "UNSURE",
+                "fleet2_outcome": "UNSURE",
                 "error": "Payload is not a dict; Boss gate cannot evaluate it",
                 "consensus_trials": 0, "trials": 0, "trials_executed": 0,
                 "trials_passed": 0,
@@ -642,9 +646,9 @@ def _evaluate_gate(payload) -> dict:
                       if isinstance(triple, list) else 0)
 
     # Peer vote: never fabricated (fix #12). Absent/empty = no vote,
-    # stated explicitly; malformed (non-list) denies (Fix18 — a
+    # stated explicitly; malformed (non-list) fails the gate (Fix18 — a
     # string/dict used to silently approve as "absent"); a supplied
-    # negative vote denies.
+    # negative vote fails the gate.
     peer_present = "peer_votes" in payload and payload["peer_votes"] != []
     peer_votes = payload.get("peer_votes")
     peer_agreement = None
@@ -661,9 +665,13 @@ def _evaluate_gate(payload) -> dict:
     }
 
     def _deny(reason):
-        print(f"[{AGENT_NAME}] 🚫 BOUNTY DENIED: {reason}.")
+        # Fix25: not a denial. Some passing trials = POSSIBLE,
+        # otherwise UNSURE. Fleet 1 is the denial side.
+        outcome = "POSSIBLE" if derived_passed >= 1 else "UNSURE"
+        print(f"[{AGENT_NAME}] Fleet 2 outcome {outcome}: {reason}.")
         return {"error": reason, "consensus_passed": False,
-                "verdict": "DENIED", "consensus_trials": n_trials,
+                "verdict": outcome, "fleet2_outcome": outcome,
+                "consensus_trials": n_trials,
                 "trials": n_trials, "trials_executed": n_trials,
                 "trials_passed": derived_passed, **peer_fields}
 
@@ -694,7 +702,7 @@ def _evaluate_gate(payload) -> dict:
 
     # 3-trial deterministic consensus. No fabricated fallback:
     # missing triple_run_results means the Watchdog never ran the
-    # PoC three times, and the bounty is DENIED.
+    # PoC three times, so the outcome is UNSURE (never denied).
     if not isinstance(triple, list) or len(triple) != 3:
         return _deny("Missing triple_run_results from Watchdog — PoC was not run 3 times")
     consensus = validate_triple_run_consensus(triple)
@@ -704,6 +712,7 @@ def _evaluate_gate(payload) -> dict:
     return {
         "consensus_passed": True,
         "verdict": "APPROVED",
+        "fleet2_outcome": "PASS",
         "consensus_trials": 3,
         "trials": 3,
         "trials_executed": 3,
@@ -747,7 +756,7 @@ async def main():
     await comms.startup()
 
     # TEST ONLY demo call (fix #11 A-L7): no payload supplied, so the
-    # Boss denies — that denial is the demo.
+    # Boss outcome is UNSURE — that is the demo.
     res = await run(comms)
     print(res)
     await comms.shutdown("Boss consensus verification complete", "", "")

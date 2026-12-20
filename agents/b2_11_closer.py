@@ -1,7 +1,12 @@
 """
-BBB Fleet 2: Bounty Hunters — Agent 11: Closer (Bounty Platform Scout & Gatekeeper)
+BBB Fleet 2: Bounty Hunters — Agent 11: Closer (Scanner helper, 3rd verifier, Neon submitter)
 =====================================================================================
-Phase 8 agent. Bounty Platform Scout & Final Gatekeeper.
+Fix25 (Blade Dec 20 2026): the Closer helps the Scanner verify scope
+during discovery, is the third of the three verifications (Boss,
+Accountant, Closer), and submits the final result to Neon after the
+Fleet 2 decision. Fleet 2 never denies (PASS / POSSIBLE / UNSURE /
+MORE_RESEARCH_REQUIRED); Fleet 1 approves/denies. There is no
+Agent 12 and no Agent 99.
 Validates scope and state machine sequence:
 DISCOVERED -> TRIAGED -> SANDBOX_VALIDATED -> TRIPLE_RUN_VERIFIED -> FORMATTED -> READY_FOR_REVIEW -> PENDING_FLEET1_REVIEW
 
@@ -23,7 +28,8 @@ scope must be proven on a real basis, and the basis is recorded:
      (repo_source provenance) AND its source was tree-verified/fetched.
 A published address list still vetoes: a target address NOT on it
 denies even if the repo basis passes. No basis at all = UNAVAILABLE =
-DENIED (never staged PENDING on an unchecked guideline). Fix20 also:
+MORE_RESEARCH_REQUIRED (never staged PENDING on an unchecked
+guideline; Fleet 2 never denies). Fix20 also:
 missing state denies (no READY_FOR_REVIEW default), the runner's real
 state_history chain is validated, Boss APPROVED 3/3 + Broadcaster
 submission_ready + non-empty PoC + real bounty_id + known finding
@@ -140,7 +146,9 @@ def validate_target_scope(payload: dict) -> dict:
 
     return {
         "is_approved": is_approved,
-        "target_state": "PENDING_FLEET1_REVIEW" if is_approved else "DENIED",
+        "target_state": ("PENDING_FLEET1_REVIEW" if is_approved
+                         else "FLEET2_MORE_RESEARCH_REQUIRED"),
+        "fleet2_outcome": "PASS" if is_approved else "MORE_RESEARCH_REQUIRED",
         "reason": "Passed validation gate" if is_approved else "Failed scope/severity checks",
         "severity_check": severity_check,
         "finding_severity": finding_severity or "UNKNOWN",
@@ -218,8 +226,35 @@ def check_program_guidelines(payload: dict) -> dict:
             "scope_basis": "",
             "reason": "No scope basis proven (no in-scope address, Solana program_id, or program-named verified repo); manual guideline check required by Blade / Fleet 1."}
 
+def scope_verification_hint(bounty: dict) -> dict:
+    """Fix25: Closer helps the Scanner during discovery — a cheap,
+    deterministic scope-verification hint per listing (published
+    scope present? repo named? program URL real?). A hint only:
+    the binding scope proof still happens at the final gate."""
+    bounty = bounty if isinstance(bounty, dict) else {}
+    scope = bounty.get("scope") or []
+    assets = bounty.get("asset_names") or []
+    hints = []
+    if scope or assets:
+        hints.append("published scope/assets present")
+    else:
+        hints.append("no published scope in listing — scope "
+                     "unverifiable until program page is checked")
+    if str(bounty.get("repo_url") or "").startswith("https://github.com/"):
+        hints.append("repo named in listing")
+    if str(bounty.get("platform_url") or "").startswith("https://"):
+        hints.append("program URL present")
+    verifiable = bool((scope or assets)
+                      and str(bounty.get("platform_url") or "")
+                      .startswith("https://"))
+    return {"scope_hint_verifiable": verifiable,
+            "scope_hints": hints,
+            "checked_by_agent_id": AGENT_ID,
+            "checked_by": AGENT_NAME}
+
+
 async def run(comms, context: dict = None) -> dict:
-    """Closer ensures state transitions and cryptographic evidence hashes are verified."""
+    """Closer: final scope/state gate, 3rd verification, Neon submitter."""
     payload = context or {}
 
     if payload.get("phase") == "discovery":
@@ -292,7 +327,7 @@ async def run(comms, context: dict = None) -> dict:
         return {"error": f"Illegal state transition {current_state} -> PENDING_FLEET1_REVIEW", "scope_valid": False}
 
     # Target must be real: a contract address, a Solana program ID, or
-    # actually fetched source. A package with no target data is denied.
+    # actually fetched source. No target data = MORE_RESEARCH_REQUIRED.
     # Fix #11 (A-M8): a bare repo URL is NOT a target — the old code
     # counted any repo URL string as having a target, unchecked against
     # the program.
@@ -313,8 +348,8 @@ async def run(comms, context: dict = None) -> dict:
     # The common case (most programs publish no machine-readable asset
     # list) used to be approved with the manual check as a note inside
     # the payload. A package whose scope was never checked against the
-    # program's own list is denied here; Blade / Fleet 1 can still
-    # review the denial, but nothing stages as PENDING on an unchecked
+    # program's own list stages MORE_RESEARCH_REQUIRED here; Blade /
+    # Fleet 1 review it, but nothing stages PENDING on an unchecked
     # guideline.
     if guideline["guideline_check"] in ("FAILED", "UNAVAILABLE"):
         print(f"[{AGENT_NAME}] ❌ FATAL: Program guideline check {guideline['guideline_check']}: {guideline['reason']}")

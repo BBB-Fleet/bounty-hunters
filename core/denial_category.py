@@ -1,7 +1,12 @@
-"""Fix24 denial categories (Raydium, Dec 20 2026, Blade).
+"""Fix24 review categories, Fix25 framing (Blade Dec 20 2026).
 
-A denied attempt is not automatically a disproven vulnerability.
-Fleet 1 / Blade need to know WHICH kind of failure it was:
+Fleet 2 NEVER denies — its outcomes are PASS / POSSIBLE / UNSURE /
+MORE_RESEARCH_REQUIRED (core/fleet2_outcome.py). These categories
+travel as `fleet1_review_category`: a suggestion for Fleet 1, which
+IS the approval/denial side. `denial_category` is kept as a legacy
+alias with the same value. An attempt that did not pass is not
+automatically a disproven vulnerability; Fleet 1 / Blade need to
+know WHICH kind of non-pass it was:
 
 - DENIED_SCOPE: target scope/chain could not be verified
   (no published in-scope address/program, chain unknown,
@@ -18,7 +23,8 @@ Admin-signer rule: an authorized admin/owner changing a config
 (e.g. Raydium update_amm_config param=4 behind crate::admin::ID)
 is not by itself a vulnerability. Such a hypothesis needs
 evidence an UNAUTHORIZED actor can trigger it. Without that it is
-DENIED_EVIDENCE with validity_status=not_disproven — not a
+DENIED_EVIDENCE (Fleet 1 review suggestion; Fleet 2 outcome
+UNSURE/POSSIBLE) with validity_status=not_disproven — not a
 finding, and not recorded as technically disproven either.
 """
 import re
@@ -89,7 +95,7 @@ def admin_signer_assessment(analysis) -> dict:
 
 def classify_denial(reason="", root_cause=None, analysis=None,
                     scope_check=None) -> dict:
-    """Category for a denied attempt. Scope beats evidence beats
+    """Fleet 1 review category for a non-PASS attempt. Scope beats evidence beats
     validity-by-explicit-marker; default is evidence (a failure to
     prove is never silently recorded as a disproof)."""
     parts = [str(reason or "")]
@@ -118,6 +124,7 @@ def classify_denial(reason="", root_cause=None, analysis=None,
     validity = ("disproven" if category == DENIED_VALIDITY
                 else "not_disproven")
     return {
+        "fleet1_review_category": category,
         "denial_category": category,
         "review_category": category,
         "outcome_category": category,
@@ -129,6 +136,7 @@ def classify_denial(reason="", root_cause=None, analysis=None,
 
 def ready_for_review() -> dict:
     return {
+        "fleet1_review_category": READY_FOR_REVIEW,
         "denial_category": READY_FOR_REVIEW,
         "review_category": READY_FOR_REVIEW,
         "outcome_category": READY_FOR_REVIEW,

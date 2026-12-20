@@ -40,7 +40,7 @@ specialist pre-flight candidate and domain keywords, and whole
 bodies (real line numbers) are excerpted up to a budget sized for
 the NIM 32K request budget. One call per cycle; only cycles with
 fetched source spend a call at all — unresolvable / no-repo /
-no-address bounties are denied at intake before any LLM call.
+no-address bounties stage MORE_RESEARCH_REQUIRED at intake.
 """
 
 import ast
@@ -998,7 +998,7 @@ def _prior_attempts_section(prior_attempts) -> str:
     """Bounded summary of previous tries for the prompt (fix #12 §4).
 
     The 5 tries are 5 fresh attempts, not identical re-runs: each try
-    sees the previous denial reasons and PoC hashes and is told to try
+    sees the previous outcome reasons and PoC hashes and is told to try
     a different function, vulnerability class, or angle. Accepts a list
     of dicts (denial_reason/reason, poc_hash/poc_sha256, target_function,
     vulnerability_class) or plain strings. Returns "" when there is
@@ -1011,7 +1011,7 @@ def _prior_attempts_section(prior_attempts) -> str:
         if isinstance(entry, str):
             text = entry.strip()[:300]
             if text:
-                lines.append(f"- denied: {text}")
+                lines.append(f"- outcome: {text}")
             continue
         if not isinstance(entry, dict):
             continue
@@ -1036,7 +1036,7 @@ def _prior_attempts_section(prior_attempts) -> str:
         if tried:
             bits.append("tried " + ", ".join(tried))
         if reason:
-            bits.append(f"denied: {reason}")
+            bits.append(f"outcome: {reason}")
         if poc_hash:
             bits.append(f"poc_sha256 {poc_hash}")
         if bits:
@@ -1044,7 +1044,7 @@ def _prior_attempts_section(prior_attempts) -> str:
     if not lines:
         return ""
     return (
-        "Previous attempts on this bounty (all denied):\n"
+        "Previous attempts on this bounty (Fleet 2 outcomes, never denied):\n"
         + "\n".join(lines)
         + "\nDo NOT repeat a previous attempt. Try a different target "
         "function, a different vulnerability class, or a different "
@@ -2198,7 +2198,7 @@ async def _analyze_source_impl(
     failures in the Dec 17 batch; a single strict-JSON repair retry
     is cheap yield. Cap exhaustion (raw None) and exceptions never
     retry. Provider/model per call are recorded into the result so
-    denied payloads show which brain actually answered.
+    non-PASS payloads show which brain actually answered.
     """
     meta: list = []
     # One selection per attempt, shared by the prompt (and its
@@ -2344,7 +2344,7 @@ async def analyze_source(
     from the fetched source + function inventory.
 
     `prior_attempts` (optional) is the previous tries' records —
-    denial reasons and PoC hashes — included in the prompt with an
+    outcome reasons and PoC hashes — included in the prompt with an
     instruction to try a different function/class/angle (fix #12 §4:
     5 fresh attempts, never identical re-runs).
     """

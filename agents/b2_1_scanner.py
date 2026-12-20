@@ -1,8 +1,13 @@
 """
 BBB Fleet 2: Bounty Hunters — Agent 1: Scanner (Bounty Intel Scraper)
 =====================================================================
-Phase 1 agent: Core Intake & Real Bounty Discovery.
-Scans the 12 master sources (Tier 1..4) for REAL, OPEN bug bounties.
+Fix25 (Blade Dec 20 2026): the Scanner checks ALL 12 bounty sites
+(every source is visited and its status recorded — live fetch or
+the exact skip reason), uses Fleet 1 real-world market data from
+Neon (read-only, core/fleet1_market_data.py) to rank/pick real
+bounties, and is helped by the Broadcaster (discovery enrichment)
+and the Closer (scope verification hints). The Accountant then
+hands the picked bounties out to agents 3-8.
 
 Rewritten 2026-11-28. The previous scanner never touched the network:
 it returned one hardcoded fabricated program per source. This version
@@ -95,6 +100,28 @@ _SHERLOCK_OPEN_STATUSES = {"RUNNING", "CREATED", "LIVE", "OPEN", "ACTIVE"}
 
 def _log(msg: str) -> None:
     print(f"[{AGENT_NAME}] {msg}", flush=True)
+
+
+# Fix25: last scan's all-12-sources check record + Fleet 1 market
+# data summary, for the runner's hash chain / Neon payload.
+LAST_SCAN_REPORT: dict = {}
+
+
+def source_checks() -> list:
+    """All 12 bounty sites and how each is checked: live keyless
+    fetch, or skipped with the exact reason (token/browser/demo
+    data). The Scanner visits every one on every scan."""
+    checks = []
+    for tier_key, entries in MASTER_BUG_BOUNTY_SOURCES.items():
+        for entry in entries:
+            checks.append({
+                "key": entry["key"], "name": entry["name"],
+                "url": entry["url"], "tier": tier_key,
+                "status": "skipped" if entry.get("skip_reason") else "live",
+                "skip_reason": entry.get("skip_reason") or "",
+                "api_url": entry.get("api_url") or "",
+            })
+    return checks
 
 
 def detail_completeness(has_repo: bool, has_scope: bool,
@@ -223,7 +250,7 @@ def is_attemptable(bounty: dict) -> bool:
 
     Grafana gate (Dec 17): a repo URL alone is NOT attemptable
     either — grafana/bugbounty (4 markdown files) was assigned to
-    the Minter and staged a wasted denied report. The repo tree
+    the Minter and staged a wasted non-PASS report. The repo tree
     must be verified to contain supported source
     (repo_source_verified, set by apply_source_verification after
     core.target_intake.verify_repo_source) before a specialist is
@@ -1558,7 +1585,7 @@ async def _verify_attemptable_repos(bounties, verify_fn=None,
     resolution: repos named in the program's own scope are
     tree-checked in turn and the first with supported source is
     adopted; if none resolves, the bounty stays not picked,
-    unassigned, with the tree reason — no denied report, no
+    unassigned, with the tree reason — no non-PASS report, no
     attempt slot. Candidates beyond the budget stay unverified
     (not picked this scan), never assigned on a URL alone.
     `verify_fn(repo_url) -> verification dict` is injectable;
@@ -1726,7 +1753,7 @@ async def scrape_platform(platform_key, url):
                                        tier_name, skip_reason)
 
 
-async def scrape_master_sources():
+async def scrape_master_sources(market_summary=None):
     """Fetch every master source, normalize, dedupe, order
     solvability-first with bounded diversity among attemptable.
 
@@ -1746,13 +1773,31 @@ async def scrape_master_sources():
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
     raw_programs = []
+    per_source = {}
     for (key, _api, _tier, _reason), result in zip(_iter_sources(), results):
         if isinstance(result, Exception):
             _log(f"{key}: fetcher raised {type(result).__name__}; treated as []")
+            per_source[key] = {"fetched": 0, "error": type(result).__name__}
             continue
         if not isinstance(result, list):
+            per_source[key] = {"fetched": 0}
             continue
+        per_source[key] = {"fetched": len(result)}
         raw_programs.extend((key, r) for r in result)
+    # Fix25: record that all 12 sites were checked, with status.
+    checks = source_checks()
+    for check in checks:
+        check.update(per_source.get(check["key"], {"fetched": 0}))
+        if check["status"] == "live" and check.get("fetched"):
+            check["status"] = "live_fetched"
+    LAST_SCAN_REPORT.clear()
+    LAST_SCAN_REPORT.update({
+        "sources_checked": len(checks),
+        "source_checks": checks,
+        "fleet1_market_data": {
+            k: (market_summary or {}).get(k)
+            for k in ("available", "table", "rows_read", "reason")},
+    })
 
     seen = set()
     normalized = []
@@ -1769,6 +1814,20 @@ async def scrape_master_sources():
     # Tree-verify candidate repos before assignment/ordering: a
     # policy/docs-only repo never becomes attemptable (Grafana).
     await _verify_attemptable_repos(normalized)
+    # Fix25: Fleet 1 real-world market data ranks real bounties;
+    # Broadcaster enriches, Closer scope-hints (Scanner helpers).
+    from core.fleet1_market_data import apply_market_ranking
+    apply_market_ranking(normalized, market_summary or {})
+    try:
+        from agents.b2_9_broadcaster import discovery_enrichment
+        from agents.b2_11_closer import scope_verification_hint
+        for bounty in normalized:
+            bounty["discovery_help"] = {
+                "broadcaster": discovery_enrichment(bounty),
+                "closer": scope_verification_hint(bounty),
+            }
+    except Exception as e:
+        _log(f"discovery help failed ({type(e).__name__}: {e}) — continuing")
     top = order_attemptable_pool(normalized, MAX_SCAN_RESULTS)
     attemptable = [b for b in top if b.get("attemptable")]
     _log(
@@ -1790,6 +1849,19 @@ async def run(comms=None, context=None):
     target = ""
     if context:
         target = str(context.get("target_platform", "") or "").strip().lower()
+    # Fix25: Fleet 1 real-world market data (read-only Neon).
+    market_summary = None
+    if comms is not None:
+        try:
+            from core.fleet1_market_data import fetch_fleet1_market_summary
+            market_summary = await fetch_fleet1_market_summary(comms)
+            _log(f"Fleet 1 market data: available="
+                 f"{market_summary.get('available')} "
+                 f"table={market_summary.get('table') or 'none'} "
+                 f"rows={market_summary.get('rows_read')} "
+                 f"{market_summary.get('reason') or ''}")
+        except Exception as e:
+            _log(f"Fleet 1 market data read failed ({type(e).__name__})")
 
     if target and target != "all":
         known = {key for key, *_ in _iter_sources()}
@@ -1809,9 +1881,9 @@ async def run(comms=None, context=None):
             bounties = order_attemptable_pool(deduped, MAX_SCAN_RESULTS)
         else:
             _log(f"unknown target_platform '{target}'; scanning all sources")
-            bounties = await scrape_master_sources()
+            bounties = await scrape_master_sources(market_summary)
     else:
-        bounties = await scrape_master_sources()
+        bounties = await scrape_master_sources(market_summary)
 
     _log(f"run: discovered {len(bounties)} open bounties")
     if comms is not None:
@@ -1825,8 +1897,9 @@ async def run(comms=None, context=None):
                 json.dumps({
                     "bounties_found": len(bounties),
                     "bounties": bounties,
+                    "scan_report": LAST_SCAN_REPORT,
                     "timestamp": datetime.now(timezone.utc).isoformat(),
-                }),
+                }, default=str),
             )
         except Exception as e:
             _log(f"save_pipeline_log failed ({type(e).__name__}: {e}) — continuing")
@@ -1835,7 +1908,7 @@ async def run(comms=None, context=None):
 
 async def main():
     from core.bounty_comms import BountyComms
-    comms = BountyComms()
+    comms = BountyComms(AGENT_ID, AGENT_NAME)
     await comms.startup()
     try:
         bounties = await run(comms)

@@ -268,7 +268,8 @@ class _Comms:
 
 
 class Fleet1PayloadTest(unittest.TestCase):
-    def test_denied_payload_flat_fields_and_row_render_shape(self):
+    def test_possible_payload_flat_fields_and_row_render_shape(self):
+        # Fix25: grounded + 2/3 trials, fidelity failed = POSSIBLE.
         comms = _Comms()
         bounty = {"bounty_id": "immunefi:acme", "bounty_title": "Acme",
                   "bounty_platform": "immunefi",
@@ -302,15 +303,15 @@ class Fleet1PayloadTest(unittest.TestCase):
         trials = [{"trial": 1, "exit_code": 0, "passed": True},
                   {"trial": 2, "exit_code": 1, "passed": False},
                   {"trial": 3, "exit_code": 0, "passed": True}]
-        asyncio.run(runner._stage_denied(
-            comms, bounty, target, "Boss denied: consensus not passed",
+        asyncio.run(runner._stage_outcome(
+            comms, bounty, target, "Boss consensus not passed",
             poc_code=SIM_KEPT, attempt_count=2, analysis=analysis,
             source_analysis=analysis,
             specialist={"agent_id": 7, "agent_name": "B2 Minter",
                         "poc_author_agent_id": 7, "poc_author": "Minter",
                         "target_function": "withdraw"},
             attempt_started_at="2026-12-20T06:00:00+00:00",
-            outcome_kind="denied", trial_results=trials))
+            outcome_kind="boss_consensus", trial_results=trials))
         saved = comms.saved[0]
         # Neon payload survives JSON round-trip (jsonb shape).
         payload = json.loads(json.dumps(saved["submission_payload"]))
@@ -323,8 +324,9 @@ class Fleet1PayloadTest(unittest.TestCase):
         self.assertEqual(payload["specialist"]["poc_author_agent_id"], 7)
         self.assertEqual(payload["scope_basis"], "")
         self.assertEqual(payload["scope_check"]["guideline_check"], "not_run")
-        self.assertEqual(payload["verdict"], "FLEET2_DENIED")
-        self.assertIn("Boss denied", payload["verdict_reason"])
+        self.assertEqual(payload["fleet2_outcome"], "POSSIBLE")
+        self.assertEqual(payload["verdict"], "FLEET2_POSSIBLE")
+        self.assertIn("Boss consensus not passed", payload["verdict_reason"])
         self.assertEqual(payload["simulation_poc"], "")
         self.assertEqual(payload["simulation_poc_rejected"], SIM_KEPT)
         self.assertEqual(payload["trials_run"], 3)

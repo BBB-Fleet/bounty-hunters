@@ -1,7 +1,7 @@
 """
 BBB Fleet 2: Bounty Hunters — Shared Configuration & Master Registry
 =====================================================================
-Central configuration for all 12 Fleet 2 agents, master bounty sources,
+Central configuration for all 11 Fleet 2 agents (Fix25: no Agent 12, no Agent 99), master bounty sources,
 specialist routing maps, and discovery rules.
 
 NOTE (restored 2026-11-28): this file was deleted in commit
@@ -25,7 +25,7 @@ load_dotenv()
 # code gets fresh tries instead of inheriting tries burned by older
 # code. Older rows stay in the ledger as history (repeat detection
 # still sees them); they just don't count toward the cap.
-ATTEMPT_EPOCH = os.getenv("FLEET2_ATTEMPT_EPOCH", "").strip() or "fix24"
+ATTEMPT_EPOCH = os.getenv("FLEET2_ATTEMPT_EPOCH", "").strip() or "fix25"
 
 # ==============================================================================
 # BBB FLEET MASTER BUG BOUNTY & PoC DOCTRINE (HARDCODED INSTRUCTION BASE)
@@ -64,8 +64,11 @@ BUG_BOUNTY_DOCTRINE = """
 - Read-only observation scripts (slot/owner/balance probes that exit
   1 by design) are NOT PoCs and must never be stored as one. When no
   grounded bug can be demonstrated, the honest output is a
-  NO REAL POC denied artifact stating what was tried — never a
+  NO REAL POC artifact stating what was tried — never a
   sample, template, or placeholder dressed as an attempt.
+  Fleet 2 NEVER denies: theory with no PoC is UNSURE; outcomes are
+  PASS / POSSIBLE / UNSURE / MORE_RESEARCH_REQUIRED only. Fleet 1
+  is the approval and denial side.
 """
 
 # === Environment & Infrastructure Credentials ===
@@ -80,11 +83,13 @@ UPSTASH_REDIS_URL: Optional[str] = os.environ.get("UPSTASH_REDIS_URL")
 UPSTASH_REDIS_TOKEN: Optional[str] = os.environ.get("UPSTASH_REDIS_TOKEN")
 ALCHEMY_API_KEY: Optional[str] = os.environ.get("ALCHEMY_API_KEY")
 GITHUB_TOKEN: Optional[str] = os.environ.get("GITHUB_TOKEN")
-# Hex-encoded 32-byte seed for the fleet's persistent Ed25519 evidence
-# key (fix #6). The fleet NEVER generates a signing key per run: a
-# fresh-random key makes every past signature unverifiable. Set this as
-# a GitHub repository secret (EVIDENCE_SIGNING_KEY); the Evidence agent
-# fails closed when it is absent.
+# Hex-encoded 32-byte seed for the fleet's persistent Ed25519 sealing
+# key. The fleet NEVER generates a signing key per run: a fresh-random
+# key makes every past signature unverifiable. Set this as a GitHub
+# repository secret (EVIDENCE_SIGNING_KEY — name kept so the existing
+# secret keeps working). Fix25: there is no Agent 12; hashing/sealing
+# is the Accountant's, Boss's and Watchdog's job (core/agent_chain.py)
+# and sealing fails closed when the secret is absent.
 EVIDENCE_SIGNING_KEY: Optional[str] = os.environ.get("EVIDENCE_SIGNING_KEY")
 OLLAMA_BASE_URL: str = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434")
 OLLAMA_MODEL: str = os.environ.get("OLLAMA_MODEL", "llama3")
@@ -147,20 +152,25 @@ GROQ_BASE_URL: str = os.environ.get(
     "GROQ_BASE_URL", "https://api.groq.com/openai/v1")
 FLEET_LLM_PRIMARY: str = os.environ.get("FLEET_LLM_PRIMARY", "nvidia")
 
-# === 12-Agent Fleet Registry ===
+# === 11-Agent Fleet Registry (Fix25, Blade Dec 20 2026) ===
+# No Agent 12, no Agent 99. Each agent does its own SHA-256 after
+# each move (core/agent_chain.py). Hashing/sealing = Accountant +
+# Boss + Watchdog. Verified 3 times by Boss, Accountant, Closer;
+# the Closer submits the final result to Neon. Fleet 2 never
+# denies (PASS/POSSIBLE/UNSURE/MORE_RESEARCH_REQUIRED); Fleet 1
+# approves/denies.
 AGENTS: Dict[int, str] = {
-    1: "Bounty Intel Scraper (Scanner)",
-    2: "Bounty ROI Evaluator & Invoice Submitter (Accountant)",
-    3: "Cross-Chain Bounty Specialist (Bridge)",
-    4: "DeFi Bounty Specialist (Lender)",
-    5: "Gas Cost Estimator & SDK Dev (Gas Requester)",
-    6: "Solana/Rust Bounty Specialist (Solana Ghost)",
-    7: "Smart Contract Bounty Specialist (Minter)",
-    8: "Sandbox Security Auditor & Firewall (Watchdog)",
-    9: "Platform Submission Formatter (Broadcaster)",
-    10: "Bounty Pipeline Orchestrator (Boss)",
-    11: "Bounty Platform Scout (Closer)",
-    12: "Forensics Evidence Collector (Evidence)",
+    1: "Scanner — checks all 12 bounty sites, ranks with Fleet 1 real-world market data (Broadcaster + Closer help)",
+    2: "Accountant — verifies math, hands out/assigns bounties to agents 3-8, seals hashes",
+    3: "Bridge — cross-chain specialist; decides, runs, drafts PoC",
+    4: "Lender — DeFi/lending specialist; decides, runs, drafts PoC",
+    5: "Gas Requester — gas/DoS specialist; decides, runs, drafts PoC",
+    6: "Solana Ghost — Solana/Rust specialist; decides, runs, drafts PoC",
+    7: "Minter — EVM specialist; decides, runs, drafts PoC",
+    8: "Watchdog — hardcore asset/fleet-wallet security + sandbox/scope containment; security-validates drafts, seals hashes",
+    9: "Broadcaster — helps Scanner discover/enrich; posts Fleet 2 status/findings summaries to Neon/dashboard only, never external platforms",
+    10: "Boss — consensus verifier; seals hashes; 1st of 3 verifications",
+    11: "Closer — helps Scanner verify scope; 3rd verification; submits final result to Neon",
 }
 
 # === Master List: AI-Friendly Bug Bounty Sources (12 Sources across 4 Tiers) ===
@@ -363,7 +373,7 @@ SPECIALIST_MAPPING: Dict[BountyType, int] = {
     "solana_rust": 6,           # Agent 6: Solana Ghost
     "sdk_tooling": 5,           # Agent 5: Gas Requester
     # Agent 7 (Minter) is the deliberate fallback for web vulnerabilities:
-    # no dedicated Web2 specialist exists in the 12-agent roster. Revisit
+    # no dedicated Web2 specialist exists in the 11-agent roster. Revisit
     # if a web specialist is added; do not silently re-route.
     "web_vulnerability": 7,     # Agent 7: Minter (fallback)
 }

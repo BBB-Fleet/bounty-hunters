@@ -1,9 +1,14 @@
 """
-BBB Fleet 2: Bounty Hunters — Agent 2: Accountant (Yield & ROI Optimizer)
+BBB Fleet 2: Bounty Hunters — Agent 2: Accountant
 ========================================================================
-Phase 5 agent. Validates all financial math (18-decimal precision) derived
-from the sandbox execution logs. Calculates exact gas costs and signs off
-on the ROI before handing the package to the Broadcaster/Closer.
+Fix25 (Blade Dec 20 2026): the Accountant verifies the math AND
+hands out/assigns the bounties to agents 3-8 (3 Bridge, 4 Lender,
+5 Gas, 6 Solana, 7 Minter decide which to do, run them and draft
+the PoC; 8 Watchdog decides/runs security validation of drafts).
+Hashing/sealing is Accountant + Boss + Watchdog (no Agent 12); the
+Accountant is the 2nd of the 3 verifications (Boss, Accountant,
+Closer). Validates all financial math (18-decimal precision) from
+the sandbox execution logs.
 
 Fix #6: validate_evm_math is NO LONGER mocked. The old version checked
 only that 1 WETH == 1e18 (a tautology) and never looked at the execution
@@ -510,6 +515,49 @@ def fetch_live_eth_price_usd() -> Decimal:
     return Decimal(str(price))
 
 
+# Agents 3-8 the Accountant hands bounties to. 3-7 author PoCs;
+# 8 (Watchdog) security-validates every draft (containment is not
+# weakened by giving it the validation decision).
+ASSIGNABLE_AGENTS = {
+    3: "bridge", 4: "lender", 5: "gas", 6: "solana", 7: "minter",
+    8: "watchdog_security_validation",
+}
+
+
+def assign_bounties(bounties: list) -> list:
+    """Hand out scanned bounties to agents 3-8.
+
+    Assignment follows the Scanner capability match (specialist
+    3-7 authors; Watchdog 8 validates the draft's security). The
+    assigned specialist still DECIDES doable-or-not on the fetched
+    source (pre-flight) — assignment is a handout, not an order to
+    fabricate. Unmatched bounties stay unassigned with the reason.
+    """
+    from core.doability import match_specialist
+    assignments = []
+    for bounty in bounties or []:
+        if not isinstance(bounty, dict):
+            continue
+        match = bounty.get("specialist_match") or match_specialist(bounty)
+        agent_id = match.get("agent_id")
+        assignment = {
+            "bounty_id": bounty.get("bounty_id"),
+            "assigned_by_agent_id": AGENT_ID,
+            "assigned_by": AGENT_NAME,
+            "author_agent_id": agent_id if agent_id in (3, 4, 5, 6, 7) else None,
+            "author_specialist": match.get("specialist"),
+            "security_validation_agent_id": 8,
+            "security_validation": "watchdog",
+            "reason": match.get("reason") or "",
+        }
+        bounty["accountant_assignment"] = assignment
+        if assignment["author_agent_id"]:
+            bounty["assigned_agent_id"] = assignment["author_agent_id"]
+            bounty["assigned_specialist"] = assignment["author_specialist"]
+        assignments.append(assignment)
+    return assignments
+
+
 async def run(comms, context: dict = None) -> dict:
     """Accountant verifies math and ROI before final sign-off.
 
@@ -528,7 +576,18 @@ async def run(comms, context: dict = None) -> dict:
     False here by design — it is set by the post-sandbox check.
     """
     payload = context or {}
-    print(f"[{AGENT_NAME}] Phase 5: FINANCIAL VALIDATION started...")
+    if payload.get("phase") == "assign":
+        assignments = assign_bounties(payload.get("bounties") or [])
+        return {"agent": AGENT_NAME, "agent_id": AGENT_ID,
+                "phase": "assign_bounties", "assignments": assignments}
+    if payload.get("execution_log"):
+        # Post-sandbox math verification on the real trial logs.
+        verified, reason = validate_evm_math(payload["execution_log"])
+        return {"agent": AGENT_NAME, "agent_id": AGENT_ID,
+                "phase": "math_verification",
+                "math_verified": verified, "math_reason": reason,
+                "timestamp": datetime.utcnow().isoformat()}
+    print(f"[{AGENT_NAME}] FINANCIAL VALIDATION started...")
 
     bounty = payload.get("bounty", {}) or {}
     # Fix #10: ROI needs a finding-level payout estimate, supplied

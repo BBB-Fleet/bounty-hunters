@@ -132,12 +132,14 @@ class BossGateTest(unittest.TestCase):
         self.assertEqual(res["trials"], res["consensus_trials"])
 
     def test_evaluate_consensus_no_math_or_peer_bypass(self):
-        self.assertEqual(evaluate_consensus(
-            payload(math_verified=False))["verdict"], "DENIED")
-        self.assertEqual(evaluate_consensus(
-            payload(peer_votes=[False]))["verdict"], "DENIED")
-        self.assertEqual(evaluate_consensus(
-            payload(peer_votes="yes"))["verdict"], "DENIED")
+        # Fix25: Fleet 2 never denies. Trials passed but a gate
+        # failed = POSSIBLE (Fleet 1 decides), never DENIED.
+        for over in ({"math_verified": False},
+                     {"peer_votes": [False]}, {"peer_votes": "yes"}):
+            res = evaluate_consensus(payload(**over))
+            self.assertEqual(res["verdict"], "POSSIBLE")
+            self.assertEqual(res["fleet2_outcome"], "POSSIBLE")
+            self.assertFalse(res["consensus_passed"])
 
     def test_gate_parity_with_run(self):
         for over in ({}, {"math_verified": False},
@@ -150,11 +152,13 @@ class BossGateTest(unittest.TestCase):
                 via_run.pop(k, None)
             self.assertEqual(via_eval, via_run)
 
-    def test_non_dict_and_non_string_deny_not_crash(self):
+    def test_non_dict_and_non_string_unsure_not_crash(self):
+        # Fix25: malformed payload = UNSURE, never DENIED.
         for bad in (None, "x", 123, []):
-            self.assertEqual(evaluate_consensus(bad)["verdict"], "DENIED")
-        self.assertEqual(evaluate_consensus(
-            payload(poc=123, poc_code=123))["verdict"], "DENIED")
+            self.assertEqual(evaluate_consensus(bad)["verdict"], "UNSURE")
+        self.assertIn(evaluate_consensus(
+            payload(poc=123, poc_code=123))["verdict"],
+            ("UNSURE", "POSSIBLE"))
 
     def test_timestamp_timezone_aware(self):
         ts = asyncio.run(run(None, payload()))["timestamp"]

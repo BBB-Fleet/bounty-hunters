@@ -1,0 +1,111 @@
+"""Fix25 (Blade Dec 20 2026): Fleet 2 NEVER denies.
+
+Fleet 2 outcomes are exactly four:
+- PASS: gates passed, staged PENDING_FLEET1_REVIEW for Fleet 1.
+- POSSIBLE: real evidence (grounded PoC / passing trials) but a
+  gate did not fully pass — Fleet 1 decides.
+- UNSURE: a theory with no PoC, or evidence too weak to call.
+  "if its got a theory but no poc its not denied its unsure"
+- MORE_RESEARCH_REQUIRED: scope unverifiable, no source, cap kill,
+  pipeline/infra failure — more work could change the answer.
+
+Fleet 1 is the approval and denial side. The old denial_category
+values travel on as `fleet1_review_category` — a SUGGESTION for
+Fleet 1's review, never a Fleet 2 denial.
+"""
+
+PASS = "PASS"
+POSSIBLE = "POSSIBLE"
+UNSURE = "UNSURE"
+MORE_RESEARCH_REQUIRED = "MORE_RESEARCH_REQUIRED"
+FLEET2_OUTCOMES = (PASS, POSSIBLE, UNSURE, MORE_RESEARCH_REQUIRED)
+
+STATUS_BY_OUTCOME = {
+    PASS: "PENDING_FLEET1_REVIEW",
+    POSSIBLE: "FLEET2_POSSIBLE",
+    UNSURE: "FLEET2_UNSURE",
+    MORE_RESEARCH_REQUIRED: "FLEET2_MORE_RESEARCH_REQUIRED",
+}
+
+_RESEARCH_KINDS = {
+    "llm_cap_exhausted", "not_applicable_no_source",
+    "specialist_not_doable", "not_applicable",
+    "not_picked_no_supported_source",
+}
+_RESEARCH_MARKERS = (
+    "llm_cap_exhausted", "rate limit", "scope violation",
+    "no published in-scope", "not in-scope", "not in scope",
+    "out of scope", "out-of-scope", "chain unknown",
+    "could not resolve the chain", "wrong-chain",
+    "guideline check", "closer refused", "no in-scope address",
+    "no source", "not applicable", "not doable",
+    "pipeline error", "broadcaster refused", "broadcaster failed",
+    "seal failed", "signing", "watchdog failed",
+    "no resolvable target", "manual guideline",
+)
+
+
+def _trials_passed(trial_results):
+    return sum(1 for t in (trial_results or [])
+               if isinstance(t, dict) and t.get("passed") is True)
+
+
+def classify_fleet2_outcome(reason="", category=None, analysis=None,
+                            trial_results=None, outcome_kind=None,
+                            scope_check=None) -> dict:
+    """Map any non-PASS attempt to POSSIBLE / UNSURE /
+    MORE_RESEARCH_REQUIRED with the reason Fleet 1 needs."""
+    analysis = analysis if isinstance(analysis, dict) else {}
+    category = category if isinstance(category, dict) else {}
+    text = " ".join(str(x or "") for x in (
+        reason, outcome_kind,
+        (scope_check or {}).get("reason") if isinstance(scope_check, dict)
+        else "")).lower()
+    grounded = bool(analysis.get("grounded"))
+    has_poc = bool(str(analysis.get("simulation_poc") or "").strip())
+    passed = _trials_passed(trial_results)
+    review_category = (category.get("fleet1_review_category")
+                       or category.get("denial_category") or "")
+
+    if outcome_kind in _RESEARCH_KINDS or any(
+            m in text for m in _RESEARCH_MARKERS):
+        outcome, why = MORE_RESEARCH_REQUIRED, (
+            "Fleet 2 could not verify scope/source or hit an "
+            "infrastructure limit; the hypothesis is not disproven "
+            "and more research could change the answer")
+    elif passed >= 1 or (grounded and has_poc):
+        # Real evidence exists but a gate (math/fidelity/consensus/
+        # bug-or-nothing/admin-signer) did not fully pass.
+        outcome, why = POSSIBLE, (
+            "grounded evidence / passing trials exist but a Fleet 2 "
+            "gate did not fully pass; Fleet 1 decides")
+    else:
+        # Theory but no PoC, ungrounded analysis, repeat, or a
+        # hypothesis Fleet 2 could not establish either way.
+        outcome, why = UNSURE, (
+            "theory without a demonstrable PoC (or evidence too weak "
+            "to call); Fleet 2 is unsure, never denied")
+    return {
+        "fleet2_outcome": outcome,
+        "fleet2_outcome_reason": why,
+        "status": STATUS_BY_OUTCOME[outcome],
+        "fleet1_review_category": review_category,
+        # Legacy alias so existing Fleet 1 readers keep working; it
+        # is a review suggestion, not a Fleet 2 denial.
+        "denial_category": review_category,
+        "validity_status": category.get("validity_status",
+                                        "not_disproven"),
+    }
+
+
+def pass_outcome() -> dict:
+    return {
+        "fleet2_outcome": PASS,
+        "fleet2_outcome_reason": (
+            "all Fleet 2 gates passed; awaiting Fleet 1 approval "
+            "or denial (Fleet 1 is the approval/denial side)"),
+        "status": STATUS_BY_OUTCOME[PASS],
+        "fleet1_review_category": "READY_FOR_REVIEW",
+        "denial_category": "READY_FOR_REVIEW",
+        "validity_status": "unproven_pending_fleet1_review",
+    }

@@ -1,11 +1,15 @@
 """
-BBB Fleet 2: Bounty Hunters — Agent 9: Broadcaster (Platform Submission Formatter)
+BBB Fleet 2: Bounty Hunters — Agent 9: Broadcaster
 ==================================================================================
-Phase 6 agent. Platform Submission Formatter.
+Fix25 (Blade Dec 20 2026): what the Broadcaster posts is Fleet 2
+status/findings summaries to Neon / the dashboard payload ONLY —
+never to any external platform. It also helps the Scanner during
+discovery (enrichment summaries per listing) and formats the
+PASS package markdown for Fleet 1 / Blade (who submits by hand).
 Ensures report layout strictly matches official platform submission standards:
 - Immunefi Standard Layout (Title, Target, Severity, Impact, Vulnerability Description, Steps to Reproduce, PoC, Remediation)
 - Code4rena / Sherlock Contest Format (Griefing/Exploit Proof, Vulnerability Detail, Executable PoC, Mitigation)
-- disclose.io / Open Bug Bounty Standard (Vulnerability Type, Scope, Reproduction, Evidence Chain Hash)
+- disclose.io / Open Bug Bounty Standard (Vulnerability Type, Scope, Reproduction, Agent Hash-Chain Seal)
 
 Prepares sterile markdown so Fleet 1 can render structured, publication-grade PDFs.
 
@@ -42,8 +46,7 @@ def _extract_draft_and_poc(payload: dict) -> tuple[str, str]:
     Raises ValueError when either is missing — a submission must never
     be formatted around a placeholder draft or placeholder PoC.
     """
-    evidence = payload.get("evidence", {}) or {}
-    artifacts = evidence.get("artifacts", {}) or {}
+    artifacts = payload.get("artifacts", {}) or {}
 
     draft = (
         payload.get("draft")
@@ -83,15 +86,15 @@ def _poc_fence(poc: str) -> str:
 
 
 def _require_approved(payload: dict) -> None:
-    """Fix20: submission_ready only for Boss APPROVED 3/3. A 0/3
-    DENIED payload used to format as submission_ready True."""
+    """Fix20: submission_ready only for Boss APPROVED 3/3 (Fleet 2
+    PASS). A non-PASS payload is never submission-ready."""
     boss = payload.get("boss") or {}
     if not isinstance(boss, dict) or boss.get("verdict") != "APPROVED" \
             or boss.get("trials_passed") != 3 \
             or boss.get("consensus_trials") != 3:
         raise ValueError(
             "Broadcaster requires Boss APPROVED with 3/3 trials; "
-            "a denied/unverified package is not submission-ready.")
+            "a non-PASS/unverified package is not submission-ready.")
 
 
 def _consensus_line(payload: dict) -> str:
@@ -299,20 +302,23 @@ def format_platform_submission(payload: dict) -> str:
     )
     remediation = _remediation_text(payload)
 
-    evidence = payload.get("evidence", {}) or {}
-    bundle_id = evidence.get("bundle_id")
+    # Fix25: no Agent 12 evidence bundle. The package seal is made
+    # by Accountant/Boss/Watchdog over the per-agent hash chain;
+    # Boss stdout hash and seal hash are different proofs, both
+    # required, both labeled.
+    seal = payload.get("chain_seal") or payload.get("seal") or {}
+    if not isinstance(seal, dict):
+        seal = {}
+    bundle_id = seal.get("seal_id") or payload.get("seal_id")
     if not bundle_id or not str(bundle_id).strip():
-        raise ValueError("Broadcaster requires a real evidence bundle_id; none was provided.")
-    # Fix20: hash separation. Boss stdout hash and Evidence bundle
-    # hash are different proofs; conflating them made the bundle
-    # unverifiable from the report. Both required, both labeled.
+        raise ValueError("Broadcaster requires a real agent hash-chain seal_id; none was provided.")
     boss_hash = _real_hash(
         payload.get("verified_consensus_hash") or payload.get("verified_hash")
         or (payload.get("boss") or {}).get("verified_consensus_hash"),
         "Boss verified consensus hash")
     evidence_hash = _real_hash(
-        evidence.get("sha256_hash") or evidence.get("evidence_hash"),
-        "Evidence bundle hash")
+        seal.get("sha256_hash") or payload.get("agent_chain_head_hash"),
+        "agent hash-chain seal hash")
     sandbox_build = _real_hash(payload.get("sandbox_build_hash"),
                                "Watchdog sandbox build hash")
     sandbox_destroy = _real_hash(payload.get("sandbox_destruction_hash"),
@@ -354,9 +360,9 @@ def format_platform_submission(payload: dict) -> str:
 
 ---
 
-## 2. Chain of Evidence & Verification Proofs
-- **Evidence Bundle ID:** `{bundle_id}`
-- **Evidence Bundle SHA-256:** `{evidence_hash}`
+## 2. Agent Hash Chain & Verification Proofs
+- **Hash-Chain Seal ID:** `{bundle_id}`
+- **Hash-Chain Seal SHA-256:** `{evidence_hash}`
 - **Boss Verified Consensus Hash (trial stdout):** `{boss_hash}`
 - **Watchdog Sandbox Build Proof:** `{sandbox_build}`
 - **Watchdog Sandbox Destruction Proof:** `{sandbox_destroy}`
@@ -394,9 +400,9 @@ The following PoC was executed in the Watchdog sandbox ({consensus_line}):
 {poc}
 {fence}
 
-### Evidence
-- Bundle: {bundle_id}
-- Evidence Bundle SHA-256: `{evidence_hash}`
+### Verification
+- Seal: {bundle_id}
+- Hash-Chain Seal SHA-256: `{evidence_hash}`
 - Boss Verified Consensus Hash (trial stdout): `{boss_hash}`
 
 ### Boss 3-Trial Consensus
@@ -423,13 +429,58 @@ The following PoC was executed in the Watchdog sandbox ({consensus_line}):
 {poc}
 {fence}
 
-## Evidence
-- Bundle: {bundle_id}
-- Evidence Bundle SHA-256: `{evidence_hash}`
+## Verification
+- Seal: {bundle_id}
+- Hash-Chain Seal SHA-256: `{evidence_hash}`
 - Boss Verified Consensus Hash (trial stdout): `{boss_hash}`
 - Boss 3-Trial Consensus: {consensus_line}
 """
         return strip_internal_comments(rendered)
+
+
+def discovery_enrichment(bounty: dict) -> dict:
+    """Fix25: Broadcaster helps the Scanner — a Neon/dashboard-ready
+    enrichment summary per discovered listing. Internal only; the
+    Broadcaster never posts to external platforms."""
+    bounty = bounty if isinstance(bounty, dict) else {}
+    facts = []
+    if bounty.get("repo_url"):
+        facts.append("repo published")
+    if bounty.get("scope") or bounty.get("asset_names"):
+        facts.append("scope published")
+    if bounty.get("program_max_payout_usd") is not None:
+        facts.append("payout published")
+    market = bounty.get("fleet1_market_data") or {}
+    if market.get("matched_tokens"):
+        facts.append("Fleet 1 market match: "
+                     + ", ".join(market["matched_tokens"]))
+    return {
+        "summary": (f"{bounty.get('bounty_title') or bounty.get('bounty_id')}"
+                    f" [{bounty.get('platform') or 'unknown platform'}]: "
+                    + (", ".join(facts) if facts else "thin listing")),
+        "facts": facts,
+        "enriched_by_agent_id": AGENT_ID,
+        "enriched_by": AGENT_NAME,
+        "destination": "neon_dashboard_only",
+    }
+
+
+def status_summary(outcomes: list) -> dict:
+    """Fleet 2 status/findings summary for Neon/dashboard only.
+    Counts the four Fleet 2 outcomes; never an external post."""
+    counts = {"PASS": 0, "POSSIBLE": 0, "UNSURE": 0,
+              "MORE_RESEARCH_REQUIRED": 0}
+    for o in outcomes or []:
+        value = (o.get("fleet2_outcome") if isinstance(o, dict)
+                 else str(o or "")).upper()
+        if value in counts:
+            counts[value] += 1
+    return {"agent_id": AGENT_ID, "agent_name": AGENT_NAME,
+            "destination": "neon_dashboard_only",
+            "fleet2_outcome_counts": counts,
+            "summary": "Fleet 2 outcomes: " + ", ".join(
+                f"{k}={v}" for k, v in counts.items())
+            + " (Fleet 1 approves/denies; nothing submitted externally)"}
 
 
 async def run(comms=None, context: dict = None) -> dict:
@@ -437,11 +488,18 @@ async def run(comms=None, context: dict = None) -> dict:
     Fleet 2 Standard Agent Entrypoint.
     Formats bounty submission for platform publication.
     Returns {"error": ...} instead of formatting when required real
-    inputs are missing — the runner treats that as a denial.
+    inputs are missing — the runner stages MORE_RESEARCH_REQUIRED
+    (Fleet 2 never denies).
     """
     print(f"[{AGENT_NAME}] Phase 6: PLATFORM SUBMISSION FORMATTING started...")
 
     payload = context or {}
+    if payload.get("phase") == "discovery":
+        return {"agent_id": AGENT_ID, "agent_name": AGENT_NAME,
+                "enrichment": [discovery_enrichment(b)
+                               for b in payload.get("bounties") or []]}
+    if payload.get("phase") == "status":
+        return status_summary(payload.get("outcomes") or [])
     bounty_title = payload.get("bounty_title", "Security Finding")
     platform = payload.get("platform", "immunefi")
 
