@@ -758,7 +758,19 @@ _FETCH_DEPRIORITIZED = (
     ({"interface", "interfaces"}, -60),
     ({"node_modules", "vendor", "third_party"}, -70),
     ({"lib", "libs"}, -25),
+    # Fix26: scaffolding trees (mirror of source_analysis ranking).
+    ({"test-purposes", "test_purposes", "testhelpers", "test-helpers",
+      "testutils", "test-utils"}, -70),
+    ({"sepolia", "goerli", "holesky", "testnet", "testnets",
+      "devnet", "localnet"}, -60),
+    ({"tooling", "tools", "harness", "harnesses", "example",
+      "examples", "demo", "demos", "sample", "samples", "tasks"}, -50),
+    ({"upgrade", "upgrades", "governance-scripts", "votes",
+      "omnibus"}, -35),
 )
+_FETCH_SCAFFOLD_STEMS = ("migrations", "harness", "deployer",
+                         "voterscript", "votescript", "upgradetemplate",
+                         "faucet")
 
 
 def _scope_tokens_for_fetch(asset_names=None, scope=None):
@@ -815,6 +827,9 @@ def rank_fetch_candidates(paths, asset_names=None, scope=None,
             score -= 70; reasons.append("test file")
         if re.match(r"^I[A-Z]", stem):
             score -= 50; reasons.append("interface-style name")
+        if any(stem_norm == t or stem_norm.endswith(t)
+               for t in _FETCH_SCAFFOLD_STEMS):
+            score -= 60; reasons.append("scaffolding file name")
         if any(c in ("contracts", "src", "programs", "program")
                for c in low[:-1]):
             score += 10; reasons.append("source tree")

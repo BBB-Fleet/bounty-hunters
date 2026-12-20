@@ -48,6 +48,7 @@ import hashlib
 import inspect
 import json
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from urllib.parse import urlparse
 
@@ -74,8 +75,8 @@ from agents.b2_11_closer import run as run_b2_closer            # Agent 11: Clos
 from core.bounty_comms import BountyComms
 from core.bounty_shared_config import SPECIALIST_MAPPING, ATTEMPT_EPOCH
 from core.target_intake import resolve_target
-from core.source_analysis import analyze_source
-from core.doability import match_specialist, preflight_doability
+from core.source_analysis import analyze_source, cleared_files_at_commit
+from core.doability import match_specialist, preflight_doability, preflight_with_fallback
 from core.finding_severity import assess_finding_severity
 from core.report_text import (
     chain_is_unknown,
@@ -93,7 +94,7 @@ from core.agent_chain import (
     verify_chain)
 from core.fleet2_outcome import (
     PASS, POSSIBLE, UNSURE, MORE_RESEARCH_REQUIRED,
-    classify_fleet2_outcome, pass_outcome)
+    classify_fleet2_outcome, pass_outcome, OUTCOME_FIELD_KEYS)
 from core.practice_arena_fleet2 import (
     get_daily_practice_target,
     review_and_file_practice_submission,
@@ -244,6 +245,12 @@ def _manual_bounty_from_url(url: str) -> dict:
 
 # ─── Helper: Select Specialist Based on Bounty ──────────────────────────
 
+def _has_rust_source(target) -> bool:
+    return any(str((f or {}).get("path") or "").lower().endswith(".rs")
+               for f in ((target or {}).get("source_files") or [])
+               if isinstance(f, dict))
+
+
 def _has_evm_source(target) -> bool:
     """True when fetched source includes a Solidity/Vyper file."""
     for f in (target or {}).get("source_files") or []:
@@ -276,7 +283,13 @@ def select_specialist_agent(bounty: dict, target: dict = None):
     if asset_class in ("website_app", "node_software") \
             and not _has_evm_source(target):
         return None, "not_applicable", None
-    if asset_class == "solana_program":
+    # Fix26: the pre-flight's assigned specialist (routed by fetched
+    # source, with fallback) wins. solana_program only forces Agent 6
+    # when Rust source was actually fetched — Stargate was tagged
+    # solana_program while its fetched repo was Solidity.
+    _pre_assigned = bounty.get("assigned_agent_id")
+    if asset_class == "solana_program" and _pre_assigned is None \
+            and _has_rust_source(target):
         name, run_fn = SPECIALIST_BY_ID[6]
         return 6, name, run_fn
     assigned = bounty.get("assigned_agent_id") or (
@@ -596,6 +609,7 @@ def _fleet1_payload_fields(analysis=None, specialist_summary=None,
     return {
         "fleet2_outcome": outcome.get("fleet2_outcome", UNSURE),
         "fleet2_outcome_reason": outcome.get("fleet2_outcome_reason", ""),
+        **{k: outcome.get(k) for k in OUTCOME_FIELD_KEYS},
         "fleet1_review_category": (
             outcome.get("fleet1_review_category")
             or category.get("fleet1_review_category")
@@ -1009,6 +1023,10 @@ async def _stage_outcome(comms: BountyComms, bounty: dict, target: dict, reason:
         "outcome_kind": outcome_kind or fleet2_outcome.lower(),
         "fleet2_outcome": fleet2_outcome,
         "fleet2_outcome_reason": _outcome["fleet2_outcome_reason"],
+        **{k: _outcome.get(k) for k in OUTCOME_FIELD_KEYS},
+        # Fix26: files a clean NO_FINDING review cleared at this commit.
+        "cleared_files": (list((src_analysis or {}).get("excerpt_files") or [])
+                          if _outcome.get("reviewed_no_finding") else []),
         "status": status,
         "specialist": specialist_summary,
         "agent_name": specialist_summary.get("agent_name", ""),
@@ -1121,6 +1139,7 @@ async def _stage_outcome(comms: BountyComms, bounty: dict, target: dict, reason:
                "agent_name": specialist_summary.get("agent_name", ""),
                "outcome_kind": outcome_kind or fleet2_outcome.lower(),
                "fleet1_review_category": _outcome["fleet1_review_category"],
+               **{k: _outcome.get(k) for k in OUTCOME_FIELD_KEYS},
                "denial_category": _category["denial_category"],
                "validity_status": _category["validity_status"],
                "triple_verification": verifications,
@@ -1419,7 +1438,10 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     # target file/function surface.
     match = bounty.get("specialist_match") or match_specialist(bounty)
     bounty["specialist_match"] = match
-    preflight = preflight_doability(bounty, target, match)
+    # Fix26: fetched source language corrects the listing match, and
+    # a specialist that finds nothing in its domain hands off to the
+    # next fitting one (Agent 7 last for EVM code).
+    preflight = preflight_with_fallback(bounty, target, match)
     bounty["_preflight"] = preflight
     if not preflight.get("doable"):
         agent_id = preflight.get("agent_id")
@@ -1460,6 +1482,44 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
                     str(preflight.get("reason") or "")],
                 "preflight": preflight,
             },
+            root_cause=_root_cause_chain(target, None, reason),
+        )
+    # Fix26: rest a bounty whose core files were all cleared by clean
+    # NO_FINDING reviews at this exact commit. Re-reading the same
+    # files burned 20+ tries on one program; it resumes by itself when
+    # the repo commit changes. No try, no LLM cap spent.
+    _commit = str(target.get("repo_commit") or "")
+    _cleared = cleared_files_at_commit(prior_attempts, _commit)
+    _core = [str(f.get("path") or "") for f in (target.get("source_files") or [])
+             if isinstance(f, dict)
+             and str(f.get("path") or "").lower().endswith((".sol", ".vy", ".rs"))
+             and not re.search(r"(^|/)(test|tests|mock|mocks|interfaces?|script|scripts|"
+                               r"test-purposes|lib|node_modules)(/|$)",
+                               str(f.get("path") or "").lower())]
+    if _core and _cleared and all(pth in _cleared for pth in _core):
+        reason = (f"Rested: all {len(_core)} core source file(s) were cleared by "
+                  f"prior no-finding reviews at commit {_commit[:12]}; resumes "
+                  f"when the code changes (not applicable until then)")
+        what_tried = _intake_what_tried(bounty, target) + [
+            f"cleared files at this commit: {len(_cleared)}",
+            "no LLM analysis run, no PoC attempted, no try/cap burned",
+        ]
+        print(f"[PIPELINE] {bounty_id}: {reason}")
+        return await _stage_outcome(
+            comms, bounty, target, reason,
+            poc_code=_not_applicable_artifact(reason, bounty, what_tried),
+            cycle_index=cycle_index, attempt_count=attempt_count,
+            specialist={"agent_id": preflight.get("agent_id"),
+                        "agent_name": "not run",
+                        "routed_specialist": preflight.get("specialist") or ""},
+            attempt_started_at=attempt_started_at,
+            outcome_kind="not_applicable",
+            does_not_count_toward_attempt_cap=True,
+            what_tried=what_tried, trial_results=[],
+            trial_results_reason="no trials ran: bounty rested (files cleared)",
+            source_analysis={"grounded": False, "confidence": 0.0,
+                             "llm_error": None,
+                             "validation_notes": [reason]},
             root_cause=_root_cause_chain(target, None, reason),
         )
     bounty["assigned_agent_id"] = preflight["agent_id"]

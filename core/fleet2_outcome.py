@@ -45,6 +45,65 @@ _RESEARCH_MARKERS = (
 )
 
 
+# Fix26 (Blade Dec 20): three separate fields so an execution gate is
+# never read as a final rejection. A PDF that said "NOT DENIED" over a
+# "Fleet 1 denial (DENIED_VALIDITY)" heading came from one field doing
+# three jobs.
+#   candidate_status: what Fleet 2 thinks of the candidate
+#   execution_gate:   which gate stopped execution (PASSED if none)
+#   fleet1_verdict:   Fleet 1's final call; Fleet 2 always writes
+#                     NOT_YET_REVIEWED (only Fleet 1 changes it)
+NO_FINDING = "NO_FINDING"   # candidate_status only; fleet2_outcome stays UNSURE
+OUTCOME_FIELD_KEYS = ("candidate_status", "execution_gate",
+                      "fleet1_verdict", "reviewed_no_finding")
+
+_GATE_RULES = (
+    (("llm_cap_exhausted", "rate limit"), "BLOCKED_LLM_CAP"),
+    (("bounty issue", "bounty_issue", "scope unverified"),
+     "BLOCKED_SCOPE_UNVERIFIED"),
+    (("not in-scope", "not in scope", "out of scope", "out-of-scope",
+      "no published in-scope", "no in-scope address", "guideline check",
+      "manual guideline", "scope violation", "closer refused"),
+     "BLOCKED_SCOPE_UNVERIFIED"),
+    (("chain unknown", "could not resolve the chain", "wrong-chain"),
+     "BLOCKED_CHAIN_UNKNOWN"),
+    (("no source", "not applicable", "no solidity", "no rust",
+      "no supported source"), "BLOCKED_NO_SOURCE"),
+    (("not doable", "specialist"), "BLOCKED_SPECIALIST_PREFLIGHT"),
+    (("fidelity", "interface", "unit mix"), "BLOCKED_SIMULATION_FIDELITY"),
+    (("consensus", "trial"), "BLOCKED_CONSENSUS"),
+    (("no real poc", "ungrounded", "confidence too low"), "BLOCKED_NO_POC"),
+    (("pipeline error", "watchdog failed", "broadcaster", "seal failed",
+      "signing"), "BLOCKED_PIPELINE_ERROR"),
+)
+
+
+def execution_gate_for(text, outcome_kind=None):
+    low = f"{text or ''} {outcome_kind or ''}".lower()
+    for markers, gate in _GATE_RULES:
+        if any(m in low for m in markers):
+            return gate
+    return "BLOCKED_OTHER"
+
+
+def is_reviewed_no_finding(analysis, outcome_kind=None, text=""):
+    """The LLM actually read the code and reported nothing: a response
+    came back (provider set, no error), confidence ~0, not grounded.
+    That is a clean "nothing here", not an infrastructure failure."""
+    a = analysis if isinstance(analysis, dict) else {}
+    if outcome_kind in ("llm_cap_exhausted",) or "rate limit" in str(text).lower():
+        return False
+    if a.get("grounded") or a.get("llm_error"):
+        return False
+    if not (a.get("llm_provider") or a.get("llm_model")):
+        return False
+    try:
+        conf = float(a.get("confidence") or 0)
+    except (TypeError, ValueError):
+        conf = 0.0
+    return conf <= 0.1
+
+
 def _trials_passed(trial_results):
     return sum(1 for t in (trial_results or [])
                if isinstance(t, dict) and t.get("passed") is True)
@@ -85,7 +144,17 @@ def classify_fleet2_outcome(reason="", category=None, analysis=None,
         outcome, why = UNSURE, (
             "theory without a demonstrable PoC (or evidence too weak "
             "to call); Fleet 2 is unsure, never denied")
+    no_finding = is_reviewed_no_finding(analysis, outcome_kind, text)
+    if no_finding and outcome == UNSURE:
+        why = ("the specialist's analysis read the fetched code and "
+               "reported no actionable finding in the files it reviewed; "
+               "those files are recorded so later tries read others")
     return {
+        "candidate_status": NO_FINDING if (no_finding and outcome == UNSURE)
+                            else outcome,
+        "execution_gate": execution_gate_for(text, outcome_kind),
+        "fleet1_verdict": "NOT_YET_REVIEWED",
+        "reviewed_no_finding": bool(no_finding and outcome == UNSURE),
         "fleet2_outcome": outcome,
         "fleet2_outcome_reason": why,
         "status": STATUS_BY_OUTCOME[outcome],
@@ -100,6 +169,10 @@ def classify_fleet2_outcome(reason="", category=None, analysis=None,
 
 def pass_outcome() -> dict:
     return {
+        "candidate_status": PASS,
+        "execution_gate": "PASSED",
+        "fleet1_verdict": "NOT_YET_REVIEWED",
+        "reviewed_no_finding": False,
         "fleet2_outcome": PASS,
         "fleet2_outcome_reason": (
             "all Fleet 2 gates passed; awaiting Fleet 1 approval "

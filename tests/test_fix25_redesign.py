@@ -52,7 +52,7 @@ class RosterTest(unittest.TestCase):
     def test_no_agent_12_or_99_anywhere(self):
         self.assertEqual(sorted(AGENTS), list(range(1, 12)))
         self.assertEqual(sorted(AGENT_NAMES), list(range(1, 12)))
-        self.assertEqual(ATTEMPT_EPOCH, "fix25")
+        self.assertEqual(ATTEMPT_EPOCH, "fix26")
         for bad in (12, 99):
             with self.assertRaises(ValueError):
                 AgentComms(bad, "ghost")

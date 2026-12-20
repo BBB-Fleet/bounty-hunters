@@ -254,3 +254,141 @@ def preflight_doability(bounty, target, match=None):
                        "external surface to audit/PoC"),
             "target_file": chosen[0], "target_function": chosen[1],
             "candidates": [f"{p}:{n}" for p, n in candidates[:10]]}
+
+
+# ---------------------------------------------------------------------------
+# Fix26 (Blade Dec 20): route by FETCHED code, with specialist fallback.
+#
+# match_specialist() reads listing text only, so one word ("solana",
+# "bridge") anywhere in a long scope list picked the specialist even
+# when the fetched repo was something else (Solidity repo -> Solana
+# Ghost; oracle contracts -> Bridge). The specialist then said "not
+# doable" and the bounty was dropped with no second opinion.
+#
+# Now: the fetched source decides the language family (Rust/Anchor ->
+# Agent 6, Solidity/Vyper -> EVM agents 3/4/5/7), the listing match is
+# kept only when it fits that family, and when the routed specialist
+# finds no surface in its domain the next fitting specialist gets the
+# same source, ending with Agent 7 (general EVM, accepts any external
+# state-changing function). Still deterministic, no LLM, no network.
+# ---------------------------------------------------------------------------
+
+_EVM_IDS = (3, 4, 5, 7)
+
+
+def source_language_family(target):
+    """'evm' | 'solana' | 'mixed' | 'none' from the fetched files."""
+    files = _source_files(target)
+    sol = sum(1 for p, _c in files if p.lower().endswith((".sol", ".vy")))
+    rust = 0
+    for p, c in files:
+        if p.lower().endswith(".rs"):
+            rust += 1
+    anchor = any(("anchor_lang" in c or "solana_program" in c
+                  or "declare_id!" in c)
+                 for p, c in files if p.lower().endswith(".rs"))
+    if sol and (rust and anchor):
+        return "mixed"
+    if sol:
+        return "evm"
+    if rust:
+        return "solana"
+    return "none"
+
+
+def _keyword_order(bounty, target):
+    """EVM specialists ordered by keyword hits in fetched function
+    names + listing text; Agent 7 always last (general fallback)."""
+    text = _text_of(bounty)
+    names = " ".join(m.group(1).lower()
+                     for _p, c in _source_files(target)
+                     for m in _FUNC_RE.finditer(c or ""))
+    scored = []
+    for aid in (3, 4, 5):
+        kws = SPECIALIST_CAPABILITIES[aid]["keywords"]
+        hits = sum(1 for k in kws if k in names) * 2 + sum(
+            1 for k in kws if k in text)
+        scored.append((hits, aid))
+    scored.sort(key=lambda t: (-t[0], t[1]))
+    return [aid for hits, aid in scored if hits > 0] + [7]
+
+
+def route_by_source(bounty, target, match=None):
+    """Listing match corrected by the fetched code's language family.
+
+    Returns (match, route_note). The listing match is kept when it
+    fits the fetched language; otherwise it is replaced and the note
+    says why, so the payload shows the reroute."""
+    match = dict(match or match_specialist(bounty))
+    family = source_language_family(target)
+    aid = match.get("agent_id")
+    if family == "evm" and (aid == 6 or aid is None):
+        new = _keyword_order(bounty, target)[0]
+        cap = SPECIALIST_CAPABILITIES[new]
+        note = (f"rerouted by fetched source: Solidity/Vyper files "
+                f"fetched, listing match was "
+                f"{'Agent 6 Solana Ghost' if aid == 6 else 'none'} "
+                f"-> Agent {new} {cap['label']}")
+        return ({"agent_id": new, "specialist": cap["name"],
+                 "matched_on": "fetched source language",
+                 "reason": note}, note)
+    if family == "solana" and aid in _EVM_IDS:
+        cap = SPECIALIST_CAPABILITIES[6]
+        note = (f"rerouted by fetched source: Rust/Anchor files "
+                f"fetched, listing match was Agent {aid} -> "
+                f"Agent 6 Solana Ghost")
+        return ({"agent_id": 6, "specialist": cap["name"],
+                 "matched_on": "fetched source language",
+                 "reason": note}, note)
+    return match, ""
+
+
+def preflight_with_fallback(bounty, target, match=None):
+    """Pre-flight with source-language routing and fallback.
+
+    1. Correct the listing match by fetched source language.
+    2. Pre-flight the routed specialist.
+    3. If it found no surface in its domain (or the wrong language),
+       try the next fitting specialist on the same fetched source,
+       ending with Agent 7 for EVM code.
+    The returned verdict records every specialist tried."""
+    routed, note = route_by_source(bounty, target, match)
+    tried = []
+    first = preflight_doability(bounty, target, routed)
+    tried.append({"agent_id": first.get("agent_id"),
+                  "doable": bool(first.get("doable")),
+                  "reason": first.get("reason", "")})
+    if first.get("doable") or routed.get("agent_id") is None:
+        first["route_note"] = note
+        first["specialists_tried"] = tried
+        return first
+    family = source_language_family(target)
+    order = []
+    if family in ("evm", "mixed"):
+        order = [a for a in _keyword_order(bounty, target)
+                 if a != routed.get("agent_id")]
+    if family in ("solana", "mixed") and routed.get("agent_id") != 6:
+        order.append(6)
+    for aid in order:
+        cap = SPECIALIST_CAPABILITIES[aid]
+        alt = {"agent_id": aid, "specialist": cap["name"],
+               "matched_on": "fallback after pre-flight",
+               "reason": f"fallback -> Agent {aid} {cap['label']}"}
+        res = preflight_doability(bounty, target, alt)
+        tried.append({"agent_id": aid, "doable": bool(res.get("doable")),
+                      "reason": res.get("reason", "")})
+        if res.get("doable"):
+            res["reason"] = (f"{res['reason']} (fallback after Agent "
+                             f"{routed.get('agent_id')}: "
+                             f"{first.get('reason', '')})")
+            res["route_note"] = note
+            res["specialists_tried"] = tried
+            return res
+    first["route_note"] = note
+    first["specialists_tried"] = tried
+    if len(tried) > 1:
+        first["reason"] = (f"{first.get('reason', '')}; also tried "
+                           + ", ".join(f"Agent {t['agent_id']}"
+                                       for t in tried[1:])
+                           + " - none found a surface")
+    return first

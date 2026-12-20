@@ -244,7 +244,22 @@ _DEPRIORITIZED_COMPONENTS = (
     ({"node_modules", "vendor", "third_party", "third-party"},
      -70, "vendored tree"),
     ({"lib", "libs"}, -25, "lib tree (usually dependencies)"),
+    # Fix26: scaffolding that bounties rarely pay for. Lido's
+    # excerpts came from tooling/sepolia/ and upgrade/ trees instead
+    # of the core contracts; PoH's included test-purposes/.
+    ({"test-purposes", "test_purposes", "testhelpers", "test-helpers",
+      "testutils", "test-utils"}, -70, "test-helper tree"),
+    ({"sepolia", "goerli", "holesky", "testnet", "testnets",
+      "devnet", "localnet"}, -60, "testnet tooling tree"),
+    ({"tooling", "tools", "harness", "harnesses", "example",
+      "examples", "demo", "demos", "sample", "samples"}, -50,
+     "tooling/example tree"),
+    ({"upgrade", "upgrades", "governance-scripts", "votes",
+      "omnibus"}, -35, "upgrade/vote scaffolding tree"),
 )
+# Fix26: file stems that are scaffolding wherever they live.
+_SCAFFOLD_STEMS = ("migrations", "harness", "deployer", "voterscript",
+                   "votescript", "upgradetemplate", "faucet")
 _VERSION_COMPONENT_RE = re.compile(r"^v?\d+(?:\.\d+){1,3}$")
 _EMBEDDED_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
 _DECLARED_TYPE_RE = re.compile(
@@ -379,6 +394,10 @@ def _file_scope_score(path: str, content: str, scope_tokens: set,
     if re.match(r"^I[A-Z]", stem):
         score -= 50
         reasons.append("interface-style name")
+    if any(stem_norm == t or stem_norm.endswith(t)
+           for t in _SCAFFOLD_STEMS):
+        score -= 60
+        reasons.append("scaffolding file name")
     if any(c in ("contracts", "src", "programs", "program")
            for c in low_components[:-1]):
         score += 10
@@ -708,6 +727,18 @@ def _file_context_excerpt(content: str, first_fn_line: int) -> str:
     return "--- file context (declaration/state) ---\n" + text
 
 
+def cleared_files_at_commit(prior_attempts, repo_commit) -> set:
+    """Fix26: files prior clean NO_FINDING reviews cleared at this
+    exact commit. A new commit clears nothing (code changed)."""
+    if not repo_commit:
+        return set()
+    out = set()
+    for p in prior_attempts or []:
+        if isinstance(p, dict) and p.get("repo_commit") == repo_commit:
+            out.update(str(f) for f in (p.get("cleared_files") or []) if f)
+    return out
+
+
 def _select_excerpts(target: dict, bounty: dict, prior_attempts=None,
                      attempt_count: int = 1) -> dict:
     """Scope-ranked whole-function-body excerpts for the prompt.
@@ -735,6 +766,8 @@ def _select_excerpts(target: dict, bounty: dict, prior_attempts=None,
     candidate_file = str((preflight or {}).get("target_file") or "")
     candidate_fn = str((preflight or {}).get("target_function") or "")
     scope_tokens = _scope_name_tokens(target, bounty)
+    cleared = cleared_files_at_commit(prior_attempts,
+                                      str(target.get("repo_commit") or ""))
     by_path = {}
     ranked = []
     for f in source_files:
@@ -742,6 +775,9 @@ def _select_excerpts(target: dict, bounty: dict, prior_attempts=None,
         content = str(f.get("content") or "")
         by_path[path] = content
         score, reasons = _file_scope_score(path, content, scope_tokens)
+        if path in cleared:
+            score -= 90
+            reasons.append("cleared by a prior no-finding review at this commit")
         ranked.append({"path": path, "score": score,
                        "reasons": reasons, "content": content})
     # Steering candidate: doability picks its candidate in fetched

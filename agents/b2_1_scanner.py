@@ -60,6 +60,7 @@ from core.target_intake import (
     _extract_addresses, match_org_repo, scope_repo_candidates,
     verify_repo_source)
 from core.doability import match_specialist
+from core.bounty_issue import parse_issue_url, pick_bounty_issue
 
 AGENT_ID = 1
 AGENT_NAME = "B2 Scanner"
@@ -888,6 +889,60 @@ async def _resolve_org_repos(session, raws, limit=ORG_RESOLUTION_LIMIT):
     return raws
 
 
+
+async def _gh_api_json(session, url):
+    """GitHub API GET with the fleet token when present; None on failure."""
+    headers = {"Accept": "application/vnd.github+json"}
+    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        async with session.get(url, headers=headers,
+                               timeout=aiohttp.ClientTimeout(
+                                   total=REQUEST_TIMEOUT)) as resp:
+            if resp.status != 200:
+                _log(f"GET {url} -> HTTP {resp.status}")
+                return None
+            return await resp.json(content_type=None)
+    except Exception as e:
+        _log(f"GET {url} failed ({type(e).__name__}: {e})")
+        return None
+
+
+async def _verify_github_bounty_issues(session, raws):
+    """Fix26: a listing whose program URL is a GitHub issue must point
+    at the bounty issue that covers the audited repo. Wrong sibling
+    issue -> adopt the right one from the same repo; none -> record
+    scope as unverified (never guessed). Linked contract files become
+    scope hints so the right files rank first."""
+    repo_issue_cache = {}
+    for raw in raws:
+        parsed = parse_issue_url(raw.get("platform_url"))
+        if not parsed or not raw.get("repo_url"):
+            continue
+        owner, repo, number = parsed
+        listed = await _gh_api_json(
+            session, f"https://api.github.com/repos/{owner}/{repo}/issues/{number}")
+        key = f"{owner}/{repo}".lower()
+        if key not in repo_issue_cache:
+            repo_issue_cache[key] = await _gh_api_json(
+                session, f"https://api.github.com/repos/{owner}/{repo}/issues"
+                         f"?state=open&per_page=100") or []
+        verdict = pick_bounty_issue(raw["repo_url"], listed,
+                                    repo_issue_cache[key])
+        raw["bounty_issue"] = verdict
+        raw["bounty_issue_verified"] = verdict["verified"]
+        if verdict["verified"] and verdict.get("issue_url"):
+            raw["platform_url"] = verdict["issue_url"]
+            scope = list(raw.get("scope") or [])
+            for path in verdict.get("scope_files") or []:
+                if path not in scope:
+                    scope.append(path)
+            raw["scope"] = scope
+            raw["has_scope"] = bool(scope)
+        _log(f"bounty issue {raw.get('bounty_id')}: {verdict['reason']}")
+    return raws
+
 async def _get_json(session: aiohttp.ClientSession, url: str):
     """GET + parse JSON. Returns parsed object or None on ANY failure (fail closed)."""
     try:
@@ -1045,6 +1100,7 @@ async def _fetch_disclose(session, api_url, tier_name, reason, platform_key):
         if raw["bounty_id"] not in seen:
             seen.add(raw["bounty_id"])
             programs.append(raw)
+    await _verify_github_bounty_issues(session, programs)
     _log(f"disclose.io: {len(eligible)} eligible, "
          f"{sum(1 for r in programs if r.get('repo_url'))} with repo, "
          f"returning {len(programs)}")

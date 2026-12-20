@@ -362,13 +362,22 @@ def _build_payload(provider, model, prompt, system_prompt, temperature,
     return payload
 
 
+# Fix26: pacing is configurable and defaults higher so the free-tier
+# per-minute limits last a whole run instead of one bounty burning the
+# cap (Proof of Humanity try 2 died on LLM_CAP_EXHAUSTED).
+try:
+    _MIN_INTERVAL_S = max(0.0, float(os.getenv("FLEET2_LLM_MIN_INTERVAL_S", "4")))
+except ValueError:
+    _MIN_INTERVAL_S = 4.0
+
+
 async def _pace():
-    """Keep >=2s between LLM requests (existing fleet pacing)."""
+    """Keep >= FLEET2_LLM_MIN_INTERVAL_S (default 4s) between LLM requests."""
     global last_request_time
     current_time = time.time()
     time_since_last = current_time - last_request_time
-    if time_since_last < 2.0:
-        await asyncio.sleep(2.0 - time_since_last)
+    if time_since_last < _MIN_INTERVAL_S:
+        await asyncio.sleep(_MIN_INTERVAL_S - time_since_last)
     last_request_time = time.time()
 
 

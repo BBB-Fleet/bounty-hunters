@@ -175,6 +175,15 @@ def check_program_guidelines(payload: dict) -> dict:
     bounty = payload.get("bounty") or {}
     if not isinstance(bounty, dict):
         bounty = {}
+    # Fix26: a GitHub-issue bounty that does not cover the audited
+    # repo is not scope proof, whatever other basis exists.
+    _issue = bounty.get("bounty_issue") or target.get("bounty_issue")
+    if isinstance(_issue, dict) and _issue.get("verified") is False:
+        return {"guideline_check": "UNAVAILABLE", "in_scope": False,
+                "scope_basis": "bounty_issue_unverified",
+                "reason": ("Scope unverified: " + str(_issue.get("reason") or
+                           "the program's bounty issue does not cover the audited repo")
+                           + " - manual guideline check required by Blade / Fleet 1.")}
     contract_address = str(target.get("contract_address") or "").lower()
     in_scope = [str(a).lower() for a in (target.get("in_scope_addresses") or [])]
     # Published address list vetoes an off-list target address.
