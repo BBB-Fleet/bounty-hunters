@@ -46,7 +46,8 @@ def _trial_passed(trial) -> bool:
 
 
 def validate_bug_or_nothing(analysis, poc_code, trial_results,
-                            finding) -> tuple:
+                            finding, foundry=None,
+                            require_foundry=False) -> tuple:
     """Return ``(ok, missing)`` — ``missing`` names every absent piece
     in report order; ``ok`` is True only when nothing is missing."""
     analysis = analysis or {}
@@ -87,5 +88,12 @@ def validate_bug_or_nothing(analysis, poc_code, trial_results,
     trials = trial_results or []
     if not any(_trial_passed(t) for t in trials):
         missing.append("at least one passed trial")
+
+    # Fix27: on EVM code a Python simulation is never proof by itself.
+    # A Foundry test against the REAL source at the recorded commit
+    # must have passed 3/3 identical runs.
+    if require_foundry and not (foundry or {}).get("verified"):
+        why = (foundry or {}).get("reason") or "not attempted"
+        missing.append(f"real Solidity execution (Foundry test on real source): {why}")
 
     return (not missing, missing)

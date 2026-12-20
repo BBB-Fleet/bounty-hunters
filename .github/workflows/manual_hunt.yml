@@ -35,6 +35,11 @@ jobs:
         with:
           python-version: '3.12'
       - run: pip install -r requirements.txt
+      # Fix27: Foundry for real-source Solidity PoCs (local EVM only).
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: stable
       - name: "Targeted Hunt (Runner Engine)"
         run: python run_bounty_16_cycles.py
         env:

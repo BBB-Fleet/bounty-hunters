@@ -216,7 +216,7 @@ class TestEpoch(unittest.TestCase):
         if os.getenv("FLEET2_ATTEMPT_EPOCH"):
             self.skipTest("epoch overridden by env")
         from core.bounty_shared_config import ATTEMPT_EPOCH
-        self.assertEqual(ATTEMPT_EPOCH, "fix26")
+        self.assertEqual(ATTEMPT_EPOCH, "fix27")
 
 
 if __name__ == "__main__":

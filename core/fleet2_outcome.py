@@ -59,6 +59,7 @@ OUTCOME_FIELD_KEYS = ("candidate_status", "execution_gate",
 
 _GATE_RULES = (
     (("llm_cap_exhausted", "rate limit"), "BLOCKED_LLM_CAP"),
+    (("real solidity execution", "foundry"), "BLOCKED_SOLIDITY_UNVERIFIED"),
     (("bounty issue", "bounty_issue", "scope unverified"),
      "BLOCKED_SCOPE_UNVERIFIED"),
     (("not in-scope", "not in scope", "out of scope", "out-of-scope",

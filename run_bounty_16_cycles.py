@@ -87,6 +87,7 @@ from core.report_text import (
     strip_internal_comments,
 )
 from core.finding_gate import validate_bug_or_nothing
+from core.foundry_runner import verify_with_foundry
 from core.denial_category import (
     admin_signer_assessment, classify_denial, ready_for_review)
 from core.agent_chain import (
@@ -1932,8 +1933,25 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     # (class + hypothesis), its file/function, its impact, a
     # justified severity, and a runnable asserting PoC with a passed
     # trial. Anything missing stages POSSIBLE/UNSURE, listing pieces.
+    # Fix27: real Solidity proof. On EVM source, author + run a Foundry
+    # test against the real repo at the recorded commit (3 identical
+    # runs, local EVM, no network). Python simulation alone can no
+    # longer reach Fleet 1 as proof.
+    _needs_foundry = _has_evm_source(target) and bool(analysis.get("grounded"))
+    foundry_res = None
+    if _needs_foundry:
+        try:
+            foundry_res = await verify_with_foundry(analysis, target, bounty)
+        except Exception as e:  # never crash the run; record honestly
+            foundry_res = {"attempted": True, "verified": False,
+                           "stage": "error", "reason": f"Foundry step error: {e}"}
+        analysis["foundry"] = foundry_res
+        print(f"[PIPELINE] Foundry {bounty_id}: verified="
+              f"{foundry_res.get('verified')} stage={foundry_res.get('stage')} "
+              f"- {foundry_res.get('reason')}")
     bug_ok, bug_missing = validate_bug_or_nothing(
-        analysis, poc_code, triple_run_results, finding)
+        analysis, poc_code, triple_run_results, finding,
+        foundry=foundry_res, require_foundry=_needs_foundry)
     if not bug_ok:
         gate_reason = ("Bug-or-nothing gate failed — missing: "
                        + "; ".join(bug_missing))
@@ -2218,6 +2236,10 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             "submitted_to_neon_by": AGENT_NAMES[11],
             **chain.to_payload(),
             "poc_code": poc_code,
+            # Fix27: the real-source Foundry proof (test + 3 runs).
+            "foundry": analysis.get("foundry"),
+            "foundry_test": (analysis.get("foundry") or {}).get("test_code", ""),
+            "foundry_verified": bool((analysis.get("foundry") or {}).get("verified")),
             "trial_results": triple_run_results,
             "source_analysis": analysis,
             "analysis": analysis,
