@@ -986,7 +986,8 @@ def _iter_sources():
 def _raw(program_name, platform_url, reward, vulnerability_type, repo_url,
           tier_name, bounty_id, has_scope=False, has_onchain_target=False,
           scope=None, github_org_url="", asset_names=None,
-          repo_source="", repo_resolution="", asset_types=None):
+          repo_source="", repo_resolution="", asset_types=None,
+          program_slug="", scope_url="", scope_meta=None):
     """One raw program dict, in the shape normalize_bounty() expects.
 
     Carries every measured fact the source published: repo (or org
@@ -1012,6 +1013,10 @@ def _raw(program_name, platform_url, reward, vulnerability_type, repo_url,
         "has_scope": bool(has_scope or scope),
         "has_onchain_target": bool(has_onchain_target),
         "bounty_id": bounty_id,
+        "program_slug": program_slug,
+        "scope_url": scope_url,
+        "scope_meta": scope_meta or {},
+        "scope_onchain": None,
     }
 
 
@@ -1228,101 +1233,35 @@ async def _fetch_bugcrowd(session, api_url, tier_name, reason, platform_key):
 
 
 async def _fetch_immunefi(session, api_url, tier_name, reason, platform_key):
-    data = await _get_json(session, api_url)
-    if not isinstance(data, list):
-        _log("immunefi: unexpected payload (not a list); returning []")
+    # Fix28 workflow: listing flight payload, not public-api guesswork.
+    from core.scanner_scope import parse_immunefi_listing, immunefi_active
+    page = await _get_text(session, api_url)
+    if not page:
         return []
-    now = datetime.now(timezone.utc)
+    items = [i for i in parse_immunefi_listing(page) if immunefi_active(i)]
     programs = []
-    for item in data:
-        if not isinstance(item, dict):
-            continue
-        if item.get("isPaused") or item.get("inviteOnly"):
-            continue
-        end = _parse_iso_datetime(item.get("endDate"))
-        if end is not None and end < now:
-            continue
+    for item in items:
         slug = item.get("slug") or _slugify(item.get("project", ""))
         name = item.get("project") or slug
-        has_onchain_target = False
-        scope, asset_names, asset_types = [], [], []
-        for asset in item.get("assets") or []:
-            if not isinstance(asset, dict):
-                continue
-            if asset.get("type") == "smart_contract" \
-                    or _extract_addresses(asset.get("url") or ""):
-                has_onchain_target = True
-            if asset.get("type") and asset["type"] not in asset_types:
-                asset_types.append(str(asset["type"]))
-            description = str(asset.get("description") or "").strip()
-            if description and description not in asset_names:
-                asset_names.append(description)
-            label = _scope_label(asset)
-            if label and label not in scope:
-                scope.append(label)
-        repo_url = ""
-        github_org_url = ""
-        if item.get("githubUrl"):
-            repo_url = _github_repo_url(item["githubUrl"])
-            if not repo_url:
-                github_org_url = _github_org_url(item["githubUrl"])
-        if not repo_url:
-            for asset in item.get("assets") or []:
-                if not isinstance(asset, dict):
-                    continue
-                candidate = asset.get("url") or ""
-                if "github.com" in candidate:
-                    repo_url = _github_repo_url(candidate)
-                    if repo_url:
-                        break
-                    github_org_url = github_org_url or _github_org_url(candidate)
-        if not repo_url:
-            # Repo links in the program's own overview/rules text.
-            overview = " ".join(str(item.get(k) or "") for k in (
-                "programOverview", "description", "outOfScopeAndRules",
-                "rewardsBody"))
-            repo_url = _pick_github_repo(
-                _extract_github_repos(overview), name,
-                corroboration_text=" ".join(scope + asset_names))
-            if repo_url:
-                github_org_url = ""
         programs.append(_raw(
             program_name=name,
             platform_url=f"https://immunefi.com/bug-bounty/{slug}/",
-            reward=_parse_money(item.get("maxBounty"))
-                   or _extract_payout_from_obj(item),
-            # Fix20: derived from assets/scope, not the platform.
-            vulnerability_type=derive_vulnerability_type(
-                scope, asset_names, asset_types, has_onchain_target,
-                repo_url),
-            repo_url=repo_url,
-            tier_name=tier_name,
-            bounty_id=f"immunefi:{slug}",
-            has_scope=bool(scope),
-            has_onchain_target=has_onchain_target,
-            scope=scope,
-            github_org_url=github_org_url,
-            asset_names=asset_names,
-            asset_types=asset_types,
-            repo_source="immunefi_githubUrl" if repo_url else "",
-        ))
-    # Fix20: rank before truncating — the old break kept the first
-    # 150 in API order, silently dropping solvable programs later in
-    # the list. Solvability signals first, payout tiebreak, count
-    # surfaced in the log.
+            reward=_parse_money(item.get("maxBounty")),
+            vulnerability_type="smart_contract_audit", repo_url="",
+            tier_name=tier_name, bounty_id=f"immunefi:{slug}",
+            has_scope=True, has_onchain_target=True,
+            scope=[], asset_names=[], asset_types=["smart_contract"],
+            program_slug=slug,
+            scope_url=f"https://immunefi.com/bug-bounty/{slug}/scope/",
+            scope_meta={"program_name": name,
+                        "max_bounty_usd": _parse_money(item.get("maxBounty")) or None,
+                        "poc_required": item.get("proofOfConceptType"),
+                        "launched_at": item.get("launchDate"),
+                        "updated_at": item.get("updatedDate")}))
     if len(programs) > MAX_RAW_PER_SOURCE:
-        programs.sort(key=lambda r: (
-            bool(r.get("repo_url")), _enrichment_key(r)), reverse=True)
-        _log(f"immunefi: truncating {len(programs)} open programs to "
-             f"{MAX_RAW_PER_SOURCE} raw cap (solvability-ranked, "
-             f"{len(programs) - MAX_RAW_PER_SOURCE} dropped this scan)")
+        programs.sort(key=lambda r: r.get("reward_info") or 0, reverse=True)
         programs = programs[:MAX_RAW_PER_SOURCE]
-    # Org-only githubUrls: resolve via GitHub API matching in-scope
-    # asset names (bounded, solvability-first). Unmatched stays
-    # not picked — no attempt slot, no template probe.
-    await _resolve_org_repos(session, programs)
-    _log(f"immunefi: {len(programs)} open programs (of {len(data)} listed), "
-         f"{sum(1 for r in programs if r.get('repo_url'))} with repo")
+    _log(f"immunefi: {len(programs)} active programs from listing flight data")
     return programs
 
 
@@ -1395,72 +1334,131 @@ async def _fetch_code4rena(session, api_url, tier_name, reason, platform_key):
 
 
 async def _fetch_sherlock(session, api_url, tier_name, reason, platform_key):
+    # Fix28 workflow: bug-bounty programs API, scope in detail.
+    from core.scanner_scope import sherlock_active
+    data = await _get_json(session, api_url)
+    items = data.get("items") if isinstance(data, dict) else None
+    if not isinstance(items, list):
+        return []
     programs = []
-    now = datetime.now(timezone.utc)
-    seen_statuses = {}
-    for page in range(1, MAX_PAGES_PER_SOURCE + 3):
-        data = await _get_json(session, f"{api_url}?page={page}")
-        if not isinstance(data, dict):
-            break
-        items = data.get("items")
-        if not isinstance(items, list) or not items:
-            break
-        for item in items:
-            if not isinstance(item, dict):
-                continue
-            status = str(item.get("status", "")).upper()
-            seen_statuses[status] = seen_statuses.get(status, 0) + 1
-            if status not in _SHERLOCK_OPEN_STATUSES:
-                continue
-            ends_at = item.get("ends_at")
-            if isinstance(ends_at, (int, float)):
-                if datetime.fromtimestamp(ends_at, tz=timezone.utc) < now:
-                    continue
-            contest_id = item.get("id")
-            slug = str(contest_id) if contest_id is not None else _slugify(item.get("title", ""))
-            name = item.get("title") or slug
-            detail = {}
-            if contest_id is not None:
-                fetched = await _get_json(session, f"{api_url}/{contest_id}")
-                if isinstance(fetched, dict):
-                    detail = fetched
-            repo_url = ""
-            repo_name = detail.get("template_repo_name") or ""
-            if repo_name and "/" in str(repo_name):
-                repo_url = _github_repo_url(
-                    f"https://github.com/{repo_name}")
-            if not repo_url:
-                repo_url = _extract_repo_from_obj(detail, name) \
-                    or _extract_repo_from_obj(item, name)
-            scope = _extract_scope_from_obj(detail) \
-                or _extract_scope_from_obj(item)
-            payout = (_parse_money(item.get("rewards")
-                                   or item.get("prize_pool"))
-                      or _extract_payout_from_obj(detail)
-                      or _extract_payout_from_obj(item))
-            programs.append(_raw(
-                program_name=name,
-                platform_url=f"https://audits.sherlock.xyz/contests/{contest_id}",
-                reward=payout,
-                vulnerability_type=derive_vulnerability_type(
-                    scope, [], [], False, repo_url),
-                repo_url=repo_url,
-                tier_name=tier_name,
-                bounty_id=f"sherlock:{slug}",
-                has_scope=bool(scope),
-                scope=scope,
-                github_org_url="" if repo_url else (
-                    _extract_org_from_obj(detail)
-                    or _extract_org_from_obj(item)),
-                repo_source="sherlock_detail" if repo_url else "",
-            ))
-        if not data.get("has_next"):
-            break
-    await _resolve_org_repos(session, programs)
-    _log(f"sherlock: {len(programs)} open contests "
-         f"(statuses seen: {seen_statuses}), "
-         f"{sum(1 for r in programs if r.get('repo_url'))} with repo")
+    for item in items:
+        if not isinstance(item, dict) or not sherlock_active(item):
+            continue
+        num = item.get("id") or item.get("number")
+        if num is None:
+            continue
+        name = item.get("title") or item.get("name") or str(num)
+        cents = item.get("max_payout_cents")
+        programs.append(_raw(
+            program_name=name,
+            platform_url=f"https://app.sherlock.xyz/bug-bounties/{num}",
+            reward=(cents / 100 if cents else 0),
+            vulnerability_type="smart_contract_audit", repo_url="",
+            tier_name=tier_name, bounty_id=f"sherlock:{num}",
+            has_scope=True, has_onchain_target=True, scope=[],
+            asset_types=["smart_contract"], program_slug=str(num),
+            scope_url=f"https://app.sherlock.xyz/bug-bounties/{num}",
+            scope_meta={"program_name": name}))
+    _log(f"sherlock: {len(programs)} active bug-bounty programs")
     return programs
+
+
+async def _fetch_cantina(session, api_url, tier_name, reason, platform_key):
+    from core.scanner_scope import cantina_active, cantina_contracts
+    data = await _get_json(session, api_url)
+    if not isinstance(data, list):
+        return []
+    programs = []
+    for item in data:
+        if not isinstance(item, dict) or not cantina_active(item):
+            continue
+        contracts, _h, _sc = cantina_contracts(item)
+        if len(contracts) < 2:  # workflow filter
+            continue
+        text = json.dumps(item)[:200000]
+        repo_url = _pick_github_repo(_extract_github_repos(text),
+                                     item.get("name", ""))
+        programs.append(_raw(
+            program_name=item.get("name") or str(item.get("id")),
+            platform_url=item.get("url") or f"https://cantina.xyz/bounties/{item.get('id')}",
+            reward=_parse_money(item.get("totalRewardPot")),
+            vulnerability_type="smart_contract_audit", repo_url=repo_url,
+            tier_name=tier_name, bounty_id=f"cantina:{item.get('id')}",
+            has_scope=True, has_onchain_target=True,
+            scope=[c["address"] for c in contracts],
+            asset_names=[c["name"] for c in contracts if c["name"]],
+            asset_types=["smart_contract"], program_slug=str(item.get("id")),
+            scope_url=item.get("url") or "",
+            scope_meta={"cantina_item": item},
+            repo_source="cantina_scope" if repo_url else ""))
+    _log(f"cantina: {len(programs)} live public bounties with >=2 in-scope contracts")
+    return programs
+
+
+async def _fetch_hackenproof(session, api_url, tier_name, reason, platform_key):
+    # Sitemap slugs; program pages fetched in scope enrichment for
+    # picked programs only (334 pages/scan would burn the budget).
+    from core.scanner_scope import hackenproof_slugs
+    xml = await _get_text(session, api_url)
+    if not xml:
+        return []
+    slugs = hackenproof_slugs(xml)
+    programs = [_raw(
+        program_name=slug.replace("-", " ").title(),
+        platform_url=f"https://hackenproof.com/programs/{slug}",
+        reward=0, vulnerability_type="smart_contract_audit", repo_url="",
+        tier_name=tier_name, bounty_id=f"hackenproof:{slug}",
+        has_scope=True, has_onchain_target=True, scope=[],
+        asset_types=["smart_contract"], program_slug=slug,
+        scope_url=f"https://hackenproof.com/programs/{slug}")
+        for slug in slugs[:MAX_RAW_PER_SOURCE]]
+    _log(f"hackenproof: {len(slugs)} program slugs in sitemap, "
+         f"{len(programs)} carried to scope enrichment")
+    return programs
+
+
+async def _enrich_scope_onchain(bounties):
+    """Fix28: picked bounties get FULL scope+onchain handoff record.
+
+    Only the 4 workflow platforms; other sources unchanged. Bounded
+    6-wide (workflow rate-limit note). Failure leaves scope_onchain
+    None with reason — never a guessed/sample scope."""
+    from core.scanner_scope import fetch_program_scope
+    targets = [b for b in bounties if b.get("platform") in
+               ("immunefi", "hackenproof", "cantina", "sherlock")
+               and b.get("program_slug")]
+    targets.sort(key=lambda b: b.get("priority_score", 0), reverse=True)
+    targets = targets[:40]  # full scope per program, bounded programs/scan
+    sem = asyncio.Semaphore(6)
+    async def one(b):
+        async with sem:
+            rec = await asyncio.to_thread(
+                fetch_program_scope, b["platform"], b["program_slug"],
+                meta=b.get("scope_meta") or {})
+        if rec:
+            b["scope_onchain"] = rec
+            b["has_onchain_target"] = bool(rec["contracts"])
+            if rec["contracts"]:
+                b["scope"] = [c["address"] for c in rec["contracts"]]
+                b["asset_names"] = [c["name"] for c in rec["contracts"]
+                                    if c["name"]]
+            if not b.get("repo_url"):
+                for cand in rec.get("repo_candidates") or []:
+                    repo = _github_repo_url(str(cand or ""))
+                    if repo:
+                        b["repo_url"] = repo
+                        b["has_repo"] = True
+                        b["repo_source"] = "program_scope"
+                        break
+        else:
+            b["scope_onchain"] = None
+            b["scope_onchain_reason"] = "scope fetch/parse/filter failed"
+    if targets:
+        await asyncio.gather(*(one(b) for b in targets))
+        _log(f"scope enrichment: {sum(1 for b in targets if b.get('scope_onchain'))}"
+             f"/{len(targets)} full scope records, "
+             f"{sum(len((b.get('scope_onchain') or {}).get('contracts') or []) for b in targets)} contracts verified")
+    return bounties
 
 
 # ---------------------------------------------------------------------------
@@ -1480,6 +1478,8 @@ _FETCHERS = {
     "immunefi": _fetch_immunefi,
     "code4rena": _fetch_code4rena,
     "sherlock": _fetch_sherlock,
+    "cantina": _fetch_cantina,
+    "hackenproof": _fetch_hackenproof,
 }
 
 
@@ -1583,6 +1583,10 @@ def normalize_bounty(raw, platform_key, url):
         "has_payout": has_payout,
         "detail_completeness": completeness,
         "discovered_at": now.isoformat(),
+        "program_slug": raw.get("program_slug") or "",
+        "scope_url": raw.get("scope_url") or "",
+        "scope_meta": raw.get("scope_meta") or {},
+        "scope_onchain": raw.get("scope_onchain"),
         "state": "DISCOVERED",
     }
     # Blade Dec 17: Scanner capability-matches bounties to a
@@ -1867,6 +1871,7 @@ async def scrape_master_sources(market_summary=None):
         seen.add(dedupe_key)
         normalized.append(bounty)
 
+    await _enrich_scope_onchain(normalized)
     # Tree-verify candidate repos before assignment/ordering: a
     # policy/docs-only repo never becomes attemptable (Grafana).
     await _verify_attemptable_repos(normalized)
@@ -1933,6 +1938,7 @@ async def run(comms=None, context=None):
                     continue
                 seen.add(b["bounty_id"])
                 deduped.append(b)
+            await _enrich_scope_onchain(deduped)
             await _verify_attemptable_repos(deduped)
             bounties = order_attemptable_pool(deduped, MAX_SCAN_RESULTS)
         else:

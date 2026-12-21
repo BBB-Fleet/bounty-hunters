@@ -1,0 +1,3850 @@
+{
+  "dataset": "Web3/DeFi bug bounty programs with verified in-scope contract on-chain metadata",
+  "generated_at_utc": "2026-12-20T18:31:34.021Z",
+  "purpose": "Public bounty scope and public on-chain metadata for the bbb fleet. No exploit, PoC, or vulnerability data.",
+  "sources": {
+    "immunefi_program_listing": "https://immunefi.com/bug-bounty/ (embedded Next.js flight data: \"bounties\":[...])",
+    "immunefi_program_scope": "https://immunefi.com/bug-bounty/<slug>/scope/ (embedded JSON object {\"bounty\":{...,\"assets\":[...]}})",
+    "hackenproof_program_index": "https://hackenproof.com/sitemap.xml (lists /programs/<slug>)",
+    "hackenproof_program": "https://hackenproof.com/programs/<slug> (Nuxt payload <script id=\"__NUXT_DATA__\">, devalue-flattened; program object has state, activityStatus.name, scopes[])",
+    "cantina_bounties_api": "https://cantina.xyz/api/v0/bounties (public JSON array; scope in assetGroups[].assets[].reference, assetGroups[].description HTML tables, and instructions markdown)",
+    "sherlock_programs_api": "https://api-audit-engine.sherlock.xyz/v1/bug-bounty/programs and /v1/bug-bounty/programs/<number> (scope.contracts[], scope.urls[], scope.repos[])",
+    "onchain": {
+      "1": "https://ethereum-rpc.publicnode.com",
+      "10": "https://optimism-rpc.publicnode.com",
+      "56": "https://bsc-rpc.publicnode.com",
+      "100": "https://gnosis-rpc.publicnode.com",
+      "137": "https://polygon-bor-rpc.publicnode.com",
+      "8453": "https://base-rpc.publicnode.com",
+      "42161": "https://arbitrum-one-rpc.publicnode.com",
+      "43114": "https://avalanche-c-chain-rpc.publicnode.com"
+    },
+    "tvl": "https://api.llama.fi/tvl/<slug>"
+  },
+  "verification_method": {
+    "bytecode": "eth_getCode at the recorded block; has_bytecode true when result != 0x",
+    "balance": "eth_getBalance at the recorded block (native token only; ERC-20 holdings not included)",
+    "proxy": "eth_getStorageAt of EIP-1967 implementation slot 0x360894a13ba1a3210667c828492db98dca3e2076cc3735a920a3ca505d382bbc; non-zero means proxy",
+    "checksum": "EIP-55",
+    "chain_check": "eth_chainId on each RPC must equal the expected chain_id",
+    "implementation": "second eth_getCode on the EIP-1967 implementation address to confirm it has bytecode"
+  },
+  "programs": [
+    {
+      "program_name": "GMX",
+      "platform": "Immunefi",
+      "program_slug": "gmx",
+      "program_url": "https://immunefi.com/bug-bounty/gmx/information/",
+      "scope_url": "https://immunefi.com/bug-bounty/gmx/scope/",
+      "status": "active",
+      "paused_at": null,
+      "invite_only": false,
+      "max_bounty_usd": 5000000,
+      "reward_ranges": [
+        "Smart contract critical: up to $5,000,000",
+        "Smart contract high: $10,000 - $25,000",
+        "Smart contract medium: $2,500 - $10,000",
+        "Web/App critical: $10,000 - $50,000",
+        "Web/App high: $5,000 (fixed)",
+        "Web/App medium: $1,000 (fixed)",
+        "Web/App low: $250 (fixed)"
+      ],
+      "rewards_token": "ETH or USDC",
+      "kyc_required": false,
+      "kyc_level": null,
+      "poc_required": "required",
+      "primacy": "primacy_of_rules",
+      "launched_at": "2021-10-20T12:00:00.000Z",
+      "updated_at": "2026-11-27T17:42:24.484Z",
+      "assets_in_scope_count": 250,
+      "smart_contract_assets_in_scope_count": 248,
+      "assets_in_scope_summary": "250 assets in scope (248 smart contracts). Scope links by host: arbiscan.io: 125, snowtrace.io: 123, gmx.io: 1, app.gmx.io: 1",
+      "scope_link_hosts": {
+        "arbiscan.io": 125,
+        "snowtrace.io": 123,
+        "gmx.io": 1,
+        "app.gmx.io": 1
+      },
+      "defillama_tvl_usd": {
+        "source": "https://api.llama.fi/tvl/<slug>",
+        "fetched_at_utc": "2026-12-20T18:31:16.911Z",
+        "by_slug": {
+          "gmx": 164011961.88973796
+        },
+        "sum_of_listed_slugs_usd": 164011962,
+        "note": "Sum of the listed DeFiLlama protocol slugs; DeFiLlama methodology, approximate."
+      },
+      "contracts": [
+        {
+          "name": "ExchangeRouter",
+          "chain": "Arbitrum One",
+          "chain_id": 42161,
+          "address": "0x674Ee2FFe588c4b1Fde6D5481c55Ef6133004cbA",
+          "address_as_listed": "0x674Ee2FFe588c4b1Fde6D5481c55Ef6133004cbA",
+          "explorer_url": "https://arbiscan.io/address/0x674Ee2FFe588c4b1Fde6D5481c55Ef6133004cbA",
+          "scope_source_url": "https://arbiscan.io/address/0x674Ee2FFe588c4b1Fde6D5481c55Ef6133004cbA",
+          "scope_added_at": "2024-11-06T07:35:40.496Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://arbitrum-one-rpc.publicnode.com",
+            "block_number": 535138816,
+            "block_timestamp_utc": "2026-12-20T18:31:15.000Z",
+            "verified_at_utc": "2026-12-20T18:31:16.553Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 24395,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "DataStore",
+          "chain": "Arbitrum One",
+          "chain_id": 42161,
+          "address": "0xFD70de6b91282D8017aA4E741e9Ae325CAb992d8",
+          "address_as_listed": "0xFD70de6b91282D8017aA4E741e9Ae325CAb992d8",
+          "explorer_url": "https://arbiscan.io/address/0xFD70de6b91282D8017aA4E741e9Ae325CAb992d8",
+          "scope_source_url": "https://arbiscan.io/address/0xFD70de6b91282D8017aA4E741e9Ae325CAb992d8",
+          "scope_added_at": "2024-11-06T07:35:35.178Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://arbitrum-one-rpc.publicnode.com",
+            "block_number": 535138816,
+            "block_timestamp_utc": "2026-12-20T18:31:15.000Z",
+            "verified_at_utc": "2026-12-20T18:31:16.630Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 10443,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "RoleStore",
+          "chain": "Arbitrum One",
+          "chain_id": 42161,
+          "address": "0x3c3d99FD298f679DBC2CEcd132b4eC4d0F5e6e72",
+          "address_as_listed": "0x3c3d99FD298f679DBC2CEcd132b4eC4d0F5e6e72",
+          "explorer_url": "https://arbiscan.io/address/0x3c3d99FD298f679DBC2CEcd132b4eC4d0F5e6e72",
+          "scope_source_url": "https://arbiscan.io/address/0x3c3d99FD298f679DBC2CEcd132b4eC4d0F5e6e72",
+          "scope_added_at": "2024-11-06T07:36:10.466Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://arbitrum-one-rpc.publicnode.com",
+            "block_number": 535138816,
+            "block_timestamp_utc": "2026-12-20T18:31:15.000Z",
+            "verified_at_utc": "2026-12-20T18:31:16.706Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 2342,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "OrderVault",
+          "chain": "Arbitrum One",
+          "chain_id": 42161,
+          "address": "0x31eF83a530Fde1B38EE9A18093A333D8Bbbc40D5",
+          "address_as_listed": "0x31eF83a530Fde1B38EE9A18093A333D8Bbbc40D5",
+          "explorer_url": "https://arbiscan.io/address/0x31eF83a530Fde1B38EE9A18093A333D8Bbbc40D5",
+          "scope_source_url": "https://arbiscan.io/address/0x31eF83a530Fde1B38EE9A18093A333D8Bbbc40D5",
+          "scope_added_at": "2024-11-06T07:36:02.471Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://arbitrum-one-rpc.publicnode.com",
+            "block_number": 535138816,
+            "block_timestamp_utc": "2026-12-20T18:31:15.000Z",
+            "verified_at_utc": "2026-12-20T18:31:16.762Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 4570,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "Vault",
+          "chain": "Arbitrum One",
+          "chain_id": 42161,
+          "address": "0x489ee077994B6658eAfA855C308275EAd8097C4A",
+          "address_as_listed": "0x489ee077994B6658eAfA855C308275EAd8097C4A",
+          "explorer_url": "https://arbiscan.io/address/0x489ee077994B6658eAfA855C308275EAd8097C4A",
+          "scope_source_url": "https://arbiscan.io/address/0x489ee077994B6658eAfA855C308275EAd8097C4A",
+          "scope_added_at": "2024-11-06T07:35:03.360Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://arbitrum-one-rpc.publicnode.com",
+            "block_number": 535138816,
+            "block_timestamp_utc": "2026-12-20T18:31:15.000Z",
+            "verified_at_utc": "2026-12-20T18:31:16.837Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 23438,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        }
+      ],
+      "chains_verified": [
+        "Arbitrum One (42161)"
+      ]
+    },
+    {
+      "program_name": "Spark",
+      "platform": "Immunefi",
+      "program_slug": "sparklend",
+      "program_url": "https://immunefi.com/bug-bounty/sparklend/information/",
+      "scope_url": "https://immunefi.com/bug-bounty/sparklend/scope/",
+      "status": "active",
+      "paused_at": null,
+      "invite_only": false,
+      "max_bounty_usd": 5000000,
+      "reward_ranges": [
+        "Smart contract critical: $50,000 - $5,000,000",
+        "Smart contract high: $10,000 - $100,000",
+        "Web/App critical: $5,000 - $50,000",
+        "Web/App high: $2,500 - $5,000",
+        "Web/App medium: $1,000 - $2,500"
+      ],
+      "rewards_token": "DAI",
+      "kyc_required": false,
+      "kyc_level": null,
+      "poc_required": "required",
+      "primacy": "primacy_of_impact",
+      "launched_at": "2023-11-01T15:00:00.000Z",
+      "updated_at": "2026-12-11T04:41:34.878Z",
+      "assets_in_scope_count": 355,
+      "smart_contract_assets_in_scope_count": 351,
+      "assets_in_scope_summary": "355 assets in scope (351 smart contracts). Scope links by host: basescan.org: 20, github.com: 23, arbiscan.io: 37, etherscan.io: 142, gnosisscan.io: 53, optimistic.etherscan.io: 15, snowtrace.io: 5, uniscan.xyz: 12, snowscan.xyz: 4, immunefi.com: 2, explorer.optimism.io: 1, worldscan.org: 3, www.oklink.com: 30, robinhoodchain.blockscout.com: 8",
+      "scope_link_hosts": {
+        "basescan.org": 20,
+        "github.com": 23,
+        "arbiscan.io": 37,
+        "etherscan.io": 142,
+        "gnosisscan.io": 53,
+        "optimistic.etherscan.io": 15,
+        "snowtrace.io": 5,
+        "uniscan.xyz": 12,
+        "snowscan.xyz": 4,
+        "immunefi.com": 2,
+        "explorer.optimism.io": 1,
+        "worldscan.org": 3,
+        "www.oklink.com": 30,
+        "robinhoodchain.blockscout.com": 8
+      },
+      "defillama_tvl_usd": {
+        "source": "https://api.llama.fi/tvl/<slug>",
+        "fetched_at_utc": "2026-12-20T18:31:17.657Z",
+        "by_slug": {
+          "sparklend": 2834639892.893113,
+          "spark-savings": 1415930854.3100567,
+          "spark-liquidity-layer": 1304032027.1192489
+        },
+        "sum_of_listed_slugs_usd": 5554602774,
+        "note": "Sum of the listed DeFiLlama protocol slugs; DeFiLlama methodology, approximate."
+      },
+      "contracts": [
+        {
+          "name": "POOL",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0xC13e21B648A5Ee794902342038FF3aDAB66BE987",
+          "address_as_listed": "0xC13e21B648A5Ee794902342038FF3aDAB66BE987",
+          "explorer_url": "https://etherscan.io/address/0xC13e21B648A5Ee794902342038FF3aDAB66BE987",
+          "scope_source_url": "https://etherscan.io/address/0xC13e21B648A5Ee794902342038FF3aDAB66BE987#code",
+          "scope_added_at": "2025-12-05T20:30:22.478Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:17.153Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 2400,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000005ae329203e00f76891094dcfedd5aca082a50e1b",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0x5aE329203E00f76891094DcfedD5Aca082a50e1b",
+              "bytecode_size_bytes": 21754,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "POOL_ADDRESSES_PROVIDER",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x02C3eA4e34C0cBd694D2adFa2c690EECbC1793eE",
+          "address_as_listed": "0x02C3eA4e34C0cBd694D2adFa2c690EECbC1793eE",
+          "explorer_url": "https://etherscan.io/address/0x02C3eA4e34C0cBd694D2adFa2c690EECbC1793eE",
+          "scope_source_url": "https://etherscan.io/address/0x02C3eA4e34C0cBd694D2adFa2c690EECbC1793eE#code",
+          "scope_added_at": "2025-12-05T20:30:25.896Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:17.229Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 9846,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "POOL_CONFIGURATOR",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x542DBa469bdE58FAeE189ffB60C6b49CE60E0738",
+          "address_as_listed": "0x542DBa469bdE58FAeE189ffB60C6b49CE60E0738",
+          "explorer_url": "https://etherscan.io/address/0x542DBa469bdE58FAeE189ffB60C6b49CE60E0738",
+          "scope_source_url": "https://etherscan.io/address/0x542DBa469bdE58FAeE189ffB60C6b49CE60E0738#code",
+          "scope_added_at": "2025-12-05T20:30:33.139Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:17.324Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 2400,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x000000000000000000000000f7b656c95420194b79687fc86d965fb51da4799f",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0xF7b656C95420194b79687fc86D965FB51DA4799F",
+              "bytecode_size_bytes": 24267,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "AAVE_ORACLE",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x8105f69D9C41644c6A0803fDA7D03Aa70996cFD9",
+          "address_as_listed": "0x8105f69D9C41644c6A0803fDA7D03Aa70996cFD9",
+          "explorer_url": "https://etherscan.io/address/0x8105f69D9C41644c6A0803fDA7D03Aa70996cFD9",
+          "scope_source_url": "https://gnosisscan.io/address/0x8105f69D9C41644c6A0803fDA7D03Aa70996cFD9",
+          "scope_added_at": "2025-11-07T09:08:47.533Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:17.459Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 3405,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "SPARK_VAULT_V2_SPETH",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0xfE6eb3b609a7C8352A241f7F3A21CEA4e9209B8f",
+          "address_as_listed": "0xfE6eb3b609a7C8352A241f7F3A21CEA4e9209B8f",
+          "explorer_url": "https://etherscan.io/address/0xfE6eb3b609a7C8352A241f7F3A21CEA4e9209B8f",
+          "scope_source_url": "https://etherscan.io/address/0xfE6eb3b609a7C8352A241f7F3A21CEA4e9209B8f#code",
+          "scope_added_at": "2025-12-05T20:28:07.826Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:17.565Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 163,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000001b992302652a92611dcd5090d1cb388c6377f455",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0x1b992302652A92611DCd5090D1Cb388C6377f455",
+              "bytecode_size_bytes": 14678,
+              "has_code": true
+            }
+          }
+        }
+      ],
+      "chains_verified": [
+        "Ethereum Mainnet (1)"
+      ]
+    },
+    {
+      "program_name": "Ethena",
+      "platform": "Immunefi",
+      "program_slug": "ethena",
+      "program_url": "https://immunefi.com/bug-bounty/ethena/information/",
+      "scope_url": "https://immunefi.com/bug-bounty/ethena/scope/",
+      "status": "active",
+      "paused_at": null,
+      "invite_only": false,
+      "max_bounty_usd": 3000000,
+      "reward_ranges": [
+        "Smart contract critical: $100,000 - $3,000,000",
+        "Smart contract high: $10,000 - $75,000",
+        "Smart contract medium: $10,000 (fixed)",
+        "Smart contract low: $2,500 (fixed)",
+        "Web/App critical: $20,000 - $50,000",
+        "Web/App high: $15,000 (fixed)"
+      ],
+      "rewards_token": "USDC",
+      "kyc_required": true,
+      "kyc_level": null,
+      "poc_required": "required",
+      "primacy": "primacy_of_impact",
+      "launched_at": "2024-04-04T16:46:29.000Z",
+      "updated_at": "2026-11-24T12:35:45.827Z",
+      "assets_in_scope_count": 28,
+      "smart_contract_assets_in_scope_count": 24,
+      "assets_in_scope_summary": "28 assets in scope (24 smart contracts). Scope links by host: etherscan.io: 16, www.ethena.fi: 1, app.ethena.fi: 1, claim.ethena.fi: 1, immunefi.com: 2, explorer.mantle.xyz: 3, tonviewer.com: 4",
+      "scope_link_hosts": {
+        "etherscan.io": 16,
+        "www.ethena.fi": 1,
+        "app.ethena.fi": 1,
+        "claim.ethena.fi": 1,
+        "immunefi.com": 2,
+        "explorer.mantle.xyz": 3,
+        "tonviewer.com": 4
+      },
+      "defillama_tvl_usd": {
+        "source": "https://api.llama.fi/tvl/<slug>",
+        "fetched_at_utc": "2026-12-20T18:31:18.104Z",
+        "by_slug": {
+          "ethena-usde": 4830843905.046037,
+          "ethena-usdtb": 337782700.3073746
+        },
+        "sum_of_listed_slugs_usd": 5168626605,
+        "note": "Sum of the listed DeFiLlama protocol slugs; DeFiLlama methodology, approximate."
+      },
+      "contracts": [
+        {
+          "name": "EthenaMinting.sol V2",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0xe3490297a08d6fC8Da46Edb7B6142E4F461b62D3",
+          "address_as_listed": "0xe3490297a08d6fC8Da46Edb7B6142E4F461b62D3",
+          "explorer_url": "https://etherscan.io/address/0xe3490297a08d6fC8Da46Edb7B6142E4F461b62D3",
+          "scope_source_url": "https://etherscan.io/address/0xe3490297a08d6fC8Da46Edb7B6142E4F461b62D3#code",
+          "scope_added_at": "2024-04-04T14:14:54.684Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:17.734Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 24027,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "USDe.sol",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x4c9EDD5852cd905f086C759E8383e09bff1E68B3",
+          "address_as_listed": "0x4c9edd5852cd905f086c759e8383e09bff1e68b3",
+          "explorer_url": "https://etherscan.io/address/0x4c9EDD5852cd905f086C759E8383e09bff1E68B3",
+          "scope_source_url": "https://etherscan.io/address/0x4c9edd5852cd905f086c759e8383e09bff1e68b3",
+          "scope_added_at": "2024-04-04T14:14:38.916Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:17.819Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 7567,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "StakedUSDeV2.sol",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x9D39A5DE30e57443BfF2A8307A4256c8797A3497",
+          "address_as_listed": "0x9d39a5de30e57443bff2a8307a4256c8797a3497",
+          "explorer_url": "https://etherscan.io/address/0x9D39A5DE30e57443BfF2A8307A4256c8797A3497",
+          "scope_source_url": "https://etherscan.io/address/0x9d39a5de30e57443bff2a8307a4256c8797a3497",
+          "scope_added_at": "2024-04-04T14:15:43.620Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:17.928Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 17299,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "USDeSilo.sol",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x7FC7c91D556B400AFa565013E3F32055a0713425",
+          "address_as_listed": "0x7FC7c91D556B400AFa565013E3F32055a0713425",
+          "explorer_url": "https://etherscan.io/address/0x7FC7c91D556B400AFa565013E3F32055a0713425",
+          "scope_source_url": "https://etherscan.io/address/0x7FC7c91D556B400AFa565013E3F32055a0713425",
+          "scope_added_at": "2024-04-04T14:15:57.207Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:17.997Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 534,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "USDtbMinting.sol",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0xa3DDBf92077b850E29C4805Df0a2459Ae048416a",
+          "address_as_listed": "0xa3DDBf92077b850E29C4805Df0a2459Ae048416a",
+          "explorer_url": "https://etherscan.io/address/0xa3DDBf92077b850E29C4805Df0a2459Ae048416a",
+          "scope_source_url": "https://etherscan.io/address/0xa3DDBf92077b850E29C4805Df0a2459Ae048416a",
+          "scope_added_at": "2025-04-04T06:03:50.575Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:18.073Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 21949,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        }
+      ],
+      "chains_verified": [
+        "Ethereum Mainnet (1)"
+      ]
+    },
+    {
+      "program_name": "Compound Finance",
+      "platform": "Immunefi",
+      "program_slug": "compoundfinance",
+      "program_url": "https://immunefi.com/bug-bounty/compoundfinance/information/",
+      "scope_url": "https://immunefi.com/bug-bounty/compoundfinance/scope/",
+      "status": "active",
+      "paused_at": null,
+      "invite_only": false,
+      "max_bounty_usd": 1000000,
+      "reward_ranges": [
+        "Smart contract critical: $50,000 - $1,000,000",
+        "Smart contract high: $10,000 - $50,000",
+        "Smart contract medium: $5,000 (fixed)",
+        "Smart contract low: $1,000 (fixed)"
+      ],
+      "rewards_token": null,
+      "kyc_required": true,
+      "kyc_level": "level_3_aml",
+      "poc_required": "required",
+      "primacy": "primacy_of_impact",
+      "launched_at": "2024-12-11T16:28:00.000Z",
+      "updated_at": "2026-11-27T05:56:01.182Z",
+      "assets_in_scope_count": 255,
+      "smart_contract_assets_in_scope_count": 255,
+      "assets_in_scope_summary": "255 assets in scope (255 smart contracts). Scope links by host: github.com: 1, etherscan.io: 68, polygonscan.com: 32, arbiscan.io: 60, basescan.org: 38, scrollscan.com: 13, optimistic.etherscan.io: 42, immunefi.com: 1",
+      "scope_link_hosts": {
+        "github.com": 1,
+        "etherscan.io": 68,
+        "polygonscan.com": 32,
+        "arbiscan.io": 60,
+        "basescan.org": 38,
+        "scrollscan.com": 13,
+        "optimistic.etherscan.io": 42,
+        "immunefi.com": 1
+      },
+      "defillama_tvl_usd": {
+        "source": "https://api.llama.fi/tvl/<slug>",
+        "fetched_at_utc": "2026-12-20T18:31:18.571Z",
+        "by_slug": {
+          "compound-v3": 968968452.8896457,
+          "compound-v2": 59501794.752204284
+        },
+        "sum_of_listed_slugs_usd": 1028470248,
+        "note": "Sum of the listed DeFiLlama protocol slugs; DeFiLlama methodology, approximate."
+      },
+      "contracts": [
+        {
+          "name": "cUSDCv3 (Mainnet USDC)",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0xc3d688B66703497DAA19211EEdff47f25384cdc3",
+          "address_as_listed": "0xc3d688B66703497DAA19211EEdff47f25384cdc3",
+          "explorer_url": "https://etherscan.io/address/0xc3d688B66703497DAA19211EEdff47f25384cdc3",
+          "scope_source_url": "https://etherscan.io/address/0xc3d688B66703497DAA19211EEdff47f25384cdc3",
+          "scope_added_at": "2024-11-27T09:36:07.401Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:18.203Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 1878,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000b07565a8ef48170e15918b251ebd95109b23255",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0x0B07565A8ef48170e15918b251EbD95109B23255",
+              "bytecode_size_bytes": 18599,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "cWETHv3 (Mainnet WETH)",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0xA17581A9E3356d9A858b789D68B4d866e593aE94",
+          "address_as_listed": "0xA17581A9E3356d9A858b789D68B4d866e593aE94",
+          "explorer_url": "https://etherscan.io/address/0xA17581A9E3356d9A858b789D68B4d866e593aE94",
+          "scope_source_url": "https://etherscan.io/address/0xA17581A9E3356d9A858b789D68B4d866e593aE94",
+          "scope_added_at": "2024-11-27T09:36:13.011Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:18.293Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 1878,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000002a0c96f742dbe81bab9b13628f7f070ff1a5c8f9",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0x2a0c96f742DBe81BAb9B13628f7F070fF1a5C8f9",
+              "bytecode_size_bytes": 18599,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "Configurator (Mainnet USDC)",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x316f9708bB98af7dA9c68C1C3b5e79039cD336E3",
+          "address_as_listed": "0x316f9708bB98af7dA9c68C1C3b5e79039cD336E3",
+          "explorer_url": "https://etherscan.io/address/0x316f9708bB98af7dA9c68C1C3b5e79039cD336E3",
+          "scope_source_url": "https://etherscan.io/address/0x316f9708bB98af7dA9c68C1C3b5e79039cD336E3",
+          "scope_added_at": "2024-11-27T09:36:08.730Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:18.387Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 1737,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x000000000000000000000000cfc1fa6b7ca982176529899d99af6473ad80df4f",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0xcFC1fA6b7ca982176529899D99af6473aD80DF4F",
+              "bytecode_size_bytes": 10292,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "Comet Factory (Mainnet USDC)",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0xa7F7De6cCad4D83d81676717053883337aC2c1b4",
+          "address_as_listed": "0xa7F7De6cCad4D83d81676717053883337aC2c1b4",
+          "explorer_url": "https://etherscan.io/address/0xa7F7De6cCad4D83d81676717053883337aC2c1b4",
+          "scope_source_url": "https://etherscan.io/address/0xa7F7De6cCad4D83d81676717053883337aC2c1b4",
+          "scope_added_at": "2024-11-27T09:36:09.809Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:18.460Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 24357,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "Rewards (Mainnet USDC)",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x1B0e765F6224C21223AeA2af16c1C46E38885a40",
+          "address_as_listed": "0x1B0e765F6224C21223AeA2af16c1C46E38885a40",
+          "explorer_url": "https://etherscan.io/address/0x1B0e765F6224C21223AeA2af16c1C46E38885a40",
+          "scope_source_url": "https://etherscan.io/address/0x1B0e765F6224C21223AeA2af16c1C46E38885a40",
+          "scope_added_at": "2024-11-27T09:36:10.332Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:18.536Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 2822,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        }
+      ],
+      "chains_verified": [
+        "Ethereum Mainnet (1)"
+      ]
+    },
+    {
+      "program_name": "Olympus",
+      "platform": "Immunefi",
+      "program_slug": "olympus",
+      "program_url": "https://immunefi.com/bug-bounty/olympus/information/",
+      "scope_url": "https://immunefi.com/bug-bounty/olympus/scope/",
+      "status": "active",
+      "paused_at": null,
+      "invite_only": false,
+      "max_bounty_usd": 3333333,
+      "reward_ranges": [
+        "Smart contract critical: up to $3,333,333",
+        "Web/App critical: up to $3,333,333"
+      ],
+      "rewards_token": "OHM",
+      "kyc_required": false,
+      "kyc_level": null,
+      "poc_required": "required",
+      "primacy": "primacy_of_rules",
+      "launched_at": "2022-01-06T17:45:00.000Z",
+      "updated_at": "2026-11-27T17:33:32.620Z",
+      "assets_in_scope_count": 72,
+      "smart_contract_assets_in_scope_count": 71,
+      "assets_in_scope_summary": "72 assets in scope (71 smart contracts). Scope links by host: etherscan.io: 49, arbiscan.io: 6, snowtrace.io: 1, polygonscan.com: 1, ftmscan.com: 1, optimistic.etherscan.io: 4, app.olympusdao.finance: 1, berascan.com: 5, basescan.org: 4",
+      "scope_link_hosts": {
+        "etherscan.io": 49,
+        "arbiscan.io": 6,
+        "snowtrace.io": 1,
+        "polygonscan.com": 1,
+        "ftmscan.com": 1,
+        "optimistic.etherscan.io": 4,
+        "app.olympusdao.finance": 1,
+        "berascan.com": 5,
+        "basescan.org": 4
+      },
+      "defillama_tvl_usd": {
+        "source": "https://api.llama.fi/tvl/<slug>",
+        "fetched_at_utc": "2026-12-20T18:31:18.923Z",
+        "by_slug": {
+          "olympus-dao": 0
+        },
+        "sum_of_listed_slugs_usd": 0,
+        "note": "DeFiLlama returned no TVL for olympus-dao at fetch time"
+      },
+      "contracts": [
+        {
+          "name": "Olympus Treasury",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0xa8687A15D4BE32CC8F0a8a7B9704a4C3993D9613",
+          "address_as_listed": "0xa8687A15D4BE32CC8F0a8a7B9704a4C3993D9613",
+          "explorer_url": "https://etherscan.io/address/0xa8687A15D4BE32CC8F0a8a7B9704a4C3993D9613",
+          "scope_source_url": "https://etherscan.io/address/0xa8687A15D4BE32CC8F0a8a7B9704a4C3993D9613?utm_source=immunefi",
+          "scope_added_at": "2023-02-27T15:07:30.400Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:18.636Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 5848,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "Staking v2",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0xB63cac384247597756545b500253ff8E607a8020",
+          "address_as_listed": "0xB63cac384247597756545b500253ff8E607a8020",
+          "explorer_url": "https://etherscan.io/address/0xB63cac384247597756545b500253ff8E607a8020",
+          "scope_source_url": "https://etherscan.io/address/0xB63cac384247597756545b500253ff8E607a8020?utm_source=immunefi",
+          "scope_added_at": "2022-02-07T11:59:10.819Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:18.708Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 11254,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "OHM v2",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x64aa3364F17a4D01c6f1751Fd97C2BD3D7e7f1D5",
+          "address_as_listed": "0x64aa3364F17a4D01c6f1751Fd97C2BD3D7e7f1D5",
+          "explorer_url": "https://etherscan.io/address/0x64aa3364F17a4D01c6f1751Fd97C2BD3D7e7f1D5",
+          "scope_source_url": "https://etherscan.io/address/0x64aa3364F17a4D01c6f1751Fd97C2BD3D7e7f1D5?utm_source=immunefi",
+          "scope_added_at": "2022-02-07T11:58:07.838Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:18.772Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 5870,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "Kernel",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x2286d7f9639e8158FaD1169e76d1FbC38247f54b",
+          "address_as_listed": "0x2286d7f9639e8158FaD1169e76d1FbC38247f54b",
+          "explorer_url": "https://etherscan.io/address/0x2286d7f9639e8158FaD1169e76d1FbC38247f54b",
+          "scope_source_url": "https://etherscan.io/address/0x2286d7f9639e8158FaD1169e76d1FbC38247f54b?utm_source=immunefi",
+          "scope_added_at": "2023-02-27T15:04:13.533Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:18.843Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 5710,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "MonoCooler (v2)",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0xdb591Ea2e5Db886dA872654D58f6cc584b68e7cC",
+          "address_as_listed": "0xdb591Ea2e5Db886dA872654D58f6cc584b68e7cC",
+          "explorer_url": "https://etherscan.io/address/0xdb591Ea2e5Db886dA872654D58f6cc584b68e7cC",
+          "scope_source_url": "https://etherscan.io/address/0xdb591Ea2e5Db886dA872654D58f6cc584b68e7cC",
+          "scope_added_at": "2026-02-20T15:33:48.311Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:18.910Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 23369,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        }
+      ],
+      "chains_verified": [
+        "Ethereum Mainnet (1)"
+      ]
+    },
+    {
+      "program_name": "Maple",
+      "platform": "Immunefi",
+      "program_slug": "maple",
+      "program_url": "https://immunefi.com/bug-bounty/maple/information/",
+      "scope_url": "https://immunefi.com/bug-bounty/maple/scope/",
+      "status": "active",
+      "paused_at": null,
+      "invite_only": false,
+      "max_bounty_usd": 500000,
+      "reward_ranges": [
+        "Smart contract critical: $50,000 - $500,000",
+        "Smart contract high: $10,000 - $25,000"
+      ],
+      "rewards_token": "USDC, SYRUP",
+      "kyc_required": true,
+      "kyc_level": null,
+      "poc_required": "required",
+      "primacy": "primacy_of_rules",
+      "launched_at": "2022-01-25T21:00:00.000Z",
+      "updated_at": "2026-12-04T13:30:05.270Z",
+      "assets_in_scope_count": 40,
+      "smart_contract_assets_in_scope_count": 40,
+      "assets_in_scope_summary": "40 assets in scope (40 smart contracts). Scope links by host: etherscan.io: 40",
+      "scope_link_hosts": {
+        "etherscan.io": 40
+      },
+      "defillama_tvl_usd": {
+        "source": "https://api.llama.fi/tvl/<slug>",
+        "fetched_at_utc": "2026-12-20T18:31:19.369Z",
+        "by_slug": {
+          "maple": 1585444325.5486002
+        },
+        "sum_of_listed_slugs_usd": 1585444326,
+        "note": "Sum of the listed DeFiLlama protocol slugs; DeFiLlama methodology, approximate."
+      },
+      "contracts": [
+        {
+          "name": "MapleGlobalsProxy (v2)",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x804a6F5F667170F545Bf14e5DDB48C70B788390C",
+          "address_as_listed": "0x804a6F5F667170F545Bf14e5DDB48C70B788390C",
+          "explorer_url": "https://etherscan.io/address/0x804a6F5F667170F545Bf14e5DDB48C70B788390C",
+          "scope_source_url": "https://etherscan.io/address/0x804a6F5F667170F545Bf14e5DDB48C70B788390C",
+          "scope_added_at": "2022-12-15T19:55:07.216Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:19.015Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 593,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x000000000000000000000000afaaa45bc170384f07188d04c6412fa3716826a8",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0xaFaAa45bc170384F07188d04C6412fa3716826a8",
+              "bytecode_size_bytes": 14249,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "Pool (For reference)",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x80ac24aA929eaF5013f6436cdA2a7ba190f5Cc0b",
+          "address_as_listed": "0x80ac24aA929eaF5013f6436cdA2a7ba190f5Cc0b",
+          "explorer_url": "https://etherscan.io/address/0x80ac24aA929eaF5013f6436cdA2a7ba190f5Cc0b",
+          "scope_source_url": "https://etherscan.io/address/0x80ac24aA929eaF5013f6436cdA2a7ba190f5Cc0b",
+          "scope_added_at": "2022-12-15T20:00:19.011Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:19.094Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 11660,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "PoolManager (For reference)",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x7aD5fFa5fdF509E30186F4609c2f6269f4B6158F",
+          "address_as_listed": "0x7aD5fFa5fdF509E30186F4609c2f6269f4B6158F",
+          "explorer_url": "https://etherscan.io/address/0x7aD5fFa5fdF509E30186F4609c2f6269f4B6158F",
+          "scope_source_url": "https://etherscan.io/address/0x7aD5fFa5fdF509E30186F4609c2f6269f4B6158F",
+          "scope_added_at": "2022-12-15T20:00:40.687Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:19.187Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 155,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x00000000000000000000000047feaa096efe5d44ed9378a29705c47c60ffc3b5",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0x47feAa096Efe5D44ED9378A29705C47C60ffC3B5",
+              "bytecode_size_bytes": 16871,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "SyrupRouter",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x134cCaaA4F1e4552eC8aEcb9E4A2360dDcF8df76",
+          "address_as_listed": "0x134ccaaa4f1e4552ec8aecb9e4a2360ddcf8df76",
+          "explorer_url": "https://etherscan.io/address/0x134cCaaA4F1e4552eC8aEcb9E4A2360dDcF8df76",
+          "scope_source_url": "https://etherscan.io/address/0x134ccaaa4f1e4552ec8aecb9e4a2360ddcf8df76",
+          "scope_added_at": "2024-05-29T15:46:50.785Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:19.269Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 3861,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "MapleLiquidityRouter",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x28Bb4fF6ac910D9DceA90e11625559b8345c0588",
+          "address_as_listed": "0x28Bb4fF6ac910D9DceA90e11625559b8345c0588",
+          "explorer_url": "https://etherscan.io/address/0x28Bb4fF6ac910D9DceA90e11625559b8345c0588",
+          "scope_source_url": "https://etherscan.io/address/0x28Bb4fF6ac910D9DceA90e11625559b8345c0588",
+          "scope_added_at": "2026-11-11T06:43:00.047Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:19.348Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 2608,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        }
+      ],
+      "chains_verified": [
+        "Ethereum Mainnet (1)"
+      ]
+    },
+    {
+      "program_name": "Origin Protocol",
+      "platform": "Immunefi",
+      "program_slug": "originprotocol",
+      "program_url": "https://immunefi.com/bug-bounty/originprotocol/information/",
+      "scope_url": "https://immunefi.com/bug-bounty/originprotocol/scope/",
+      "status": "active",
+      "paused_at": null,
+      "invite_only": false,
+      "max_bounty_usd": 1000000,
+      "reward_ranges": [
+        "Smart contract critical: up to $1,000,000",
+        "Smart contract high: $2,000 - $15,000",
+        "Web/App critical: up to $25,000"
+      ],
+      "rewards_token": "OUSD",
+      "kyc_required": false,
+      "kyc_level": null,
+      "poc_required": "required",
+      "primacy": "primacy_of_impact",
+      "launched_at": "2021-11-22T07:15:00.000Z",
+      "updated_at": "2026-12-07T18:42:48.450Z",
+      "assets_in_scope_count": 64,
+      "smart_contract_assets_in_scope_count": 63,
+      "assets_in_scope_summary": "64 assets in scope (63 smart contracts). Scope links by host: immunefi.com: 1, etherscan.io: 43, basescan.org: 16, hyperevmscan.io: 2, arbiscan.io: 1, app.originprotocol.com: 1",
+      "scope_link_hosts": {
+        "immunefi.com": 1,
+        "etherscan.io": 43,
+        "basescan.org": 16,
+        "hyperevmscan.io": 2,
+        "arbiscan.io": 1,
+        "app.originprotocol.com": 1
+      },
+      "defillama_tvl_usd": {
+        "source": "https://api.llama.fi/tvl/<slug>",
+        "fetched_at_utc": "2026-12-20T18:31:19.888Z",
+        "by_slug": {
+          "origin-dollar": 5017711.7511010505,
+          "origin-ether": 33984183.43538132,
+          "origin-arm": 9040018.323818281
+        },
+        "sum_of_listed_slugs_usd": 48041914,
+        "note": "Sum of the listed DeFiLlama protocol slugs; DeFiLlama methodology, approximate."
+      },
+      "contracts": [
+        {
+          "name": "OUSD Vault",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0xE75D77B1865Ae93c7eaa3040B038D7aA7BC02F70",
+          "address_as_listed": "0xE75D77B1865Ae93c7eaa3040B038D7aA7BC02F70",
+          "explorer_url": "https://etherscan.io/address/0xE75D77B1865Ae93c7eaa3040B038D7aA7BC02F70",
+          "scope_source_url": "https://etherscan.io/address/0xE75D77B1865Ae93c7eaa3040B038D7aA7BC02F70",
+          "scope_added_at": "2026-09-01T05:16:57.267Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:19.447Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 2480,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x00000000000000000000000082948060c4b72684bededec342350ab344975145",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0x82948060c4B72684bEdEdec342350AB344975145",
+              "bytecode_size_bytes": 20934,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "OETH Vault",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x39254033945AA2E4809Cc2977E7087BEE48bd7Ab",
+          "address_as_listed": "0x39254033945AA2E4809Cc2977E7087BEE48bd7Ab",
+          "explorer_url": "https://etherscan.io/address/0x39254033945AA2E4809Cc2977E7087BEE48bd7Ab",
+          "scope_source_url": "https://etherscan.io/address/0x39254033945AA2E4809Cc2977E7087BEE48bd7Ab",
+          "scope_added_at": "2026-09-01T05:16:57.267Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:19.549Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 2416,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000e979edf516f88119fa2843fa3f08a9643f8e575",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0x0E979edF516f88119fa2843fA3f08A9643F8e575",
+              "bytecode_size_bytes": 20934,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "OUSD Token",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x2A8e1E676Ec238d8A992307B495b45B3fEAa5e86",
+          "address_as_listed": "0x2A8e1E676Ec238d8A992307B495b45B3fEAa5e86",
+          "explorer_url": "https://etherscan.io/address/0x2A8e1E676Ec238d8A992307B495b45B3fEAa5e86",
+          "scope_source_url": "https://etherscan.io/address/0x2A8e1E676Ec238d8A992307B495b45B3fEAa5e86",
+          "scope_added_at": "2026-09-01T05:16:57.267Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:19.641Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 3422,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x000000000000000000000000a7b7c59a1705e4a624ea8a4ad8a06f9de22dcc33",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0xA7B7c59a1705E4A624eA8a4ad8a06F9DE22Dcc33",
+              "bytecode_size_bytes": 9773,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "OETH Token",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x856c4Efb76C1D1AE02e20CEB03A2A6a08b0b8dC3",
+          "address_as_listed": "0x856c4Efb76C1D1AE02e20CEB03A2A6a08b0b8dC3",
+          "explorer_url": "https://etherscan.io/address/0x856c4Efb76C1D1AE02e20CEB03A2A6a08b0b8dC3",
+          "scope_source_url": "https://etherscan.io/address/0x856c4Efb76C1D1AE02e20CEB03A2A6a08b0b8dC3",
+          "scope_added_at": "2026-09-01T05:16:57.267Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:19.743Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 2416,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x000000000000000000000000d86756dbb01e75a11aadacb75c8495759ed92033",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0xD86756dBb01e75A11AaDaCB75c8495759ED92033",
+              "bytecode_size_bytes": 9772,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "WETH ARM",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x68025A4615407993A680102b08a23A61D11C657C",
+          "address_as_listed": "0x68025A4615407993A680102b08a23A61D11C657C",
+          "explorer_url": "https://etherscan.io/address/0x68025A4615407993A680102b08a23A61D11C657C",
+          "scope_source_url": "https://etherscan.io/address/0x68025A4615407993A680102b08a23A61D11C657C",
+          "scope_added_at": "2026-09-01T05:16:57.267Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:19.833Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 1683,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000006cdf0c6a16f67319c7e1b2d8052c88c99eae6b39",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0x6CDf0c6a16F67319C7E1B2D8052c88C99EAe6B39",
+              "bytecode_size_bytes": 24342,
+              "has_code": true
+            }
+          }
+        }
+      ],
+      "chains_verified": [
+        "Ethereum Mainnet (1)"
+      ]
+    },
+    {
+      "program_name": "Ether.fi",
+      "platform": "Immunefi",
+      "program_slug": "etherfi",
+      "program_url": "https://immunefi.com/bug-bounty/etherfi/information/",
+      "scope_url": "https://immunefi.com/bug-bounty/etherfi/scope/",
+      "status": "active",
+      "paused_at": null,
+      "invite_only": false,
+      "max_bounty_usd": 500000,
+      "reward_ranges": [
+        "Smart contract critical: $10,000 - $500,000",
+        "Smart contract high: $5,000 - $15,000",
+        "Smart contract medium: $1,000 - $5,000",
+        "Smart contract low: $1,000 (fixed)",
+        "Web/App critical: $5,000 - $25,000",
+        "Web/App high: $5,000 (fixed)",
+        "Web/App medium: $3,000 (fixed)",
+        "Web/App low: $1,500 (fixed)"
+      ],
+      "rewards_token": "USDC",
+      "kyc_required": true,
+      "kyc_level": null,
+      "poc_required": "required",
+      "primacy": "primacy_of_impact",
+      "launched_at": "2024-03-27T01:30:00.000Z",
+      "updated_at": "2026-11-24T12:36:12.526Z",
+      "assets_in_scope_count": 62,
+      "smart_contract_assets_in_scope_count": 58,
+      "assets_in_scope_summary": "62 assets in scope (58 smart contracts). Scope links by host: scrollscan.com: 20, etherscan.io: 34, optimistic.etherscan.io: 1, www.ether.fi: 1, arbiscan.io: 1, immunefi.com: 3, zkevm.polygonscan.com: 1, app.ether.fi: 1",
+      "scope_link_hosts": {
+        "scrollscan.com": 20,
+        "etherscan.io": 34,
+        "optimistic.etherscan.io": 1,
+        "www.ether.fi": 1,
+        "arbiscan.io": 1,
+        "immunefi.com": 3,
+        "zkevm.polygonscan.com": 1,
+        "app.ether.fi": 1
+      },
+      "defillama_tvl_usd": {
+        "source": "https://api.llama.fi/tvl/<slug>",
+        "fetched_at_utc": "2026-12-20T18:31:20.427Z",
+        "by_slug": {
+          "ether.fi-stake": 3043338155.586444,
+          "ether.fi-liquid": 246934395.36942318
+        },
+        "sum_of_listed_slugs_usd": 3290272551,
+        "note": "Sum of the listed DeFiLlama protocol slugs; DeFiLlama methodology, approximate."
+      },
+      "contracts": [
+        {
+          "name": "Liquidity Pool",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x308861A430be4cce5502d0A12724771Fc6DaF216",
+          "address_as_listed": "0x308861A430be4cce5502d0A12724771Fc6DaF216",
+          "explorer_url": "https://etherscan.io/address/0x308861A430be4cce5502d0A12724771Fc6DaF216",
+          "scope_source_url": "https://etherscan.io/address/0x308861A430be4cce5502d0A12724771Fc6DaF216",
+          "scope_added_at": "2024-03-27T14:07:21.822Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:19.981Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 845,
+            "native_balance_wei": "30800144541877998161",
+            "native_balance": 30.800144541877998,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x00000000000000000000000017a16747d03006c9754548ac0d0aff48783a4a45",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0x17A16747D03006c9754548AC0d0afF48783A4a45",
+              "bytecode_size_bytes": 22607,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "Staking Manager",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x25e821b7197B146F7713C3b89B6A4D83516B912d",
+          "address_as_listed": "0x25e821b7197B146F7713C3b89B6A4D83516B912d",
+          "explorer_url": "https://etherscan.io/address/0x25e821b7197B146F7713C3b89B6A4D83516B912d",
+          "scope_source_url": "https://etherscan.io/address/0x25e821b7197B146F7713C3b89B6A4D83516B912d",
+          "scope_added_at": "2024-03-27T14:03:36.348Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:20.064Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 845,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000006515b41bdcf83be5543b88591bc0bc34d844c9c2",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0x6515B41BDcf83BE5543B88591BC0bC34d844c9c2",
+              "bytecode_size_bytes": 14939,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "eETH",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x35fA164735182de50811E8e2E824cFb9B6118ac2",
+          "address_as_listed": "0x35fA164735182de50811E8e2E824cFb9B6118ac2",
+          "explorer_url": "https://etherscan.io/address/0x35fA164735182de50811E8e2E824cFb9B6118ac2",
+          "scope_source_url": "https://etherscan.io/address/0x35fA164735182de50811E8e2E824cFb9B6118ac2",
+          "scope_added_at": "2024-03-27T14:06:38.124Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:20.160Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 845,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x000000000000000000000000d1901dd36cbf4a81386d0162df2707f7ddb60527",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0xd1901dD36CBf4a81386d0162DF2707f7dDb60527",
+              "bytecode_size_bytes": 14897,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "WeETH",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0xCd5fE23C85820F7B72D0926FC9b05b43E359b7ee",
+          "address_as_listed": "0xCd5fE23C85820F7B72D0926FC9b05b43E359b7ee",
+          "explorer_url": "https://etherscan.io/address/0xCd5fE23C85820F7B72D0926FC9b05b43E359b7ee",
+          "scope_source_url": "https://etherscan.io/address/0xCd5fE23C85820F7B72D0926FC9b05b43E359b7ee",
+          "scope_added_at": "2024-03-27T14:06:52.694Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:20.262Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 845,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x000000000000000000000000a6ca0607190d03cf16fe6f2865cf40c3d160ccf3",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0xA6Ca0607190d03CF16fe6F2865Cf40c3D160ccf3",
+              "bytecode_size_bytes": 16108,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "EtherFiNodesManager",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x8B71140AD2e5d1E7018d2a7f8a288BD3CD38916F",
+          "address_as_listed": "0x8B71140AD2e5d1E7018d2a7f8a288BD3CD38916F",
+          "explorer_url": "https://etherscan.io/address/0x8B71140AD2e5d1E7018d2a7f8a288BD3CD38916F",
+          "scope_source_url": "https://etherscan.io/address/0x8B71140AD2e5d1E7018d2a7f8a288BD3CD38916F",
+          "scope_added_at": "2024-03-27T14:03:50.071Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:20.388Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 845,
+            "native_balance_wei": "35000000000000",
+            "native_balance": 3.5e-05,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x000000000000000000000000020016fa077515451975712595eb3e984907ad3b",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0x020016Fa077515451975712595EB3e984907ad3b",
+              "bytecode_size_bytes": 24478,
+              "has_code": true
+            }
+          }
+        }
+      ],
+      "chains_verified": [
+        "Ethereum Mainnet (1)"
+      ]
+    },
+    {
+      "program_name": "Ample Smart Contracts",
+      "platform": "HackenProof",
+      "program_slug": "ample-smart-contracts",
+      "program_url": "https://hackenproof.com/programs/ample-smart-contracts",
+      "scope_url": "https://hackenproof.com/programs/ample-smart-contracts",
+      "status": "active",
+      "paused_at": null,
+      "invite_only": false,
+      "max_bounty_usd": 20000,
+      "max_bounty_display": "$20,000",
+      "reward_ranges": [
+        "Smart contract critical: $0 - $20,000",
+        "Smart contract high: $0 - $5,000",
+        "Smart contract medium: $0 - $1,000",
+        "Smart contract low: $0 - $500"
+      ],
+      "rewards_token": null,
+      "kyc_required": false,
+      "kyc_level": null,
+      "poc_required": true,
+      "primacy": null,
+      "launched_at": "2026-04-01",
+      "updated_at": "2026-09-04",
+      "date_note": "HackenProof dates are displayed as \"DD Mon YYYY\" and converted to YYYY-MM-DD",
+      "assets_in_scope_count": 12,
+      "smart_contract_assets_in_scope_count": 12,
+      "assets_in_scope_summary": "12 in-scope targets (12 with contract addresses). Scope links by host: monadscan.com: 3, basescan.org: 3, arbiscan.io: 3, katanascan.com: 3",
+      "scope_link_hosts": {
+        "monadscan.com": 3,
+        "basescan.org": 3,
+        "arbiscan.io": 3,
+        "katanascan.com": 3
+      },
+      "submission_fee_usd": null,
+      "contracts": [
+        {
+          "name": "Base: AmplePerspective",
+          "chain": "Base",
+          "chain_id": 8453,
+          "address": "0x801aD3167D1578d5035a25425796b79cb4a31cbA",
+          "address_as_listed": "0x801ad3167d1578d5035a25425796b79cb4a31cba",
+          "explorer_url": "https://basescan.org/address/0x801aD3167D1578d5035a25425796b79cb4a31cbA",
+          "scope_source_url": "https://basescan.org/address/0x801ad3167d1578d5035a25425796b79cb4a31cba#code",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://base-rpc.publicnode.com",
+            "block_number": 73005525,
+            "block_timestamp_utc": "2026-12-20T18:31:20.000Z",
+            "verified_at_utc": "2026-12-20T18:31:20.664Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 1946,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "Base: AmpleEarnFactory",
+          "chain": "Base",
+          "chain_id": 8453,
+          "address": "0x62b304519ee30E205621920454c2802fB99DCa67",
+          "address_as_listed": "0x62b304519ee30e205621920454c2802fb99dca67",
+          "explorer_url": "https://basescan.org/address/0x62b304519ee30E205621920454c2802fB99DCa67",
+          "scope_source_url": "https://basescan.org/address/0x62b304519ee30e205621920454c2802fb99dca67#code",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://base-rpc.publicnode.com",
+            "block_number": 73005525,
+            "block_timestamp_utc": "2026-12-20T18:31:20.000Z",
+            "verified_at_utc": "2026-12-20T18:31:20.753Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 24485,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "Base: AmpleEarnCrossChainRouter",
+          "chain": "Base",
+          "chain_id": 8453,
+          "address": "0xF132654d677034C804cfb6432d27526088Deb0C5",
+          "address_as_listed": "0xf132654d677034c804cfb6432d27526088deb0c5",
+          "explorer_url": "https://basescan.org/address/0xF132654d677034C804cfb6432d27526088Deb0C5",
+          "scope_source_url": "https://basescan.org/address/0xf132654d677034c804cfb6432d27526088deb0c5#code",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://base-rpc.publicnode.com",
+            "block_number": 73005525,
+            "block_timestamp_utc": "2026-12-20T18:31:20.000Z",
+            "verified_at_utc": "2026-12-20T18:31:20.830Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 7792,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "Arbitrum: AmpleEarnCrossChainRouter",
+          "chain": "Arbitrum One",
+          "chain_id": 42161,
+          "address": "0xCab6a41090e274eFE7fE64CF0EC906F413686D36",
+          "address_as_listed": "0xcab6a41090e274efe7fe64cf0ec906f413686d36",
+          "explorer_url": "https://arbiscan.io/address/0xCab6a41090e274eFE7fE64CF0EC906F413686D36",
+          "scope_source_url": "https://arbiscan.io/address/0xcab6a41090e274efe7fe64cf0ec906f413686d36#code",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://arbitrum-one-rpc.publicnode.com",
+            "block_number": 535138816,
+            "block_timestamp_utc": "2026-12-20T18:31:15.000Z",
+            "verified_at_utc": "2026-12-20T18:31:20.984Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 7792,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "Arbitrum: AmpleEarnFactory",
+          "chain": "Arbitrum One",
+          "chain_id": 42161,
+          "address": "0x9881464adE08EaEa838d1ba06073A0c8F972B185",
+          "address_as_listed": "0x9881464ade08eaea838d1ba06073a0c8f972b185",
+          "explorer_url": "https://arbiscan.io/address/0x9881464adE08EaEa838d1ba06073A0c8F972B185",
+          "scope_source_url": "https://arbiscan.io/address/0x9881464ade08eaea838d1ba06073a0c8f972b185#code",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://arbitrum-one-rpc.publicnode.com",
+            "block_number": 535138816,
+            "block_timestamp_utc": "2026-12-20T18:31:15.000Z",
+            "verified_at_utc": "2026-12-20T18:31:21.057Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 24485,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        }
+      ],
+      "defillama_tvl_usd": {
+        "source": "https://api.llama.fi/tvl/<slug>",
+        "fetched_at_utc": "2026-12-20T18:31:21.578Z",
+        "by_slug": {
+          "ample": 181461.40131536263
+        },
+        "sum_of_listed_slugs_usd": 181461,
+        "note": "Sum of the listed DeFiLlama protocol slugs; DeFiLlama methodology, approximate."
+      },
+      "chains_verified": [
+        "Base (8453)",
+        "Arbitrum One (42161)"
+      ]
+    },
+    {
+      "program_name": "Multipli Smart Contracts",
+      "platform": "HackenProof",
+      "program_slug": "multipli-smart-contracts",
+      "program_url": "https://hackenproof.com/programs/multipli-smart-contracts",
+      "scope_url": "https://hackenproof.com/programs/multipli-smart-contracts",
+      "status": "active",
+      "paused_at": null,
+      "invite_only": false,
+      "max_bounty_usd": 10000,
+      "max_bounty_display": "$10,000",
+      "reward_ranges": [
+        "Smart contract critical: $5,000 - $10,000",
+        "Smart contract high: $2,000 - $5,000",
+        "Smart contract medium: $750 - $2,000",
+        "Smart contract low: $0 - $750"
+      ],
+      "rewards_token": null,
+      "kyc_required": false,
+      "kyc_level": null,
+      "poc_required": true,
+      "primacy": null,
+      "launched_at": "2026-02-24",
+      "updated_at": "2026-08-12",
+      "date_note": "HackenProof dates are displayed as \"DD Mon YYYY\" and converted to YYYY-MM-DD",
+      "assets_in_scope_count": 6,
+      "smart_contract_assets_in_scope_count": 6,
+      "assets_in_scope_summary": "6 in-scope targets (5 with contract addresses). Scope links by host: snowtrace.io: 5, github.com: 1",
+      "scope_link_hosts": {
+        "snowtrace.io": 5,
+        "github.com": 1
+      },
+      "submission_fee_usd": null,
+      "contracts": [
+        {
+          "name": "MultipliVault - Avalanche xUSDC",
+          "chain": "Avalanche C-Chain",
+          "chain_id": 43114,
+          "address": "0xb63601A11c5bDC79D511B8F73871d7C0d8B57AE9",
+          "address_as_listed": "0xb63601A11c5bDC79D511B8F73871d7C0d8B57AE9",
+          "explorer_url": "https://snowtrace.io/address/0xb63601A11c5bDC79D511B8F73871d7C0d8B57AE9",
+          "scope_source_url": "https://snowtrace.io/address/0xb63601A11c5bDC79D511B8F73871d7C0d8B57AE9/contract/43114/code",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://avalanche-c-chain-rpc.publicnode.com",
+            "block_number": 103646730,
+            "block_timestamp_utc": "2026-12-20T18:31:20.000Z",
+            "verified_at_utc": "2026-12-20T18:31:21.770Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 24279,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "AVAX",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "Token Contract (ERC1967Proxy) - Avalanche xUSDC",
+          "chain": "Avalanche C-Chain",
+          "chain_id": 43114,
+          "address": "0xCF0Eb4ac018C06a16ED5c63484823C7805e7599D",
+          "address_as_listed": "0xCF0Eb4ac018C06a16ED5c63484823C7805e7599D",
+          "explorer_url": "https://snowtrace.io/address/0xCF0Eb4ac018C06a16ED5c63484823C7805e7599D",
+          "scope_source_url": "https://snowtrace.io/address/0xCF0Eb4ac018C06a16ED5c63484823C7805e7599D/contract/43114/code",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://avalanche-c-chain-rpc.publicnode.com",
+            "block_number": 103646730,
+            "block_timestamp_utc": "2026-12-20T18:31:20.000Z",
+            "verified_at_utc": "2026-12-20T18:31:21.876Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 176,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "AVAX",
+            "eip1967_implementation_slot_raw": "0x00000000000000000000000043a045f016848117c10a8d89cf99432d8112432c",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0x43A045f016848117c10a8D89Cf99432D8112432C",
+              "bytecode_size_bytes": 24290,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "VaultFundManager - Avalanche xUSDC",
+          "chain": "Avalanche C-Chain",
+          "chain_id": 43114,
+          "address": "0x01e676EAA0C9780A88395c651349Cf08Fe52368e",
+          "address_as_listed": "0x01e676EAA0C9780A88395c651349Cf08Fe52368e",
+          "explorer_url": "https://snowtrace.io/address/0x01e676EAA0C9780A88395c651349Cf08Fe52368e",
+          "scope_source_url": "https://snowtrace.io/address/0x01e676EAA0C9780A88395c651349Cf08Fe52368e/contract/43114/code",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://avalanche-c-chain-rpc.publicnode.com",
+            "block_number": 103646730,
+            "block_timestamp_utc": "2026-12-20T18:31:20.000Z",
+            "verified_at_utc": "2026-12-20T18:31:21.976Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 10982,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "AVAX",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "RolesAuthority - Avalanche xUSDC",
+          "chain": "Avalanche C-Chain",
+          "chain_id": 43114,
+          "address": "0xf580B985e2Fd8A8b0e4a56C2a7E24bC28e872609",
+          "address_as_listed": "0xf580B985e2Fd8A8b0e4a56C2a7E24bC28e872609",
+          "explorer_url": "https://snowtrace.io/address/0xf580B985e2Fd8A8b0e4a56C2a7E24bC28e872609",
+          "scope_source_url": "https://snowtrace.io/address/0xf580B985e2Fd8A8b0e4a56C2a7E24bC28e872609/contract/43114/code",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://avalanche-c-chain-rpc.publicnode.com",
+            "block_number": 103646730,
+            "block_timestamp_utc": "2026-12-20T18:31:20.000Z",
+            "verified_at_utc": "2026-12-20T18:31:22.065Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 3603,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "AVAX",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "VariableVaultFee - Avalanche",
+          "chain": "Avalanche C-Chain",
+          "chain_id": 43114,
+          "address": "0x4E5FEa916ef8458b8D877BD760B6930Fb4f28B72",
+          "address_as_listed": "0x4E5FEa916ef8458b8D877BD760B6930Fb4f28B72",
+          "explorer_url": "https://snowtrace.io/address/0x4E5FEa916ef8458b8D877BD760B6930Fb4f28B72",
+          "scope_source_url": "https://snowtrace.io/address/0x4E5FEa916ef8458b8D877BD760B6930Fb4f28B72/contract/43114/code",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://avalanche-c-chain-rpc.publicnode.com",
+            "block_number": 103646730,
+            "block_timestamp_utc": "2026-12-20T18:31:20.000Z",
+            "verified_at_utc": "2026-12-20T18:31:22.153Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 6089,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "AVAX",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        }
+      ],
+      "defillama_tvl_usd": {
+        "source": "https://api.llama.fi/tvl/<slug>",
+        "fetched_at_utc": "2026-12-20T18:31:22.652Z",
+        "by_slug": {
+          "multipli.fi": 0
+        },
+        "sum_of_listed_slugs_usd": 0,
+        "note": "Sum of the listed DeFiLlama protocol slugs; DeFiLlama methodology, approximate."
+      },
+      "chains_verified": [
+        "Avalanche C-Chain (43114)"
+      ]
+    },
+    {
+      "program_name": "Treehouse Smart Contracts",
+      "platform": "HackenProof",
+      "program_slug": "treehouse-smart-contracts",
+      "program_url": "https://hackenproof.com/programs/treehouse-smart-contracts",
+      "scope_url": "https://hackenproof.com/programs/treehouse-smart-contracts",
+      "status": "active",
+      "paused_at": null,
+      "invite_only": false,
+      "max_bounty_usd": 50000,
+      "max_bounty_display": "$50,000",
+      "reward_ranges": [
+        "Smart contract critical: $25,000 - $50,000",
+        "Smart contract high: $5,000 - $25,000",
+        "Smart contract medium: $500 - $5,000",
+        "Smart contract low: $250 - $500"
+      ],
+      "rewards_token": null,
+      "kyc_required": false,
+      "kyc_level": null,
+      "poc_required": true,
+      "primacy": null,
+      "launched_at": "2025-04-10",
+      "updated_at": "2026-09-24",
+      "date_note": "HackenProof dates are displayed as \"DD Mon YYYY\" and converted to YYYY-MM-DD",
+      "assets_in_scope_count": 68,
+      "smart_contract_assets_in_scope_count": 67,
+      "assets_in_scope_summary": "68 in-scope targets (68 with contract addresses). Scope links by host: etherscan.io: 68",
+      "scope_link_hosts": {
+        "etherscan.io": 68
+      },
+      "submission_fee_usd": null,
+      "contracts": [
+        {
+          "name": "tETH token - proxy address",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0xD11c452fc99cF405034ee446803b6F6c1F6d5ED8",
+          "address_as_listed": "0xD11c452fc99cF405034ee446803b6F6c1F6d5ED8",
+          "explorer_url": "https://etherscan.io/address/0xD11c452fc99cF405034ee446803b6F6c1F6d5ED8",
+          "scope_source_url": "https://etherscan.io/address/0xD11c452fc99cF405034ee446803b6F6c1F6d5ED8",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:22.742Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 176,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x000000000000000000000000d1a622566f277aa76c3c47a30469432aaec95e38",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0xD1A622566F277AA76c3C47A30469432AAec95E38",
+              "bytecode_size_bytes": 14383,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "tETH_Vault",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x551d155760ae96050439AD24Ae98A96c765d761B",
+          "address_as_listed": "0x551d155760ae96050439AD24Ae98A96c765d761B",
+          "explorer_url": "https://etherscan.io/address/0x551d155760ae96050439AD24Ae98A96c765d761B",
+          "scope_source_url": "https://etherscan.io/address/0x551d155760ae96050439AD24Ae98A96c765d761B",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:22.807Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 5819,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "tETH_router",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0xeFA3fa8e85D2b3CfdB250CdeA156c2c6C90628F5",
+          "address_as_listed": "0xeFA3fa8e85D2b3CfdB250CdeA156c2c6C90628F5",
+          "explorer_url": "https://etherscan.io/address/0xeFA3fa8e85D2b3CfdB250CdeA156c2c6C90628F5",
+          "scope_source_url": "https://etherscan.io/address/0xeFA3fa8e85D2b3CfdB250CdeA156c2c6C90628F5",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:22.889Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 6300,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "TreehouseRedemptionV2",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0xcd63a29FAfF07130d3Af89bB4f40778938AaBB85",
+          "address_as_listed": "0xcd63a29FAfF07130d3Af89bB4f40778938AaBB85",
+          "explorer_url": "https://etherscan.io/address/0xcd63a29FAfF07130d3Af89bB4f40778938AaBB85",
+          "scope_source_url": "https://etherscan.io/address/0xcd63a29FAfF07130d3Af89bB4f40778938AaBB85",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:22.967Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 9439,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "IAU_wstETH",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x1B6238E95bBCABEE58997c99BaDD4154ad68BA92",
+          "address_as_listed": "0x1B6238E95bBCABEE58997c99BaDD4154ad68BA92",
+          "explorer_url": "https://etherscan.io/address/0x1B6238E95bBCABEE58997c99BaDD4154ad68BA92",
+          "scope_source_url": "https://etherscan.io/address/0x1B6238E95bBCABEE58997c99BaDD4154ad68BA92",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:23.033Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 5477,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        }
+      ],
+      "defillama_tvl_usd": {
+        "source": "https://api.llama.fi/tvl/<slug>",
+        "fetched_at_utc": "2026-12-20T18:31:23.534Z",
+        "by_slug": {
+          "treehouse-protocol": 40121955.78786823
+        },
+        "sum_of_listed_slugs_usd": 40121956,
+        "note": "Sum of the listed DeFiLlama protocol slugs; DeFiLlama methodology, approximate."
+      },
+      "chains_verified": [
+        "Ethereum Mainnet (1)"
+      ]
+    },
+    {
+      "program_name": "Citrea Protocol & Smart Contracts",
+      "platform": "HackenProof",
+      "program_slug": "citrea-protocol-and-smart-contracts",
+      "program_url": "https://hackenproof.com/programs/citrea-protocol-and-smart-contracts",
+      "scope_url": "https://hackenproof.com/programs/citrea-protocol-and-smart-contracts",
+      "status": "active",
+      "paused_at": null,
+      "invite_only": false,
+      "max_bounty_usd": 250000,
+      "max_bounty_display": "$250,000",
+      "reward_ranges": [
+        "Smart contract critical: $25,000 - $250,000",
+        "Smart contract high: $10,000 - $25,000",
+        "Smart contract medium: $1,000 - $3,000",
+        "Smart contract low: $100 - $1,000"
+      ],
+      "rewards_token": null,
+      "kyc_required": true,
+      "kyc_level": null,
+      "poc_required": true,
+      "primacy": null,
+      "launched_at": "2026-01-28",
+      "updated_at": "2026-11-11",
+      "date_note": "HackenProof dates are displayed as \"DD Mon YYYY\" and converted to YYYY-MM-DD",
+      "assets_in_scope_count": 42,
+      "smart_contract_assets_in_scope_count": 39,
+      "assets_in_scope_summary": "42 in-scope targets (38 with contract addresses). Scope links by host: rpc.mainnet.citrea.xyz: 1, github.com: 3, explorer.mainnet.citrea.xyz: 30, etherscan.io: 6, basescan.org: 1, bscscan.com: 1",
+      "scope_link_hosts": {
+        "rpc.mainnet.citrea.xyz": 1,
+        "github.com": 3,
+        "explorer.mainnet.citrea.xyz": 30,
+        "etherscan.io": 6,
+        "basescan.org": 1,
+        "bscscan.com": 1
+      },
+      "submission_fee_usd": 5,
+      "contracts": [
+        {
+          "name": "Ethereum USDC Bridge (SourceOFTAdapter) Proxy",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0xdaa289CC487Cf95Ba99Db62f791c7E2d2a4b868E",
+          "address_as_listed": "0xdaa289CC487Cf95Ba99Db62f791c7E2d2a4b868E",
+          "explorer_url": "https://etherscan.io/address/0xdaa289CC487Cf95Ba99Db62f791c7E2d2a4b868E",
+          "scope_source_url": "https://etherscan.io/address/0xdaa289CC487Cf95Ba99Db62f791c7E2d2a4b868E",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:23.641Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 1528,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x000000000000000000000000bc9bdd439a71418c6a5d4f6c37bae75c8215ec03",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0xBc9BdD439A71418c6A5d4F6c37baE75c8215eC03",
+              "bytecode_size_bytes": 13478,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "Ethereum WBTC Bridge (WBTCOFTAdapter)",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x2c01390E10e44C968B73A7BcFF7E4b4F50ba76Ed",
+          "address_as_listed": "0x2c01390E10e44C968B73A7BcFF7E4b4F50ba76Ed",
+          "explorer_url": "https://etherscan.io/address/0x2c01390E10e44C968B73A7BcFF7E4b4F50ba76Ed",
+          "scope_source_url": "https://etherscan.io/address/0x2c01390E10e44C968B73A7BcFF7E4b4F50ba76Ed",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:23.715Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 14000,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "CitreaTokenOFT (Ethereum)",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0xE1CD98671869aEd24889fA86172153Cdf1d220DD",
+          "address_as_listed": "0xE1CD98671869aEd24889fA86172153Cdf1d220DD",
+          "explorer_url": "https://etherscan.io/address/0xE1CD98671869aEd24889fA86172153Cdf1d220DD",
+          "scope_source_url": "https://etherscan.io/address/0xE1CD98671869aEd24889fA86172153Cdf1d220DD",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:23.784Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 12206,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "CitreaTokenOFT (Base)",
+          "chain": "Base",
+          "chain_id": 8453,
+          "address": "0x11030f79109269d796fd0FB956D6244e502757f7",
+          "address_as_listed": "0x11030f79109269d796fd0FB956D6244e502757f7",
+          "explorer_url": "https://basescan.org/address/0x11030f79109269d796fd0FB956D6244e502757f7",
+          "scope_source_url": "https://basescan.org/address/0x11030f79109269d796fd0FB956D6244e502757f7",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://base-rpc.publicnode.com",
+            "block_number": 73005525,
+            "block_timestamp_utc": "2026-12-20T18:31:20.000Z",
+            "verified_at_utc": "2026-12-20T18:31:23.864Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 12206,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "CitreaTokenOFT (BSC)",
+          "chain": "BNB Smart Chain",
+          "chain_id": 56,
+          "address": "0x6dFbBb567Ee504016aD06E0880A96238c7EAC61d",
+          "address_as_listed": "0x6dFbBb567Ee504016aD06E0880A96238c7EAC61d",
+          "explorer_url": "https://bscscan.com/address/0x6dFbBb567Ee504016aD06E0880A96238c7EAC61d",
+          "scope_source_url": "https://bscscan.com/address/0x6dFbBb567Ee504016aD06E0880A96238c7EAC61d",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://bsc-rpc.publicnode.com",
+            "block_number": 140497368,
+            "block_timestamp_utc": "2026-12-20T18:31:23.000Z",
+            "verified_at_utc": "2026-12-20T18:31:24.063Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 12206,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "BNB",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        }
+      ],
+      "defillama_tvl_usd": {
+        "source": "https://api.llama.fi/tvl/<slug>",
+        "fetched_at_utc": "2026-12-20T18:31:24.559Z",
+        "by_slug": {
+          "citrea-bridge": 4348809.524640286
+        },
+        "sum_of_listed_slugs_usd": 4348810,
+        "note": "Sum of the listed DeFiLlama protocol slugs; DeFiLlama methodology, approximate."
+      },
+      "chains_verified": [
+        "Ethereum Mainnet (1)",
+        "Base (8453)",
+        "BNB Smart Chain (56)"
+      ]
+    },
+    {
+      "program_name": "Polymarket",
+      "platform": "Cantina",
+      "program_slug": "ff945ca2-2a6e-4b83-b1b6-7a0cd3b94bea",
+      "program_url": "https://cantina.xyz/bounties/ff945ca2-2a6e-4b83-b1b6-7a0cd3b94bea",
+      "scope_url": "https://cantina.xyz/bounties/ff945ca2-2a6e-4b83-b1b6-7a0cd3b94bea",
+      "status": "active",
+      "cantina_status_raw": "live",
+      "paused_at": null,
+      "invite_only": false,
+      "max_bounty_usd": 5000000,
+      "max_bounty_display": "5000000 USDC (Cantina totalRewardPot)",
+      "reward_ranges": [
+        "Smart Contract - Tier 1: Core Protocol critical: $250,000 - $5,000,000",
+        "Smart Contract - Tier 1: Core Protocol high: $10,000 - $250,000",
+        "Smart Contract - Tier 1: Core Protocol medium: $1,000 - $10,000",
+        "Smart Contract - Tier 1: Core Protocol low: $10 - $1,000",
+        "Web & App critical: $37,500 - $187,500",
+        "Web & App high: $7,500 - $37,500",
+        "Web & App medium: $750 - $7,500",
+        "Web & App low: $7.5 - $750",
+        "Smart Contract - Tier 2: Infrastructure critical: $50,000 - $2,500,000",
+        "Smart Contract - Tier 2: Infrastructure high: $10,000 - $50,000",
+        "Smart Contract - Tier 2: Infrastructure medium: $1,000 - $10,000",
+        "Smart Contract - Tier 2: Infrastructure low: $10 - $1,000"
+      ],
+      "rewards_token": "USDC",
+      "kyc_required": true,
+      "kyc_level": null,
+      "poc_required": null,
+      "primacy": null,
+      "launched_at": "2026-04-12T22:00:00Z",
+      "updated_at": null,
+      "date_note": "Cantina public API does not expose an updated_at field; launched_at is timeframe.start",
+      "assets_in_scope_count": 49,
+      "smart_contract_assets_in_scope_count": 47,
+      "assets_in_scope_summary": "49 structured/linked scope entries with contract addresses extracted (assets arrays, HTML tables in group descriptions, markdown tables in instructions). Links by host: polygonscan.com: 47, polymarket.com: 1",
+      "scope_link_hosts": {
+        "polygonscan.com": 47,
+        "polymarket.com": 1
+      },
+      "submission_fee_usd": 5,
+      "contracts": [
+        {
+          "name": "ConditionalTokens",
+          "chain": "Polygon PoS",
+          "chain_id": 137,
+          "address": "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045",
+          "address_as_listed": "0x4D97DCd97eC945f40cF65F87097ACe5EA0476045",
+          "explorer_url": "https://polygonscan.com/address/0x4D97DCd97eC945f40cF65F87097ACe5EA0476045",
+          "scope_source_url": "https://polygonscan.com/address/0x4D97DCd97eC945f40cF65F87097ACe5EA0476045",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://polygon-bor-rpc.publicnode.com",
+            "block_number": 99390640,
+            "block_timestamp_utc": "2026-12-20T18:31:24.000Z",
+            "verified_at_utc": "2026-12-20T18:31:24.772Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 15007,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "POL",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "NegRiskAdapter",
+          "chain": "Polygon PoS",
+          "chain_id": 137,
+          "address": "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296",
+          "address_as_listed": "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296",
+          "explorer_url": "https://polygonscan.com/address/0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296",
+          "scope_source_url": "https://polygonscan.com/address/0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://polygon-bor-rpc.publicnode.com",
+            "block_number": 99390640,
+            "block_timestamp_utc": "2026-12-20T18:31:24.000Z",
+            "verified_at_utc": "2026-12-20T18:31:24.852Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 17258,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "POL",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "CTFExchangeV2",
+          "chain": "Polygon PoS",
+          "chain_id": 137,
+          "address": "0xE111180000d2663C0091e4f400237545B87B996B",
+          "address_as_listed": "0xE111180000d2663C0091e4f400237545B87B996B",
+          "explorer_url": "https://polygonscan.com/address/0xE111180000d2663C0091e4f400237545B87B996B",
+          "scope_source_url": "https://polygonscan.com/address/0xE111180000d2663C0091e4f400237545B87B996B",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://polygon-bor-rpc.publicnode.com",
+            "block_number": 99390640,
+            "block_timestamp_utc": "2026-12-20T18:31:24.000Z",
+            "verified_at_utc": "2026-12-20T18:31:24.985Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 21037,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "POL",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "CollateralToken / pUSD proxy",
+          "chain": "Polygon PoS",
+          "chain_id": 137,
+          "address": "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB",
+          "address_as_listed": "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB",
+          "explorer_url": "https://polygonscan.com/address/0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB",
+          "scope_source_url": "https://polygonscan.com/address/0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://polygon-bor-rpc.publicnode.com",
+            "block_number": 99390640,
+            "block_timestamp_utc": "2026-12-20T18:31:24.000Z",
+            "verified_at_utc": "2026-12-20T18:31:25.099Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 61,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "POL",
+            "eip1967_implementation_slot_raw": "0x000000000000000000000000ce84e053301a82937f90ee2c2c1889cab1db25de",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0xCe84E053301A82937F90ee2C2c1889cAb1db25dE",
+              "bytecode_size_bytes": 7781,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "PositionManager",
+          "chain": "Polygon PoS",
+          "chain_id": 137,
+          "address": "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF",
+          "address_as_listed": "0x006F54F7f9A22e0000CC2AB60031000000ae9fEF",
+          "explorer_url": "https://polygonscan.com/address/0x006F54F7f9A22e0000CC2AB60031000000ae9fEF",
+          "scope_source_url": "https://polygonscan.com/address/0x006F54F7f9A22e0000CC2AB60031000000ae9fEF",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://polygon-bor-rpc.publicnode.com",
+            "block_number": 99390640,
+            "block_timestamp_utc": "2026-12-20T18:31:24.000Z",
+            "verified_at_utc": "2026-12-20T18:31:25.244Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 61,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "POL",
+            "eip1967_implementation_slot_raw": "0x000000000000000000000000cc5de1e9d14a7ab75e872e23fc9d605518bac2d0",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0xCc5De1e9D14a7AB75E872E23FC9D605518Bac2D0",
+              "bytecode_size_bytes": 10235,
+              "has_code": true
+            }
+          }
+        }
+      ],
+      "defillama_tvl_usd": {
+        "source": "https://api.llama.fi/tvl/<slug>",
+        "fetched_at_utc": "2026-12-20T18:31:26.260Z",
+        "by_slug": {
+          "polymarket-international": 288761614.3544839,
+          "polymarket-perps": 70075610.10344778
+        },
+        "sum_of_listed_slugs_usd": 358837224,
+        "note": "Sum of the listed DeFiLlama protocol slugs; DeFiLlama methodology, approximate."
+      },
+      "chains_verified": [
+        "Polygon PoS (137)"
+      ]
+    },
+    {
+      "program_name": "Exactly Bug Bounty",
+      "platform": "Cantina",
+      "program_slug": "276fd65d-f84d-4be3-8e2a-88f1dc1cd959",
+      "program_url": "https://cantina.xyz/bounties/276fd65d-f84d-4be3-8e2a-88f1dc1cd959",
+      "scope_url": "https://cantina.xyz/bounties/276fd65d-f84d-4be3-8e2a-88f1dc1cd959",
+      "status": "active",
+      "cantina_status_raw": "live",
+      "paused_at": null,
+      "invite_only": false,
+      "max_bounty_usd": 25000,
+      "max_bounty_display": "25000 USDC (Cantina totalRewardPot)",
+      "reward_ranges": [
+        "Smart Contracts critical: $10,000 - $25,000",
+        "Smart Contracts high: $5,000 - $10,000"
+      ],
+      "rewards_token": "USDC",
+      "kyc_required": true,
+      "kyc_level": null,
+      "poc_required": null,
+      "primacy": null,
+      "launched_at": "2026-11-12T18:30:00Z",
+      "updated_at": null,
+      "date_note": "Cantina public API does not expose an updated_at field; launched_at is timeframe.start",
+      "assets_in_scope_count": 54,
+      "smart_contract_assets_in_scope_count": 54,
+      "assets_in_scope_summary": "54 structured/linked scope entries with contract addresses extracted (assets arrays, HTML tables in group descriptions, markdown tables in instructions). Links by host: optimistic.etherscan.io: 22, basescan.org: 32",
+      "scope_link_hosts": {
+        "optimistic.etherscan.io": 22,
+        "basescan.org": 32
+      },
+      "submission_fee_usd": 50,
+      "contracts": [
+        {
+          "name": "Auditor (Optimism)",
+          "chain": "OP Mainnet (Optimism)",
+          "chain_id": 10,
+          "address": "0xaEb62e6F27BC103702E7BC879AE98bceA56f027E",
+          "address_as_listed": "0xaEb62e6F27BC103702E7BC879AE98bceA56f027E",
+          "explorer_url": "https://optimistic.etherscan.io/address/0xaEb62e6F27BC103702E7BC879AE98bceA56f027E",
+          "scope_source_url": "https://optimistic.etherscan.io/address/0xaEb62e6F27BC103702E7BC879AE98bceA56f027E",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://optimism-rpc.publicnode.com",
+            "block_number": 161096354,
+            "block_timestamp_utc": "2026-12-20T18:31:25.000Z",
+            "verified_at_utc": "2026-12-20T18:31:26.464Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 1648,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000003f55a319d2fd003f87a96c1c3484121936243c46",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0x3f55a319d2fd003F87a96C1c3484121936243c46",
+              "bytecode_size_bytes": 10038,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "MarketUSDC (Optimism)",
+          "chain": "OP Mainnet (Optimism)",
+          "chain_id": 10,
+          "address": "0x6926B434CCe9b5b7966aE1BfEef6D0A7DCF3A8bb",
+          "address_as_listed": "0x6926B434CCe9b5b7966aE1BfEef6D0A7DCF3A8bb",
+          "explorer_url": "https://optimistic.etherscan.io/address/0x6926B434CCe9b5b7966aE1BfEef6D0A7DCF3A8bb",
+          "scope_source_url": "https://optimistic.etherscan.io/address/0x6926B434CCe9b5b7966aE1BfEef6D0A7DCF3A8bb",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://optimism-rpc.publicnode.com",
+            "block_number": 161096354,
+            "block_timestamp_utc": "2026-12-20T18:31:25.000Z",
+            "verified_at_utc": "2026-12-20T18:31:26.560Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 1665,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x000000000000000000000000ebd58c87a63689b9dea6690ad76bdbcd44d9eb19",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0xEBd58C87A63689B9DEa6690aD76BDBCd44d9eB19",
+              "bytecode_size_bytes": 24542,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "MarketWETH (Optimism)",
+          "chain": "OP Mainnet (Optimism)",
+          "chain_id": 10,
+          "address": "0xc4d4500326981eacD020e20A81b1c479c161c7EF",
+          "address_as_listed": "0xc4d4500326981eacD020e20A81b1c479c161c7EF",
+          "explorer_url": "https://optimistic.etherscan.io/address/0xc4d4500326981eacD020e20A81b1c479c161c7EF",
+          "scope_source_url": "https://optimistic.etherscan.io/address/0xc4d4500326981eacD020e20A81b1c479c161c7EF",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://optimism-rpc.publicnode.com",
+            "block_number": 161096354,
+            "block_timestamp_utc": "2026-12-20T18:31:25.000Z",
+            "verified_at_utc": "2026-12-20T18:31:26.672Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 1648,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x000000000000000000000000833be3f17779387a9988dd7f176083b7c8dad126",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0x833Be3F17779387a9988DD7f176083b7c8dAd126",
+              "bytecode_size_bytes": 24542,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "MarketUSDC (Base)",
+          "chain": "Base",
+          "chain_id": 8453,
+          "address": "0x61EDAcB54aA8a689013682529df8914C87692E4b",
+          "address_as_listed": "0x61EDAcB54aA8a689013682529df8914C87692E4b",
+          "explorer_url": "https://basescan.org/address/0x61EDAcB54aA8a689013682529df8914C87692E4b",
+          "scope_source_url": "https://basescan.org/address/0x61EDAcB54aA8a689013682529df8914C87692E4b",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://base-rpc.publicnode.com",
+            "block_number": 73005525,
+            "block_timestamp_utc": "2026-12-20T18:31:20.000Z",
+            "verified_at_utc": "2026-12-20T18:31:26.795Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 1848,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x000000000000000000000000b4b6d4e969001dccc6bf50c4f4bd394fb4ed0b77",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0xB4B6d4E969001dccc6bF50c4f4bd394fb4Ed0b77",
+              "bytecode_size_bytes": 24022,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "MarketWETH (Base)",
+          "chain": "Base",
+          "chain_id": 8453,
+          "address": "0x52eE5238e5676598551c8d2bBcCB62c72FC3A0c4",
+          "address_as_listed": "0x52eE5238e5676598551c8d2bBcCB62c72FC3A0c4",
+          "explorer_url": "https://basescan.org/address/0x52eE5238e5676598551c8d2bBcCB62c72FC3A0c4",
+          "scope_source_url": "https://basescan.org/address/0x52eE5238e5676598551c8d2bBcCB62c72FC3A0c4",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://base-rpc.publicnode.com",
+            "block_number": 73005525,
+            "block_timestamp_utc": "2026-12-20T18:31:20.000Z",
+            "verified_at_utc": "2026-12-20T18:31:26.911Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 1848,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x00000000000000000000000003859fa7549449a7dde7663e5c06a38c5b0d4489",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0x03859FA7549449a7DDe7663e5C06A38C5b0d4489",
+              "bytecode_size_bytes": 24022,
+              "has_code": true
+            }
+          }
+        }
+      ],
+      "defillama_tvl_usd": {
+        "source": "https://api.llama.fi/tvl/<slug>",
+        "fetched_at_utc": "2026-12-20T18:31:27.412Z",
+        "by_slug": {
+          "exactly": 9948545.509388583
+        },
+        "sum_of_listed_slugs_usd": 9948546,
+        "note": "Sum of the listed DeFiLlama protocol slugs; DeFiLlama methodology, approximate."
+      },
+      "chains_verified": [
+        "OP Mainnet (Optimism) (10)",
+        "Base (8453)"
+      ]
+    },
+    {
+      "program_name": "Coinbase",
+      "platform": "Cantina",
+      "program_slug": "55316f42-3c5e-4746-9bd0-0f18dcbc344b",
+      "program_url": "https://cantina.xyz/bounties/55316f42-3c5e-4746-9bd0-0f18dcbc344b",
+      "scope_url": "https://cantina.xyz/bounties/55316f42-3c5e-4746-9bd0-0f18dcbc344b",
+      "status": "active",
+      "cantina_status_raw": "live",
+      "paused_at": null,
+      "invite_only": false,
+      "max_bounty_usd": 5000000,
+      "max_bounty_display": "5000000 USDC (Cantina totalRewardPot)",
+      "reward_ranges": [
+        "Tier 0 critical: $5,000,000",
+        "Tier 0 high: $500,000",
+        "Tier 0 medium: $50,000",
+        "Tier 0 low: $5,000",
+        "Tier 0 informational: $0",
+        "Tier 1 critical: $500,000",
+        "Tier 1 high: $50,000",
+        "Tier 1 medium: $5,000",
+        "Tier 1 low: $500",
+        "Tier 1 informational: $0"
+      ],
+      "rewards_token": "USDC",
+      "kyc_required": true,
+      "kyc_level": null,
+      "poc_required": null,
+      "primacy": null,
+      "launched_at": "2025-07-08T14:00:00Z",
+      "updated_at": null,
+      "date_note": "Cantina public API does not expose an updated_at field; launched_at is timeframe.start",
+      "assets_in_scope_count": 225,
+      "smart_contract_assets_in_scope_count": 204,
+      "assets_in_scope_summary": "225 structured/linked scope entries with contract addresses extracted (assets arrays, HTML tables in group descriptions, markdown tables in instructions). Links by host: basescan.org: 133, etherscan.io: 22, optimistic.etherscan.io: 14, arbiscan.io: 12, polygonscan.com: 7, snowtrace.io: 5, bscscan.com: 9, explorer.zksync.io: 2",
+      "scope_link_hosts": {
+        "basescan.org": 133,
+        "etherscan.io": 22,
+        "optimistic.etherscan.io": 14,
+        "arbiscan.io": 12,
+        "polygonscan.com": 7,
+        "snowtrace.io": 5,
+        "bscscan.com": 9,
+        "explorer.zksync.io": 2
+      },
+      "submission_fee_usd": null,
+      "contracts": [
+        {
+          "name": "PolicyManager (Base)",
+          "chain": "Base",
+          "chain_id": 8453,
+          "address": "0x75b3015780776952102a8bFA6202d2e3c1F4EFc5",
+          "address_as_listed": "0x75b3015780776952102a8bFA6202d2e3c1F4EFc5",
+          "explorer_url": "https://basescan.org/address/0x75b3015780776952102a8bFA6202d2e3c1F4EFc5",
+          "scope_source_url": "https://basescan.org/address/0x75b3015780776952102a8bFA6202d2e3c1F4EFc5",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://base-rpc.publicnode.com",
+            "block_number": 73005525,
+            "block_timestamp_utc": "2026-12-20T18:31:20.000Z",
+            "verified_at_utc": "2026-12-20T18:31:27.503Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 20031,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "MorphoLendPolicy (Base)",
+          "chain": "Base",
+          "chain_id": 8453,
+          "address": "0x015Cf8dbB7F1045280B96d0afd308dFa7AcB84F0",
+          "address_as_listed": "0x015Cf8dbB7F1045280B96d0afd308dFa7AcB84F0",
+          "explorer_url": "https://basescan.org/address/0x015Cf8dbB7F1045280B96d0afd308dFa7AcB84F0",
+          "scope_source_url": "https://basescan.org/address/0x015Cf8dbB7F1045280B96d0afd308dFa7AcB84F0",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://base-rpc.publicnode.com",
+            "block_number": 73005525,
+            "block_timestamp_utc": "2026-12-20T18:31:20.000Z",
+            "verified_at_utc": "2026-12-20T18:31:27.585Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 16124,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "PublicERC6492Validator (Base)",
+          "chain": "Base",
+          "chain_id": 8453,
+          "address": "0xBde308aEFDdF0fc0bd2156348F380719620d65Cc",
+          "address_as_listed": "0xBde308aEFDdF0fc0bd2156348F380719620d65Cc",
+          "explorer_url": "https://basescan.org/address/0xBde308aEFDdF0fc0bd2156348F380719620d65Cc",
+          "scope_source_url": "https://basescan.org/address/0xBde308aEFDdF0fc0bd2156348F380719620d65Cc",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://base-rpc.publicnode.com",
+            "block_number": 73005525,
+            "block_timestamp_utc": "2026-12-20T18:31:20.000Z",
+            "verified_at_utc": "2026-12-20T18:31:27.678Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 1027,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "MagicSpend (Base)",
+          "chain": "Base",
+          "chain_id": 8453,
+          "address": "0x736b661a643B57F11d131CB3Ae6129C22ea02843",
+          "address_as_listed": "0x736b661a643B57F11d131CB3Ae6129C22ea02843",
+          "explorer_url": "https://basescan.org/address/0x736b661a643B57F11d131CB3Ae6129C22ea02843",
+          "scope_source_url": "https://basescan.org/address/0x736b661a643B57F11d131CB3Ae6129C22ea02843",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://base-rpc.publicnode.com",
+            "block_number": 73005525,
+            "block_timestamp_utc": "2026-12-20T18:31:20.000Z",
+            "verified_at_utc": "2026-12-20T18:31:27.741Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 6164,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        }
+      ],
+      "defillama_tvl_usd": {
+        "source": "https://api.llama.fi/tvl/<slug>",
+        "fetched_at_utc": "2026-12-20T18:31:27.741Z",
+        "by_slug": {},
+        "sum_of_listed_slugs_usd": null,
+        "note": "No matching DeFiLlama protocol slug identified for this program"
+      },
+      "chains_verified": [
+        "Base (8453)"
+      ]
+    },
+    {
+      "program_name": "Kiln V2 Bounty",
+      "platform": "Cantina",
+      "program_slug": "185c683c-77e7-4b71-822d-95e1a98fee9e",
+      "program_url": "https://cantina.xyz/bounties/185c683c-77e7-4b71-822d-95e1a98fee9e",
+      "scope_url": "https://cantina.xyz/bounties/185c683c-77e7-4b71-822d-95e1a98fee9e",
+      "status": "active",
+      "cantina_status_raw": "live",
+      "paused_at": null,
+      "invite_only": false,
+      "max_bounty_usd": 500000,
+      "max_bounty_display": "500000 USDC (Cantina totalRewardPot)",
+      "reward_ranges": [],
+      "rewards_token": "USDC",
+      "kyc_required": true,
+      "kyc_level": null,
+      "poc_required": null,
+      "primacy": null,
+      "launched_at": "2024-09-09T00:00:00Z",
+      "updated_at": null,
+      "date_note": "Cantina public API does not expose an updated_at field; launched_at is timeframe.start",
+      "assets_in_scope_count": 32,
+      "smart_contract_assets_in_scope_count": 32,
+      "assets_in_scope_summary": "32 structured/linked scope entries with contract addresses extracted (assets arrays, HTML tables in group descriptions, markdown tables in instructions). Links by host: etherscan.io: 32",
+      "scope_link_hosts": {
+        "etherscan.io": 32
+      },
+      "submission_fee_usd": 30,
+      "contracts": [
+        {
+          "name": "Nexus",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x8a113dA63F02811E63C1e38Ef615DF94df5D9e70",
+          "address_as_listed": "0x8a113da63f02811e63c1e38ef615df94df5d9e70",
+          "explorer_url": "https://etherscan.io/address/0x8a113dA63F02811E63C1e38Ef615DF94df5D9e70",
+          "scope_source_url": "https://etherscan.io/address/0x8a113da63f02811e63c1e38ef615df94df5d9e70",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:27.908Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 3874,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000a08355d39a964010f1c23dd9791ec99a0131048",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0x0A08355d39a964010f1c23DD9791EC99A0131048",
+              "bytecode_size_bytes": 9608,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "Factory (Kiln)",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0xC63d9F0040d35F328274312fc8771a986fc4bA86",
+          "address_as_listed": "0xc63d9f0040d35f328274312fc8771a986fc4ba86",
+          "explorer_url": "https://etherscan.io/address/0xC63d9F0040d35F328274312fc8771a986fc4bA86",
+          "scope_source_url": "https://etherscan.io/address/0xc63d9f0040d35f328274312fc8771a986fc4ba86",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:27.983Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 3394,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "Pool (Kiln Pool)",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0x00a0BE1BBC0C99898dF7e6524Bf16e893c1e3bB9",
+          "address_as_listed": "0x00a0be1bbc0c99898df7e6524bf16e893c1e3bb9",
+          "explorer_url": "https://etherscan.io/address/0x00a0BE1BBC0C99898dF7e6524Bf16e893c1e3bB9",
+          "scope_source_url": "https://etherscan.io/address/0x00a0be1bbc0c99898df7e6524bf16e893c1e3bb9",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:28.064Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 3394,
+            "native_balance_wei": "6273897676692974437",
+            "native_balance": 6.273897676692974,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "Oracle Aggregator (Kiln Pool)",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0xD9F56E8A1b159b1482EC3bB6Ce742fa5cE084f4C",
+          "address_as_listed": "0xd9f56e8a1b159b1482ec3bb6ce742fa5ce084f4c",
+          "explorer_url": "https://etherscan.io/address/0xD9F56E8A1b159b1482EC3bB6Ce742fa5cE084f4C",
+          "scope_source_url": "https://etherscan.io/address/0xd9f56e8a1b159b1482ec3bb6ce742fa5ce084f4c",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:28.133Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 3394,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        }
+      ],
+      "defillama_tvl_usd": {
+        "source": "https://api.llama.fi/tvl/<slug>",
+        "fetched_at_utc": "2026-12-20T18:31:28.133Z",
+        "by_slug": {},
+        "sum_of_listed_slugs_usd": null,
+        "note": "No matching DeFiLlama protocol slug identified for this program"
+      },
+      "chains_verified": [
+        "Ethereum Mainnet (1)"
+      ]
+    },
+    {
+      "program_name": "Moonwell",
+      "platform": "Sherlock",
+      "program_slug": "26",
+      "program_url": "https://app.sherlock.xyz/bug-bounties/26",
+      "scope_url": "https://api-audit-engine.sherlock.xyz/v1/bug-bounty/programs/26",
+      "status": "active",
+      "paused_at": null,
+      "invite_only": false,
+      "max_bounty_usd": 250000,
+      "max_bounty_display": "250000 USDC (max_payout)",
+      "reward_ranges": [],
+      "rewards_token": "USDC",
+      "kyc_required": null,
+      "kyc_level": null,
+      "poc_required": null,
+      "primacy": null,
+      "launched_at": "2026-07-16T07:31:07.069172Z",
+      "updated_at": "2026-12-18T16:43:56.842720Z",
+      "date_note": "kyc_required not exposed in Sherlock public API",
+      "assets_in_scope_count": 179,
+      "smart_contract_assets_in_scope_count": 177,
+      "assets_in_scope_summary": "179 scope entries (177 in scope.contracts with network+address, 2 in scope.urls, 0 repos). By host/network: sherlock:BASE: 90, sherlock:ETHEREUM: 39, sherlock:OPTIMISM: 48, moonwell.fi: 1, mamo.bot: 1",
+      "scope_link_hosts": {
+        "sherlock:BASE": 90,
+        "sherlock:ETHEREUM": 39,
+        "sherlock:OPTIMISM": 48,
+        "moonwell.fi": 1,
+        "mamo.bot": 1
+      },
+      "contracts": [
+        {
+          "name": "Unitroller/Comptroller (Base)",
+          "chain": "Base",
+          "chain_id": 8453,
+          "address": "0xfBb21d0380beE3312B33c4353c8936a0F13EF26C",
+          "address_as_listed": "0xfbb21d0380bee3312b33c4353c8936a0f13ef26c",
+          "explorer_url": "https://basescan.org/address/0xfBb21d0380beE3312B33c4353c8936a0F13EF26C",
+          "scope_source_url": "Sherlock scope.contracts entry (network=BASE)",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://base-rpc.publicnode.com",
+            "block_number": 73005525,
+            "block_timestamp_utc": "2026-12-20T18:31:20.000Z",
+            "verified_at_utc": "2026-12-20T18:31:28.206Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 1412,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "Moonwell USDC (Base)",
+          "chain": "Base",
+          "chain_id": 8453,
+          "address": "0xEdc817A28E8B93B03976FBd4a3dDBc9f7D176c22",
+          "address_as_listed": "0xedc817a28e8b93b03976fbd4a3ddbc9f7d176c22",
+          "explorer_url": "https://basescan.org/address/0xEdc817A28E8B93B03976FBd4a3dDBc9f7D176c22",
+          "scope_source_url": "Sherlock scope.contracts entry (network=BASE)",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://base-rpc.publicnode.com",
+            "block_number": 73005525,
+            "block_timestamp_utc": "2026-12-20T18:31:20.000Z",
+            "verified_at_utc": "2026-12-20T18:31:28.297Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 7544,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "Chainlink Oracle (Base)",
+          "chain": "Base",
+          "chain_id": 8453,
+          "address": "0xEC942bE8A8114bFD0396A5052c36027f2cA6a9d0",
+          "address_as_listed": "0xEC942bE8A8114bFD0396A5052c36027f2cA6a9d0",
+          "explorer_url": "https://basescan.org/address/0xEC942bE8A8114bFD0396A5052c36027f2cA6a9d0",
+          "scope_source_url": "Sherlock scope.contracts entry (network=BASE)",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://base-rpc.publicnode.com",
+            "block_number": 73005525,
+            "block_timestamp_utc": "2026-12-20T18:31:20.000Z",
+            "verified_at_utc": "2026-12-20T18:31:28.389Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 4025,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "Unitroller/Comptroller (Optimism)",
+          "chain": "OP Mainnet (Optimism)",
+          "chain_id": 10,
+          "address": "0xCa889f40aae37FFf165BccF69aeF1E82b5C511B9",
+          "address_as_listed": "0xCa889f40aae37FFf165BccF69aeF1E82b5C511B9",
+          "explorer_url": "https://optimistic.etherscan.io/address/0xCa889f40aae37FFf165BccF69aeF1E82b5C511B9",
+          "scope_source_url": "Sherlock scope.contracts entry (network=OPTIMISM)",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://optimism-rpc.publicnode.com",
+            "block_number": 161096354,
+            "block_timestamp_utc": "2026-12-20T18:31:25.000Z",
+            "verified_at_utc": "2026-12-20T18:31:28.443Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 1391,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "Moonwell USDC (Optimism)",
+          "chain": "OP Mainnet (Optimism)",
+          "chain_id": 10,
+          "address": "0x8E08617b0d66359D73Aa11E11017834C29155525",
+          "address_as_listed": "0x8E08617b0d66359D73Aa11E11017834C29155525",
+          "explorer_url": "https://optimistic.etherscan.io/address/0x8E08617b0d66359D73Aa11E11017834C29155525",
+          "scope_source_url": "Sherlock scope.contracts entry (network=OPTIMISM)",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://optimism-rpc.publicnode.com",
+            "block_number": 161096354,
+            "block_timestamp_utc": "2026-12-20T18:31:25.000Z",
+            "verified_at_utc": "2026-12-20T18:31:28.515Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 7261,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        }
+      ],
+      "defillama_tvl_usd": {
+        "source": "https://api.llama.fi/tvl/<slug>",
+        "fetched_at_utc": "2026-12-20T18:31:28.793Z",
+        "by_slug": {
+          "moonwell-lending": 3992166.3079375937,
+          "moonwell-vaults": 6493755.107180724
+        },
+        "sum_of_listed_slugs_usd": 10485921,
+        "note": "Sum of the listed DeFiLlama protocol slugs; DeFiLlama methodology, approximate."
+      },
+      "chains_verified": [
+        "Base (8453)",
+        "OP Mainnet (Optimism) (10)"
+      ]
+    },
+    {
+      "program_name": "Veda",
+      "platform": "Sherlock",
+      "program_slug": "48",
+      "program_url": "https://app.sherlock.xyz/bug-bounties/48",
+      "scope_url": "https://api-audit-engine.sherlock.xyz/v1/bug-bounty/programs/48",
+      "status": "active",
+      "paused_at": null,
+      "invite_only": false,
+      "max_bounty_usd": 1000000,
+      "max_bounty_display": "1000000 USDC (max_payout)",
+      "reward_ranges": [],
+      "rewards_token": "USDC",
+      "kyc_required": null,
+      "kyc_level": null,
+      "poc_required": null,
+      "primacy": null,
+      "launched_at": "2026-10-15T15:31:28.216109Z",
+      "updated_at": "2026-12-04T14:39:12.842390Z",
+      "date_note": "kyc_required not exposed in Sherlock public API",
+      "assets_in_scope_count": 122,
+      "smart_contract_assets_in_scope_count": 122,
+      "assets_in_scope_summary": "122 scope entries (122 in scope.contracts with network+address, 0 in scope.urls, 0 repos). By host/network: sherlock:ARBITRUM: 4, sherlock:BASE: 7, sherlock:BERACHAIN: 5, sherlock:BNB: 4, sherlock:BOB: 2, sherlock:ETHEREUM: 49, sherlock:HYPEREVM: 2, sherlock:INK: 17, sherlock:MONAD: 4, sherlock:OPTIMISM: 12, sherlock:PLASMA: 4, sherlock:SCROLL: 7, sherlock:TEMPO: 5",
+      "scope_link_hosts": {
+        "sherlock:ARBITRUM": 4,
+        "sherlock:BASE": 7,
+        "sherlock:BERACHAIN": 5,
+        "sherlock:BNB": 4,
+        "sherlock:BOB": 2,
+        "sherlock:ETHEREUM": 49,
+        "sherlock:HYPEREVM": 2,
+        "sherlock:INK": 17,
+        "sherlock:MONAD": 4,
+        "sherlock:OPTIMISM": 12,
+        "sherlock:PLASMA": 4,
+        "sherlock:SCROLL": 7,
+        "sherlock:TEMPO": 5
+      },
+      "contracts": [
+        {
+          "name": "Ether.Fi Liquid ETH - BoringVault (Optimism)",
+          "chain": "OP Mainnet (Optimism)",
+          "chain_id": 10,
+          "address": "0xf0bb20865277aBd641a307eCe5Ee04E79073416C",
+          "address_as_listed": "0xf0bb20865277aBd641a307eCe5Ee04E79073416C",
+          "explorer_url": "https://optimistic.etherscan.io/address/0xf0bb20865277aBd641a307eCe5Ee04E79073416C",
+          "scope_source_url": "Sherlock scope.contracts entry (network=OPTIMISM)",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://optimism-rpc.publicnode.com",
+            "block_number": 161096354,
+            "block_timestamp_utc": "2026-12-20T18:31:25.000Z",
+            "verified_at_utc": "2026-12-20T18:31:28.861Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 7706,
+            "native_balance_wei": "17619016244552033",
+            "native_balance": 0.017619016244552033,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "Ether.Fi Liquid ETH - Withdrawal queue (Optimism)",
+          "chain": "OP Mainnet (Optimism)",
+          "chain_id": 10,
+          "address": "0x0D2dF071207E18Ca8638b4f04E98c53155eC2cE0",
+          "address_as_listed": "0x0D2dF071207E18Ca8638b4f04E98c53155eC2cE0",
+          "explorer_url": "https://optimistic.etherscan.io/address/0x0D2dF071207E18Ca8638b4f04E98c53155eC2cE0",
+          "scope_source_url": "Sherlock scope.contracts entry (network=OPTIMISM)",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://optimism-rpc.publicnode.com",
+            "block_number": 161096354,
+            "block_timestamp_utc": "2026-12-20T18:31:25.000Z",
+            "verified_at_utc": "2026-12-20T18:31:28.919Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 11265,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "Lombard BTC Vault - BoringVault (Bnb)",
+          "chain": "BNB Smart Chain",
+          "chain_id": 56,
+          "address": "0x5401b8620E5FB570064CA9114fd1e135fd77D57c",
+          "address_as_listed": "0x5401b8620E5FB570064CA9114fd1e135fd77D57c",
+          "explorer_url": "https://bscscan.com/address/0x5401b8620E5FB570064CA9114fd1e135fd77D57c",
+          "scope_source_url": "Sherlock scope.contracts entry (network=BNB)",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://bsc-rpc.publicnode.com",
+            "block_number": 140497368,
+            "block_timestamp_utc": "2026-12-20T18:31:23.000Z",
+            "verified_at_utc": "2026-12-20T18:31:29.028Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 7706,
+            "native_balance_wei": "6132401206925916",
+            "native_balance": 0.006132401206925916,
+            "native_symbol": "BNB",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "Lombard BTC Vault - Withdrawal queue (Bnb)",
+          "chain": "BNB Smart Chain",
+          "chain_id": 56,
+          "address": "0x4a20F4948c435fDA923399F89800CdC373de88cB",
+          "address_as_listed": "0x4a20F4948c435fDA923399F89800CdC373de88cB",
+          "explorer_url": "https://bscscan.com/address/0x4a20F4948c435fDA923399F89800CdC373de88cB",
+          "scope_source_url": "Sherlock scope.contracts entry (network=BNB)",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://bsc-rpc.publicnode.com",
+            "block_number": 140497368,
+            "block_timestamp_utc": "2026-12-20T18:31:23.000Z",
+            "verified_at_utc": "2026-12-20T18:31:29.135Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 11265,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "BNB",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        }
+      ],
+      "defillama_tvl_usd": {
+        "source": "https://api.llama.fi/tvl/<slug>",
+        "fetched_at_utc": "2026-12-20T18:31:53.037184Z",
+        "by_slug": {
+          "veda": 1289897084.2765465
+        },
+        "sum_of_listed_slugs_usd": 1289897084,
+        "note": "Sum of the listed DeFiLlama protocol slugs; DeFiLlama methodology, approximate."
+      },
+      "chains_verified": [
+        "OP Mainnet (Optimism) (10)",
+        "BNB Smart Chain (56)"
+      ]
+    },
+    {
+      "program_name": "Aero",
+      "platform": "Sherlock",
+      "program_slug": "11",
+      "program_url": "https://app.sherlock.xyz/bug-bounties/11",
+      "scope_url": "https://api-audit-engine.sherlock.xyz/v1/bug-bounty/programs/11",
+      "status": "active",
+      "paused_at": null,
+      "invite_only": false,
+      "max_bounty_usd": 500000,
+      "max_bounty_display": "500000 USDC (max_payout)",
+      "reward_ranges": [],
+      "rewards_token": "USDC",
+      "kyc_required": null,
+      "kyc_level": null,
+      "poc_required": null,
+      "primacy": null,
+      "launched_at": "2026-10-21T20:08:04.018917Z",
+      "updated_at": "2026-12-18T22:00:11.638421Z",
+      "date_note": "kyc_required not exposed in Sherlock public API",
+      "assets_in_scope_count": 526,
+      "smart_contract_assets_in_scope_count": 526,
+      "assets_in_scope_summary": "526 scope entries (0 in scope.contracts with network+address, 526 in scope.urls, 0 repos). By host/network: arbiscan.io: 58, explorer.inkonchain.com: 58, basescan.org: 97, etherscan.io: 55, optimistic.etherscan.io: 59, robin.etherscan.io: 55, arc.etherscan.io: 86, elysium.kinetiq.xyz: 58",
+      "scope_link_hosts": {
+        "arbiscan.io": 58,
+        "explorer.inkonchain.com": 58,
+        "basescan.org": 97,
+        "etherscan.io": 55,
+        "optimistic.etherscan.io": 59,
+        "robin.etherscan.io": 55,
+        "arc.etherscan.io": 86,
+        "elysium.kinetiq.xyz": 58
+      },
+      "contracts": [
+        {
+          "name": "Base / Metarouter",
+          "chain": "Base",
+          "chain_id": 8453,
+          "address": "0x0fEf9e88A7b76BCDBF451780C6774FE32965Ee98",
+          "address_as_listed": "0x0fEf9e88A7b76BCDBF451780C6774FE32965Ee98",
+          "explorer_url": "https://basescan.org/address/0x0fEf9e88A7b76BCDBF451780C6774FE32965Ee98",
+          "scope_source_url": "https://basescan.org/address/0x0fEf9e88A7b76BCDBF451780C6774FE32965Ee98",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://base-rpc.publicnode.com",
+            "block_number": 73005525,
+            "block_timestamp_utc": "2026-12-20T18:31:20.000Z",
+            "verified_at_utc": "2026-12-20T18:31:29.223Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 22172,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "Base / LeafVoter",
+          "chain": "Base",
+          "chain_id": 8453,
+          "address": "0x382409fad8503FbCdbB27A4211551fa03e884078",
+          "address_as_listed": "0x382409fad8503FbCdbB27A4211551fa03e884078",
+          "explorer_url": "https://basescan.org/address/0x382409fad8503FbCdbB27A4211551fa03e884078",
+          "scope_source_url": "https://basescan.org/address/0x382409fad8503FbCdbB27A4211551fa03e884078",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://base-rpc.publicnode.com",
+            "block_number": 73005525,
+            "block_timestamp_utc": "2026-12-20T18:31:20.000Z",
+            "verified_at_utc": "2026-12-20T18:31:29.302Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 16985,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "Base / StablePoolFactory",
+          "chain": "Base",
+          "chain_id": 8453,
+          "address": "0x78589E876edcEbdce72ee3436ab3c9AD3a7cEF2D",
+          "address_as_listed": "0x78589E876edcEbdce72ee3436ab3c9AD3a7cEF2D",
+          "explorer_url": "https://basescan.org/address/0x78589E876edcEbdce72ee3436ab3c9AD3a7cEF2D",
+          "scope_source_url": "https://basescan.org/address/0x78589E876edcEbdce72ee3436ab3c9AD3a7cEF2D",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://base-rpc.publicnode.com",
+            "block_number": 73005525,
+            "block_timestamp_utc": "2026-12-20T18:31:20.000Z",
+            "verified_at_utc": "2026-12-20T18:31:29.371Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 11002,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "Base / CLGaugeFactory",
+          "chain": "Base",
+          "chain_id": 8453,
+          "address": "0xf437f62053ACB121665b8fDBfeA8F214FB8E589d",
+          "address_as_listed": "0xf437f62053ACB121665b8fDBfeA8F214FB8E589d",
+          "explorer_url": "https://basescan.org/address/0xf437f62053ACB121665b8fDBfeA8F214FB8E589d",
+          "scope_source_url": "https://basescan.org/address/0xf437f62053ACB121665b8fDBfeA8F214FB8E589d",
+          "scope_added_at": null,
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://base-rpc.publicnode.com",
+            "block_number": 73005525,
+            "block_timestamp_utc": "2026-12-20T18:31:20.000Z",
+            "verified_at_utc": "2026-12-20T18:31:29.448Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 12029,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        }
+      ],
+      "defillama_tvl_usd": {
+        "source": "https://api.llama.fi/tvl/<slug>",
+        "fetched_at_utc": "2026-12-20T18:31:30.480Z",
+        "by_slug": {
+          "aerodrome-v1": 39956125.63473055,
+          "aerodrome-slipstream": 46961141.5047827,
+          "aero-basic": 38947473.35933897,
+          "aero-slipstream": 126742816.5306454
+        },
+        "sum_of_listed_slugs_usd": 252607557,
+        "note": "Sum of the listed DeFiLlama protocol slugs; DeFiLlama methodology, approximate."
+      },
+      "chains_verified": [
+        "Base (8453)"
+      ]
+    },
+    {
+      "program_name": "Lista DAO",
+      "platform": "Immunefi",
+      "program_slug": "listadao",
+      "program_url": "https://immunefi.com/bug-bounty/listadao/information/",
+      "scope_url": "https://immunefi.com/bug-bounty/listadao/scope/",
+      "status": "active",
+      "paused_at": null,
+      "invite_only": false,
+      "max_bounty_usd": 1000000,
+      "reward_ranges": [
+        "Smart contract critical: $100,000 - $1,000,000",
+        "Smart contract high: $5,000 - $10,000",
+        "Smart contract medium: $1,000 - $5,000"
+      ],
+      "rewards_token": "USDT, USDC, lisUSD",
+      "kyc_required": false,
+      "kyc_level": null,
+      "poc_required": "required",
+      "primacy": "primacy_of_rules",
+      "launched_at": "2022-06-16T16:30:00.000Z",
+      "updated_at": "2026-12-07T18:42:37.027Z",
+      "assets_in_scope_count": 45,
+      "smart_contract_assets_in_scope_count": 45,
+      "assets_in_scope_summary": "45 assets in scope (45 smart contracts). Scope links by host: bscscan.com: 44, etherscan.io: 1",
+      "scope_link_hosts": {
+        "bscscan.com": 44,
+        "etherscan.io": 1
+      },
+      "contracts": [
+        {
+          "name": "lisUSD",
+          "chain": "BNB Smart Chain",
+          "chain_id": 56,
+          "address": "0x0782b6d8c4551B9760e74c0545a9bCD90bdc41E5",
+          "address_as_listed": "0x0782b6d8c4551B9760e74c0545a9bCD90bdc41E5",
+          "explorer_url": "https://bscscan.com/address/0x0782b6d8c4551B9760e74c0545a9bCD90bdc41E5",
+          "scope_source_url": "https://bscscan.com/address/0x0782b6d8c4551B9760e74c0545a9bCD90bdc41E5",
+          "scope_added_at": "2022-06-13T16:29:31.533Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://bsc-rpc.publicnode.com",
+            "block_number": 140497368,
+            "block_timestamp_utc": "2026-12-20T18:31:23.000Z",
+            "verified_at_utc": "2026-12-20T18:31:30.584Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 2141,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "BNB",
+            "eip1967_implementation_slot_raw": "0x000000000000000000000000f5bd9b192092517d60e90c9af17b69b134c4d7f8",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0xF5bd9b192092517D60E90c9AF17b69b134c4d7f8",
+              "bytecode_size_bytes": 6663,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "ListaStakeManger",
+          "chain": "BNB Smart Chain",
+          "chain_id": 56,
+          "address": "0x1adB950d8bB3dA4bE104211D5AB038628e477fE6",
+          "address_as_listed": "0x1adB950d8bB3dA4bE104211D5AB038628e477fE6",
+          "explorer_url": "https://bscscan.com/address/0x1adB950d8bB3dA4bE104211D5AB038628e477fE6",
+          "scope_source_url": "https://bscscan.com/address/0x1adB950d8bB3dA4bE104211D5AB038628e477fE6",
+          "scope_added_at": "2024-02-07T15:24:53.043Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://bsc-rpc.publicnode.com",
+            "block_number": 140497368,
+            "block_timestamp_utc": "2026-12-20T18:31:23.000Z",
+            "verified_at_utc": "2026-12-20T18:31:30.685Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 2112,
+            "native_balance_wei": "1907470793054493287822",
+            "native_balance": 1907.4707930544932,
+            "native_symbol": "BNB",
+            "eip1967_implementation_slot_raw": "0x000000000000000000000000afe120d0d912495366253c51fe1f2f6f71f6a085",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0xafe120d0D912495366253c51Fe1f2F6F71f6A085",
+              "bytecode_size_bytes": 24368,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "ResilientOracle",
+          "chain": "BNB Smart Chain",
+          "chain_id": 56,
+          "address": "0xf3afD82A4071f272F403dC176916141f44E6c750",
+          "address_as_listed": "0xf3afD82A4071f272F403dC176916141f44E6c750",
+          "explorer_url": "https://bscscan.com/address/0xf3afD82A4071f272F403dC176916141f44E6c750",
+          "scope_source_url": "https://bscscan.com/address/0xf3afD82A4071f272F403dC176916141f44E6c750",
+          "scope_added_at": "2024-07-26T06:38:30.491Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://bsc-rpc.publicnode.com",
+            "block_number": 140497368,
+            "block_timestamp_utc": "2026-12-20T18:31:23.000Z",
+            "verified_at_utc": "2026-12-20T18:31:30.817Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 1159,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "BNB",
+            "eip1967_implementation_slot_raw": "0x00000000000000000000000035c673a0a56edb743a8cf67bcd96d0eab8af4bbe",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0x35C673A0A56edB743a8Cf67bCd96d0Eab8aF4BbE",
+              "bytecode_size_bytes": 6122,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "Moolah",
+          "chain": "BNB Smart Chain",
+          "chain_id": 56,
+          "address": "0x8F73b65B4caAf64FBA2aF91cC5D4a2A1318E5D8C",
+          "address_as_listed": "0x8F73b65B4caAf64FBA2aF91cC5D4a2A1318E5D8C",
+          "explorer_url": "https://bscscan.com/address/0x8F73b65B4caAf64FBA2aF91cC5D4a2A1318E5D8C",
+          "scope_source_url": "https://bscscan.com/address/0x8F73b65B4caAf64FBA2aF91cC5D4a2A1318E5D8C",
+          "scope_added_at": "2026-05-29T22:21:59.146Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://bsc-rpc.publicnode.com",
+            "block_number": 140497368,
+            "block_timestamp_utc": "2026-12-20T18:31:23.000Z",
+            "verified_at_utc": "2026-12-20T18:31:30.911Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 134,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "BNB",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000009321587ea0dc8247f8f03e8696c047b2713bb79a",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0x9321587EA0DC8247f8F03E8696C047b2713bB79A",
+              "bytecode_size_bytes": 23467,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "EarnPool",
+          "chain": "BNB Smart Chain",
+          "chain_id": 56,
+          "address": "0x66dE07893Db7492B56bA88503B4cC99bAb1796F3",
+          "address_as_listed": "0x66dE07893Db7492B56bA88503B4cC99bAb1796F3",
+          "explorer_url": "https://bscscan.com/address/0x66dE07893Db7492B56bA88503B4cC99bAb1796F3",
+          "scope_source_url": "https://bscscan.com/address/0x66dE07893Db7492B56bA88503B4cC99bAb1796F3",
+          "scope_added_at": "2024-12-04T05:52:09.862Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://bsc-rpc.publicnode.com",
+            "block_number": 140497368,
+            "block_timestamp_utc": "2026-12-20T18:31:23.000Z",
+            "verified_at_utc": "2026-12-20T18:31:31.017Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 170,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "BNB",
+            "eip1967_implementation_slot_raw": "0x000000000000000000000000143c8b6b1161dec945d1fb7c2ca13c3b1d164642",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0x143c8B6b1161dEc945D1fb7c2CA13c3B1d164642",
+              "bytecode_size_bytes": 8996,
+              "has_code": true
+            }
+          }
+        }
+      ],
+      "defillama_tvl_usd": {
+        "source": "https://api.llama.fi/tvl/<slug>",
+        "fetched_at_utc": "2026-12-20T18:31:32.567Z",
+        "by_slug": {
+          "lista-lending": 611468497.8822583,
+          "lista-liquid-staking": 430563370.21252894,
+          "lista-cdp": 1759877.7761826597,
+          "lista-dex": 41156070.89403444
+        },
+        "sum_of_listed_slugs_usd": 1084947817,
+        "note": "Sum of the listed DeFiLlama protocol slugs; DeFiLlama methodology, approximate."
+      },
+      "chains_verified": [
+        "BNB Smart Chain (56)"
+      ]
+    },
+    {
+      "program_name": "Hyperlane",
+      "platform": "Immunefi",
+      "program_slug": "hyperlane",
+      "program_url": "https://immunefi.com/bug-bounty/hyperlane/information/",
+      "scope_url": "https://immunefi.com/bug-bounty/hyperlane/scope/",
+      "status": "active",
+      "paused_at": null,
+      "invite_only": false,
+      "max_bounty_usd": 2500000,
+      "reward_ranges": [
+        "Smart contract critical: $10,000 - $2,500,000",
+        "Smart contract high: $5,000 - $200,000",
+        "Smart contract medium: $1,500 - $5,000",
+        "Smart contract low: $1,000 (fixed)",
+        "Web/App critical: $10,000 - $20,000",
+        "Web/App high: $3,000 - $10,000",
+        "Web/App medium: $1,250 - $2,000",
+        "Web/App low: $1,000 (fixed)"
+      ],
+      "rewards_token": "USDC",
+      "kyc_required": true,
+      "kyc_level": null,
+      "poc_required": "required",
+      "primacy": "primacy_of_rules",
+      "launched_at": "2023-01-10T21:00:00.000Z",
+      "updated_at": "2026-11-25T15:44:25.905Z",
+      "assets_in_scope_count": 222,
+      "smart_contract_assets_in_scope_count": 220,
+      "assets_in_scope_summary": "222 assets in scope (220 smart contracts). Scope links by host: arbiscan.io: 23, snowtrace.io: 23, basescan.org: 21, bscscan.com: 21, celoscan.io: 23, etherscan.io: 23, gnosisscan.io: 21, moonscan.io: 21, optimistic.etherscan.io: 22, polygonscan.com: 22, www.usenexus.org: 1, www.hyperlane.xyz: 1",
+      "scope_link_hosts": {
+        "arbiscan.io": 23,
+        "snowtrace.io": 23,
+        "basescan.org": 21,
+        "bscscan.com": 21,
+        "celoscan.io": 23,
+        "etherscan.io": 23,
+        "gnosisscan.io": 21,
+        "moonscan.io": 21,
+        "optimistic.etherscan.io": 22,
+        "polygonscan.com": 22,
+        "www.usenexus.org": 1,
+        "www.hyperlane.xyz": 1
+      },
+      "contracts": [
+        {
+          "name": "Binance Mailbox proxy",
+          "chain": "BNB Smart Chain",
+          "chain_id": 56,
+          "address": "0x2971b9Aec44bE4eb673DF1B88cDB57b96eefe8a4",
+          "address_as_listed": "0x2971b9Aec44bE4eb673DF1B88cDB57b96eefe8a4",
+          "explorer_url": "https://bscscan.com/address/0x2971b9Aec44bE4eb673DF1B88cDB57b96eefe8a4",
+          "scope_source_url": "https://bscscan.com/address/0x2971b9Aec44bE4eb673DF1B88cDB57b96eefe8a4",
+          "scope_added_at": "2024-07-19T13:48:50.851Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://bsc-rpc.publicnode.com",
+            "block_number": 140497368,
+            "block_timestamp_utc": "2026-12-20T18:31:23.000Z",
+            "verified_at_utc": "2026-12-20T18:31:32.655Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 2555,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "BNB",
+            "eip1967_implementation_slot_raw": "0x000000000000000000000000bfa300164a04437d64afda390736e6dc45096da1",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0xBFA300164A04437D64Afda390736e6DC45096da1",
+              "bytecode_size_bytes": 8515,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "Binance interchainGasPaymaster proxy",
+          "chain": "BNB Smart Chain",
+          "chain_id": 56,
+          "address": "0x78E25e7f84416e69b9339B0A6336EB6EFfF6b451",
+          "address_as_listed": "0x78E25e7f84416e69b9339B0A6336EB6EFfF6b451",
+          "explorer_url": "https://bscscan.com/address/0x78E25e7f84416e69b9339B0A6336EB6EFfF6b451",
+          "scope_source_url": "https://bscscan.com/address/0x78E25e7f84416e69b9339B0A6336EB6EFfF6b451",
+          "scope_added_at": "2024-07-19T13:48:51.811Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://bsc-rpc.publicnode.com",
+            "block_number": 140497368,
+            "block_timestamp_utc": "2026-12-20T18:31:23.000Z",
+            "verified_at_utc": "2026-12-20T18:31:32.756Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 2555,
+            "native_balance_wei": "289277863402717235",
+            "native_balance": 0.2892778634027173,
+            "native_symbol": "BNB",
+            "eip1967_implementation_slot_raw": "0x000000000000000000000000284830a64e59cf85e46ba66744b2910cb4bd9f90",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0x284830a64E59CF85e46bA66744B2910cB4Bd9f90",
+              "bytecode_size_bytes": 16835,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "Gnosis mailbox proxy",
+          "chain": "Gnosis Chain",
+          "chain_id": 100,
+          "address": "0xaD09d78f4c6b9dA2Ae82b1D34107802d380Bb74f",
+          "address_as_listed": "0xaD09d78f4c6b9dA2Ae82b1D34107802d380Bb74f",
+          "explorer_url": "https://gnosisscan.io/address/0xaD09d78f4c6b9dA2Ae82b1D34107802d380Bb74f",
+          "scope_source_url": "https://gnosisscan.io/address/0xaD09d78f4c6b9dA2Ae82b1D34107802d380Bb74f",
+          "scope_added_at": "2024-07-19T13:49:23.748Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://gnosis-rpc.publicnode.com",
+            "block_number": 49890561,
+            "block_timestamp_utc": "2026-12-20T18:31:30.000Z",
+            "verified_at_utc": "2026-12-20T18:31:32.952Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 2555,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "XDAI",
+            "eip1967_implementation_slot_raw": "0x00000000000000000000000053642476e24e28c3218e8da44edebb4adb9de13e",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0x53642476e24E28c3218E8Da44eDEBB4adB9DE13e",
+              "bytecode_size_bytes": 8515,
+              "has_code": true
+            }
+          }
+        },
+        {
+          "name": "Gnosis merkleTreeHook",
+          "chain": "Gnosis Chain",
+          "chain_id": 100,
+          "address": "0x2684C6F89E901987E1FdB7649dC5Be0c57C61645",
+          "address_as_listed": "0x2684C6F89E901987E1FdB7649dC5Be0c57C61645",
+          "explorer_url": "https://gnosisscan.io/address/0x2684C6F89E901987E1FdB7649dC5Be0c57C61645",
+          "scope_source_url": "https://gnosisscan.io/address/0x2684C6F89E901987E1FdB7649dC5Be0c57C61645",
+          "scope_added_at": "2024-07-19T13:49:26.181Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://gnosis-rpc.publicnode.com",
+            "block_number": 49890561,
+            "block_timestamp_utc": "2026-12-20T18:31:30.000Z",
+            "verified_at_utc": "2026-12-20T18:31:33.024Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 6278,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "XDAI",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000000000000000000000000000000000000000000000",
+            "is_eip1967_proxy": false,
+            "eip1967_implementation": null
+          }
+        },
+        {
+          "name": "Ethereum mailbox proxy",
+          "chain": "Ethereum Mainnet",
+          "chain_id": 1,
+          "address": "0xc005dc82818d67AF737725bD4bf75435d065D239",
+          "address_as_listed": "0xc005dc82818d67AF737725bD4bf75435d065D239",
+          "explorer_url": "https://etherscan.io/address/0xc005dc82818d67AF737725bD4bf75435d065D239",
+          "scope_source_url": "https://etherscan.io/address/0xc005dc82818d67AF737725bD4bf75435d065D239",
+          "scope_added_at": "2024-07-19T13:49:12.523Z",
+          "listed_in_official_scope": true,
+          "onchain_verification": {
+            "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+            "block_number": 26673398,
+            "block_timestamp_utc": "2026-12-20T18:31:11.000Z",
+            "verified_at_utc": "2026-12-20T18:31:33.168Z",
+            "has_bytecode": true,
+            "bytecode_size_bytes": 2555,
+            "native_balance_wei": "0",
+            "native_balance": 0,
+            "native_symbol": "ETH",
+            "eip1967_implementation_slot_raw": "0x0000000000000000000000007b4d881c122a5e61adcffb56a2e3ce9927d53455",
+            "is_eip1967_proxy": true,
+            "eip1967_implementation": {
+              "address": "0x7b4D881c122a5e61adCFfb56A2e3CE9927D53455",
+              "bytecode_size_bytes": 8515,
+              "has_code": true
+            }
+          }
+        }
+      ],
+      "defillama_tvl_usd": {
+        "source": "https://api.llama.fi/tvl/<slug>",
+        "fetched_at_utc": "2026-12-20T18:31:34.021Z",
+        "by_slug": {
+          "hyperlane": 63601799.07588413
+        },
+        "sum_of_listed_slugs_usd": 63601799,
+        "note": "Sum of the listed DeFiLlama protocol slugs; DeFiLlama methodology, approximate."
+      },
+      "chains_verified": [
+        "BNB Smart Chain (56)",
+        "Gnosis Chain (100)",
+        "Ethereum Mainnet (1)"
+      ]
+    }
+  ],
+  "summary": {
+    "program_count": 21,
+    "platforms": {
+      "Immunefi": 10,
+      "HackenProof": 4,
+      "Cantina": 4,
+      "Sherlock": 3
+    },
+    "chains": [
+      {
+        "chain": "Ethereum Mainnet",
+        "chain_id": 1,
+        "rpc_endpoint": "https://ethereum-rpc.publicnode.com",
+        "contracts": 48
+      },
+      {
+        "chain": "OP Mainnet (Optimism)",
+        "chain_id": 10,
+        "rpc_endpoint": "https://optimism-rpc.publicnode.com",
+        "contracts": 7
+      },
+      {
+        "chain": "BNB Smart Chain",
+        "chain_id": 56,
+        "rpc_endpoint": "https://bsc-rpc.publicnode.com",
+        "contracts": 10
+      },
+      {
+        "chain": "Gnosis Chain",
+        "chain_id": 100,
+        "rpc_endpoint": "https://gnosis-rpc.publicnode.com",
+        "contracts": 2
+      },
+      {
+        "chain": "Polygon PoS",
+        "chain_id": 137,
+        "rpc_endpoint": "https://polygon-bor-rpc.publicnode.com",
+        "contracts": 5
+      },
+      {
+        "chain": "Base",
+        "chain_id": 8453,
+        "rpc_endpoint": "https://base-rpc.publicnode.com",
+        "contracts": 17
+      },
+      {
+        "chain": "Arbitrum One",
+        "chain_id": 42161,
+        "rpc_endpoint": "https://arbitrum-one-rpc.publicnode.com",
+        "contracts": 7
+      },
+      {
+        "chain": "Avalanche C-Chain",
+        "chain_id": 43114,
+        "rpc_endpoint": "https://avalanche-c-chain-rpc.publicnode.com",
+        "contracts": 5
+      }
+    ],
+    "contract_count": 101
+  }
+}
