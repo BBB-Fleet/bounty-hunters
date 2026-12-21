@@ -29,6 +29,14 @@ trusted as computation, and arithmetic on invented constants is
 indistinguishable from source constants — grounding/math gates are
 the backstop.
 
+Fix29: Foundry is the primary EVM gate. When the payload carries a
+verified Foundry result (3/3 identical runs on real source, asserting
+test), the Boss passes on that proof and the Python simulation --
+its trials, doctrine check and sim-log math -- is optional. When
+`require_foundry` is set and Foundry is not verified, Python trials
+alone cannot pass. A claimed-verified Foundry result with malformed
+runs/test is refused, never trusted on the flag alone.
+
 Canonical hash key is `verified_consensus_hash` (what the runner and
 Neon expect). `verified_hash` is returned with the identical value as
 an alias for older consumers; both always carry the same hash.
@@ -39,6 +47,8 @@ equal-value aliases.
 import asyncio
 import ast
 import hashlib
+import json
+import re
 from datetime import datetime, timezone
 
 AGENT_ID = 10
@@ -627,6 +637,67 @@ def validate_triple_run_consensus(run_results: list) -> dict:
     }
 
 
+def _foundry_primary_gate(payload, peer_fields):
+    """(result_or_None, deny_reason). Fix29 Foundry-primary gate.
+
+    Returns a passing Boss result only on a structurally verified
+    Foundry proof: verified flag, an asserting Solidity test, and
+    exactly 3 runs all ok with rc 0. The consensus hash is derived
+    here from test + pinned commit + runs, not trusted from the
+    payload. Returns (None, reason) when Foundry is required but
+    not verified/malformed; (None, "") when Foundry does not apply
+    and the Python-simulation gate should decide."""
+    foundry = payload.get("foundry")
+    require = payload.get("require_foundry") is True
+    if not require and not isinstance(foundry, dict):
+        return None, ""
+    if not isinstance(foundry, dict) or foundry.get("verified") is not True:
+        if require:
+            why = ""
+            if isinstance(foundry, dict):
+                why = str(foundry.get("reason") or "")
+            return None, ("Foundry primary EVM gate not verified"
+                          + (f": {why}" if why else "")
+                          + "; Python simulation alone is not proof")
+        return None, ""
+    test_code = foundry.get("test_code")
+    runs = foundry.get("runs")
+    if not isinstance(test_code, str) or not test_code.strip() \
+            or not re.search(r"\bassert\w*\s*\(", test_code):
+        return None, ("Foundry claimed verified but carries no "
+                      "asserting Solidity test; refusing to trust "
+                      "the flag alone")
+    if not isinstance(runs, list) or len(runs) != 3 or not all(
+            isinstance(r, dict) and r.get("ok") is True
+            and r.get("rc", 0) == 0 for r in runs):
+        return None, ("Foundry claimed verified but runs are not "
+                      "3/3 ok identical runs; refusing to trust "
+                      "the flag alone")
+    commit = str(foundry.get("commit") or "")
+    consensus_hash = hashlib.sha256(json.dumps(
+        [test_code, commit, runs], sort_keys=True).encode(
+            "utf-8")).hexdigest()
+    print(f"[{AGENT_NAME}] Foundry primary gate: 3/3 runs verified "
+          f"on real source at commit {commit[:12] or 'unrecorded'}; "
+          "Python simulation optional.")
+    return {
+        "consensus_passed": True,
+        "verdict": "APPROVED",
+        "fleet2_outcome": "PASS",
+        "consensus_trials": 3,
+        "trials": 3,
+        "trials_executed": 3,
+        "trials_passed": 3,
+        **peer_fields,
+        "deterministic": True,
+        "proof_basis": "foundry_primary",
+        "python_sim_optional": True,
+        "foundry_commit": commit,
+        "verified_consensus_hash": consensus_hash,
+        "verified_hash": consensus_hash,
+    }, ""
+
+
 def _evaluate_gate(payload) -> dict:
     """The ONE Boss gate (Fix18). Peer vote -> math -> PoC doctrine
     -> 3-trial consensus, fail-closed at every step. Both
@@ -680,6 +751,16 @@ def _evaluate_gate(payload) -> dict:
     if peer_present and peer_agreement is not True:
         return _deny("Peer vote did not agree")
 
+    # Fix29: Foundry primary EVM gate, before sim math/doctrine/
+    # trials. Verified Foundry => Python sim optional. Required
+    # but unverified Foundry => sim alone cannot pass.
+    foundry_result, foundry_deny = _foundry_primary_gate(
+        payload, peer_fields)
+    if foundry_result is not None:
+        return foundry_result
+    if foundry_deny:
+        return _deny(foundry_deny)
+
     # EVM math must have been verified on the real trial logs.
     if payload.get("math_verified") is not True:
         math_error = payload.get("math_error")
@@ -722,6 +803,8 @@ def _evaluate_gate(payload) -> dict:
         # No "unanimous agreement" language: three executions of one
         # script are not agreement between independent parties.
         "deterministic": True,
+        "proof_basis": "python_simulation",
+        "python_sim_optional": False,
         "verified_consensus_hash": consensus["verified_consensus_hash"],
         "verified_hash": consensus["verified_hash"],
     }

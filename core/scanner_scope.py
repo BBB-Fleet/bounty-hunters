@@ -43,7 +43,10 @@ SHERLOCK_NETWORK = {"ETHEREUM": 1, "OPTIMISM": 10, "BNB": 56,
                     "ARBITRUM": 42161, "AVALANCHE": 43114}
 EIP1967_IMPL_SLOT = ("0x360894a13ba1a3210667c828492db98dca3e2076cc3735"
                      "a920a3ca505d382bbc")
-ADDR_RE = re.compile(r"(?<![0-9a-zA-Z])0x[0-9a-fA-F]{40}(?![0-9a-fA-F])")
+# Trailing boundary is alphanumeric, not just hex: 0x<40hex>g is a
+# longer token, not an address followed by punctuation.
+ADDR_RE = re.compile(r"(?<![0-9a-zA-Z])0x[0-9a-fA-F]{40}(?![0-9a-zA-Z])")
+ADDR_FULL_RE = re.compile(r"0x[0-9a-fA-F]{40}")
 USER_AGENT = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/126.0 Safari/537.36")
 
@@ -143,6 +146,15 @@ def extract_contracts(entries):
         seen.add(key)
         addr = checksum_address(listed)
         host = next((h for h, c in HOST_CHAIN.items() if c == chain_id), "")
+        # Explorer host trust: a listed URL is only kept as the
+        # explorer/scope URL when its host is a known explorer for
+        # THIS chain. An untrusted/mismatched host (phishing lookalike
+        # or wrong-chain explorer) is replaced by the canonical
+        # explorer URL and never stored as a trusted link.
+        url_host = (urlparse(url_m.group(0)).hostname or "").lower() \
+            if url_m else ""
+        trusted = HOST_CHAIN.get(url_host) == chain_id
+        canonical = f"https://{host}/address/{addr}"
         out.append({
             "name": (str(e.get("name") or "").strip() or None),
             "chain": CHAINS[chain_id][0], "chain_id": chain_id,
@@ -150,14 +162,59 @@ def extract_contracts(entries):
             "checksum_mismatch": bool(
                 listed != listed.lower() and listed != listed.upper()
                 and listed != addr),
-            "explorer_url": (text if text.startswith("http")
-                             else f"https://{host}/address/{addr}"),
-            "scope_source_url": text if text.startswith("http") else None,
+            "explorer_url": (url_m.group(0) if trusted else canonical),
+            "explorer_host_trusted": trusted,
+            "scope_source_url": (url_m.group(0) if trusted else None),
             "scope_added_at": e.get("scope_added_at"),
             "listed_in_official_scope": True,
             "onchain_verification": None,
         })
     return out
+
+
+def structured_scope(contracts):
+    """Contracts -> [{name,address,chain_id,explorer_url}] (+
+    onchain_verification when present), deduped by (chain,address).
+    This is the address-only intake shape: no repo required."""
+    out, seen = [], set()
+    for c in contracts or []:
+        if not isinstance(c, dict):
+            continue
+        addr = str(c.get("address") or "")
+        cid = c.get("chain_id")
+        if not ADDR_FULL_RE.fullmatch(addr) or cid not in CHAINS:
+            continue
+        key = (cid, addr.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        addr = checksum_address(addr)
+        host = next((h for h, ch in HOST_CHAIN.items() if ch == cid), "")
+        url = str(c.get("explorer_url") or "")
+        if HOST_CHAIN.get((urlparse(url).hostname or "").lower()) != cid:
+            url = f"https://{host}/address/{addr}"
+        entry = {"name": c.get("name"), "address": addr,
+                 "chain_id": cid, "explorer_url": url}
+        if c.get("onchain_verification"):
+            entry["onchain_verification"] = c["onchain_verification"]
+        out.append(entry)
+    return out
+
+
+def normalize_structured_scope(entries):
+    """Validate an incoming structured scope (scanner/bounty dict)
+    into the canonical shape; invalid/untrusted entries dropped or
+    canonicalized, never guessed. Accepts scope_onchain contract
+    dicts too (same fields)."""
+    return structured_scope(entries)
+
+
+def verified_structured_scope(entries):
+    """Structured entries whose on-chain verification proved
+    bytecode at a pinned block."""
+    return [e for e in structured_scope(entries)
+            if (e.get("onchain_verification") or {}).get("has_bytecode")
+            is True]
 
 
 # --- fetching (injectable for tests) ---
@@ -422,9 +479,29 @@ def _rpc_batch(url, calls, post=http_post_json, retries=3):
 
 
 def verify_contracts(contracts, post=http_post_json):
-    """Verify ALL contracts, grouped by chain, one block per chain."""
+    """Verify ALL contracts, grouped by chain, one pinned block per
+    chain: eth_chainId must match, then eth_getCode (bytecode size),
+    eth_getBalance and EIP-1967 implementation slot at that block.
+    Input is deduped by (chain_id,address); addresses are EIP-55
+    checksummed. RPC nulls are recorded as unknown (None), never as
+    0/no-code/not-a-proxy. Returns the deduped contract list."""
+    deduped, seen = [], set()
+    for c in contracts or []:
+        cid = c.get("chain_id")
+        if cid not in CHAINS:
+            raise ValueError(f"unsupported chain_id for on-chain "
+                             f"verification: {cid!r}")
+        addr = str(c.get("address") or "")
+        if not ADDR_FULL_RE.fullmatch(addr):
+            raise ValueError(f"invalid contract address: {addr!r}")
+        key = (cid, addr.lower())
+        if key in seen:
+            continue
+        seen.add(key)
+        c["address"] = checksum_address(addr)
+        deduped.append(c)
     by_chain = {}
-    for c in contracts:
+    for c in deduped:
         by_chain.setdefault(c["chain_id"], []).append(c)
     for chain_id, group in by_chain.items():
         name, rpc, native = CHAINS[chain_id]
@@ -432,12 +509,16 @@ def verify_contracts(contracts, post=http_post_json):
             rpc, [("eth_chainId", []), ("eth_blockNumber", [])], post)
         if cid_hex is None or int(cid_hex, 16) != chain_id:
             raise ValueError(f"RPC chain mismatch for {chain_id}: {cid_hex}")
+        if not block_hex:
+            raise ValueError(f"RPC returned no block number for {chain_id}")
         block = int(block_hex, 16)
         (blk,) = _rpc_batch(
             rpc, [("eth_getBlockByNumber", [block_hex, False])], post)
-        ts = datetime.fromtimestamp(
-            int(blk["timestamp"], 16), tz=timezone.utc) \
-            .isoformat().replace("+00:00", "Z")
+        ts = None
+        if isinstance(blk, dict) and blk.get("timestamp"):
+            ts = datetime.fromtimestamp(
+                int(blk["timestamp"], 16), tz=timezone.utc) \
+                .isoformat().replace("+00:00", "Z")
         calls = []
         for c in group:
             calls += [("eth_getCode", [c["address"], block_hex]),
@@ -447,23 +528,35 @@ def verify_contracts(contracts, post=http_post_json):
         results = []
         for i in range(0, len(calls), 30):
             results += _rpc_batch(rpc, calls[i:i + 30], post)
+
+        def _size(code):
+            if not isinstance(code, str) or not code.startswith("0x"):
+                return None
+            hexpart = code[2:]
+            return len(hexpart) // 2 if len(hexpart) % 2 == 0 else None
+
         impls = []
         for i, c in enumerate(group):
             code, bal, slot = results[i * 3:i * 3 + 3]
-            slot = slot or "0x" + "0" * 64
-            is_proxy = int(slot, 16) != 0
-            impl_addr = checksum_address("0x" + slot[-40:]) if is_proxy else None
+            size = _size(code)
+            slot_ok = isinstance(slot, str) and slot.startswith("0x") \
+                and len(slot) == 66
+            is_proxy = (int(slot, 16) != 0) if slot_ok else None
+            impl_addr = checksum_address("0x" + slot[-40:]) \
+                if is_proxy else None
             if impl_addr:
                 impls.append(impl_addr)
-            wei = int(bal, 16) if bal else 0
+            wei = int(bal, 16) if isinstance(bal, str) and bal else None
             c["onchain_verification"] = {
-                "rpc_endpoint": rpc, "block_number": block,
+                "rpc_endpoint": rpc, "chain_id": chain_id,
+                "block_number": block,
                 "block_timestamp_utc": ts, "verified_at_utc": _now(),
-                "has_bytecode": bool(code and code != "0x"),
-                "bytecode_size_bytes": (len(code) - 2) // 2 if code else 0,
-                "native_balance_wei": str(wei),
-                "native_balance": wei / 1e18, "native_symbol": native,
-                "eip1967_implementation_slot_raw": slot,
+                "has_bytecode": (size > 0) if size is not None else None,
+                "bytecode_size_bytes": size,
+                "native_balance_wei": str(wei) if wei is not None else None,
+                "native_balance": wei / 1e18 if wei is not None else None,
+                "native_symbol": native,
+                "eip1967_implementation_slot_raw": slot if slot_ok else None,
                 "is_eip1967_proxy": is_proxy,
                 "eip1967_implementation": (
                     {"address": impl_addr, "bytecode_size_bytes": None,
@@ -476,15 +569,14 @@ def verify_contracts(contracts, post=http_post_json):
                 codes += _rpc_batch(
                     rpc, [("eth_getCode", [a, block_hex])
                           for a in uniq[i:i + 30]], post)
-            sizes = {a: ((len(code) - 2) // 2 if code else 0)
-                     for a, code in zip(uniq, codes)}
+            sizes = {a: _size(code) for a, code in zip(uniq, codes)}
             for c in group:
                 impl = c["onchain_verification"]["eip1967_implementation"]
                 if impl:
                     impl["bytecode_size_bytes"] = sizes[impl["address"]]
-                    impl["has_code"] = sizes[impl["address"]] > 0
-    return contracts
-
+                    sz = sizes[impl["address"]]
+                    impl["has_code"] = (sz > 0) if sz is not None else None
+    return deduped
 
 def tvl(slug, get=http_get):
     if not slug:
@@ -530,6 +622,7 @@ def program_record(platform, name, slug, program_url, scope_url,
         "scope_link_hosts": dict(hosts),
         "defillama_tvl_usd": kw.get("defillama_tvl_usd"),
         "contracts": contracts,
+        "structured_scope": structured_scope(contracts),
         "chains_verified": sorted({c["chain_id"] for c in contracts}),
         "generated_at_utc": _now(),
         # Workflow filter: >=2 supported in-scope addresses.
@@ -633,14 +726,20 @@ def fetch_program_scope(platform_key, slug, get=http_get,
                 launched_at=detail.get("live_since"),
                 updated_at=detail.get("last_updated"),
                 defillama_tvl_usd=tvl(meta.get("tvl_slug"), get),
-                repo_candidates=[r if isinstance(r,str) else r.get("url") for r in (detail.get("scope") or {}).get("repos") or []])
+                repo_candidates=(
+                    [r if isinstance(r, str) else r.get("url")
+                     for r in (detail.get("scope") or {}).get("repos") or []]
+                    + [f"https://github.com/{c['audited_repo_name']}"
+                       for c in (detail.get("scope") or {}).get("contracts") or []
+                       if "/" in str(c.get("audited_repo_name") or "")]))
         else:
             return None
     except Exception:
         return None
     if verify and rec["contracts"]:
         try:
-            verify_contracts(rec["contracts"], post)
+            rec["contracts"] = verify_contracts(rec["contracts"], post)
         except Exception as e:
             rec["onchain_verification_error"] = f"{type(e).__name__}: {e}"
+    rec["structured_scope"] = structured_scope(rec["contracts"])
     return rec

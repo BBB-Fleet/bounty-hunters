@@ -14,7 +14,7 @@ import hashlib
 import json
 import os
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 
 AGENT_ID = 6
 AGENT_NAME = "B2 Solana Ghost"
@@ -137,7 +137,7 @@ async def run(comms, context: dict = None) -> dict:
                 "flags": _pre_risk["flags"], "not_applicable": True,
                 "outcome_kind": "not_applicable", "structural_attempt": False,
                 "analysis": {}, "author_mode": bool(payload.get("author_mode")),
-                "timestamp": datetime.utcnow().isoformat()}
+                "timestamp": datetime.now(timezone.utc).isoformat()}
     payload, _authored = await author_specialist_analysis(payload, AGENT_ID)
     ctx = extract_specialist_context(payload)
     repo_data = {"source_files": ctx["source_files"] or []}
@@ -186,7 +186,7 @@ async def run(comms, context: dict = None) -> dict:
             "not_applicable": True, "outcome_kind": "not_applicable",
             "structural_attempt": False,
             **specialist_author_fields(payload, _authored),
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
         }
     poc_code, no_poc_reason, what_tried = specialist_grounded_poc(
         ctx, AGENT_NAME, picked)
@@ -209,7 +209,7 @@ async def run(comms, context: dict = None) -> dict:
             "no_real_poc": True, "outcome_kind": "no_real_poc",
             "what_tried": what_tried, "structural_attempt": False,
             **specialist_author_fields(payload, _authored),
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
         }
     draft = (
         f"SOLANA / ANCHOR GROUNDED FINDING DRAFT (UNVERIFIED until gates pass):\n"
@@ -237,7 +237,7 @@ async def run(comms, context: dict = None) -> dict:
         "what_tried": what_tried,
         "program_id_valid": is_valid_program_id(program_id) if program_id else None,
         **specialist_author_fields(payload, _authored),
-        "timestamp": datetime.utcnow().isoformat()
+        "timestamp": datetime.now(timezone.utc).isoformat()
     }
 
     if comms:

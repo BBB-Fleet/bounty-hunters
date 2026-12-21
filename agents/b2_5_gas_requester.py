@@ -12,8 +12,6 @@ import asyncio
 import json
 import os
 import sys
-import urllib.error
-import urllib.request
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -44,161 +42,13 @@ def get_alchemy_rpc_url(chain_info: dict = None) -> str:
     return rpc_url_for_chain_info(chain_info)
 
 
-def make_json_rpc_call(rpc_url: str, method: str, params: list) -> dict:
-    """
-    Executes a JSON-RPC request over HTTPS using stdlib urllib.request.
-    """
-    if not rpc_url:
-        return {"error": {"code": -32000, "message": "No RPC URL configured"}}
-
-    payload = {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": method,
-        "params": params,
-    }
-    data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        rpc_url,
-        data=data,
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": "BBB-Fleet2-GasRequester/1.0",
-        },
-        method="POST",
-    )
-
-    try:
-        with urllib.request.urlopen(req, timeout=15) as response:
-            res_body = response.read().decode("utf-8")
-            return json.loads(res_body)
-    except urllib.error.HTTPError as e:
-        try:
-            err_body = e.read().decode("utf-8")
-            return json.loads(err_body)
-        except Exception:
-            return {"error": {"code": e.code, "message": f"HTTP Error {e.code}: {e.reason}"}}
-    except Exception as e:
-        return {"error": {"code": -32603, "message": f"RPC connection error: {str(e)}"}}
-
-
-def estimate_real_gas(
-    target_address: str = "",
-    calldata: str = "0x",
-    value: str = "0x0",
-    from_address: str = "",
-    chain_info: dict = None,
-) -> Dict[str, Any]:
-    """
-    Measures REAL gas for a call to target_address using live eth_estimateGas
-    on the target's named chain, and fetches the live block gas limit via
-    eth_getBlockByNumber('latest'). Without a resolved chain, no RPC call
-    is made (never a default chain).
-    """
-    rpc_url = get_alchemy_rpc_url(chain_info)
-    if not rpc_url:
-        return {
-            "success": False,
-            "error": (chain_info or {}).get("reason")
-                     or "chain unknown/not EVM: no resolved chain supplied",
-            "gas_estimated": None,
-            "block_gas_limit": None,
-            "is_dos_viable": False,
-        }
-
-    if not target_address or not isinstance(target_address, str) or not target_address.startswith("0x") or len(target_address) != 42:
-        return {
-            "success": False,
-            "error": "Target contract address missing or invalid",
-            "gas_estimated": None,
-            "block_gas_limit": None,
-            "is_dos_viable": False,
-        }
-
-    # Fetch live block gas limit
-    block_resp = make_json_rpc_call(rpc_url, "eth_getBlockByNumber", ["latest", False])
-    if "error" in block_resp or "result" not in block_resp or not block_resp["result"]:
-        err_msg = block_resp.get("error", {}).get("message", "Failed to fetch block gas limit")
-        return {
-            "success": False,
-            "error": err_msg,
-            "gas_estimated": None,
-            "block_gas_limit": None,
-            "is_dos_viable": False,
-        }
-
-    block_limit_hex = block_resp["result"].get("gasLimit")
-    block_gas_limit = int(block_limit_hex, 16) if block_limit_hex else None
-
-    # Estimate gas for target call
-    tx_params: Dict[str, str] = {"to": target_address, "data": calldata, "value": value}
-    if from_address and isinstance(from_address, str) and from_address.startswith("0x") and len(from_address) == 42:
-        tx_params["from"] = from_address
-
-    gas_resp = make_json_rpc_call(rpc_url, "eth_estimateGas", [tx_params])
-
-    if "result" in gas_resp and gas_resp["result"]:
-        estimated_gas = int(gas_resp["result"], 16)
-        is_dos = (block_gas_limit is not None) and (estimated_gas > block_gas_limit)
-        return {
-            "success": True,
-            "gas_estimated": estimated_gas,
-            "block_gas_limit": block_gas_limit,
-            "is_dos_viable": is_dos,
-            "revert_error": None,
-        }
-    elif "error" in gas_resp:
-        # Fix #11 (A-M12): ANY estimateGas error is NO SIGNAL. The old
-        # code substring-matched the error text for "out of gas" /
-        # "exceeds block gas limit" and reported a verified unbounded
-        # loop — a revert whose message merely contains those words
-        # (wrong calldata, wrong `from`, a reverting target, a node
-        # error) is not a DoS. Only a SUCCESSFUL estimate exceeding the
-        # live block gas limit (the branch above) is a DoS signal.
-        err = gas_resp["error"]
-        err_msg = str(err.get("message", ""))
-
-        return {
-            "success": False,
-            "error": err_msg,
-            "gas_estimated": None,
-            "block_gas_limit": block_gas_limit,
-            "is_dos_viable": False,
-            "revert_error": err_msg,
-            "is_unbounded_revert": False,
-        }
-
-    return {
-        "success": False,
-        "error": "Unexpected JSON-RPC response format",
-        "gas_estimated": None,
-        "block_gas_limit": block_gas_limit,
-        "is_dos_viable": False,
-    }
-
-
-def calculate_simulated_gas_costs(
-    target_address: str = "",
-    calldata: str = "0x",
-    value: str = "0x0",
-    from_address: str = "",
-    chain_info: dict = None,
-) -> Dict[str, Any]:
-    """
-    Measures REAL gas costs on the named chain via JSON-RPC instead of
-    invented opcode calculations. Replaces former fake opcode trace simulation.
-    """
-    if isinstance(target_address, list):
-        # Gracefully handle legacy caller passing list of opcodes
-        target_address = ""
-    return estimate_real_gas(
-        target_address=target_address,
-        calldata=calldata,
-        value=value,
-        from_address=from_address,
-        chain_info=chain_info,
-    )
-
+# Fix29: estimate_real_gas / calculate_simulated_gas_costs /
+# make_json_rpc_call removed -- dead code with no caller
+# anywhere in the repo. This specialist authors a grounded
+# simulation PoC with no RPC; live eth_estimateGas needs a
+# real target/calldata/from that no pipeline step supplies,
+# so wiring it would invent inputs. gas_analysis stays
+# unmeasured (None/{}) until a real measurement exists.
 
 
 def generate_gas_poc(target_address: str = "", calldata: str = "0x",

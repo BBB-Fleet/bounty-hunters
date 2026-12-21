@@ -25,9 +25,15 @@ Phase 2: Accountant (Agent 2) hands out/assigns bounties to agents
 Phase 3: Specialist authoring (3 Bridge / 4 Lender / 5 Gas /
   6 Solana / 7 Minter)
 Phase 4: Watchdog (Agent 8) — hardcore asset/fleet-wallet security,
-  sandbox/scope containment, security-validates drafts, runs PoC x3
+  sandbox/scope containment (address scope, or repo scope: pinned
+  commit + in-scope target path, no addresses required),
+  security-validates drafts, runs PoC x3
 Phase 4b: Accountant verifies math on the real trial logs
 Phase 5: Boss (Agent 10) — triple-run consensus, no fabricated defaults
+Fix29: on EVM source Foundry is the PRIMARY gate and runs before the
+  Python-simulation gates; a verified Foundry proof (3/3 on real
+  source at the pinned commit) makes the Python simulation optional.
+  Required-but-unverified Foundry cannot be passed by sim alone.
 Phase 6: Broadcaster (Agent 9) — formats PASS package; posts Fleet 2
   status/findings summaries to Neon/dashboard only, never external
 Phase 7: Closer (Agent 11) — final scope gate, 3rd verification,
@@ -259,6 +265,46 @@ def _has_evm_source(target) -> bool:
         if str(path).lower().endswith((".sol", ".vy")):
             return True
     return False
+
+
+def _foundry_verified(foundry) -> bool:
+    """Structurally verified Foundry proof (Fix29): flag + asserting
+    test + 3/3 ok runs. The flag alone is never trusted."""
+    if not isinstance(foundry, dict) or foundry.get("verified") is not True:
+        return False
+    test_code = foundry.get("test_code")
+    runs = foundry.get("runs")
+    return bool(
+        isinstance(test_code, str) and test_code.strip()
+        and re.search(r"\bassert\w*\s*\(", test_code)
+        and isinstance(runs, list) and len(runs) == 3
+        and all(isinstance(r, dict) and r.get("ok") is True
+                and r.get("rc", 0) == 0 for r in runs))
+
+
+def _python_sim_optional(foundry) -> bool:
+    """Python simulation is optional only when Foundry passed."""
+    return _foundry_verified(foundry)
+
+
+def _foundry_trial_records(foundry) -> list:
+    """Real Foundry runs as trial records (labelled foundry, never
+    dressed up as Python simulation trials)."""
+    records = []
+    for run in (foundry or {}).get("runs") or []:
+        if not isinstance(run, dict):
+            continue
+        records.append({
+            "tool": "foundry",
+            "passed": run.get("ok") is True,
+            "agreed": run.get("ok") is True,
+            "exit_code": run.get("rc", 0),
+            "stdout": str((foundry or {}).get("reason") or ""),
+            "stderr": "",
+            "tests_passed": run.get("passed"),
+            "tests_failed": run.get("failed"),
+        })
+    return records
 
 
 def select_specialist_agent(bounty: dict, target: dict = None):
@@ -1601,8 +1647,9 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
                 "poc_code": staged.get("poc_code"),
                 "poc_hash": staged.get("poc_hash")}
     simulation_poc = ""
-    if analysis.get("grounded") and analysis.get("simulation_poc"):
-        simulation_poc = analysis["simulation_poc"]
+    if analysis.get("grounded"):
+        # Fix29: target file/function travel even with no Python
+        # simulation -- Foundry and Watchdog repo scope need them.
         target["target_file"] = analysis.get("target_file", "")
         target["target_function"] = analysis.get("target_function", "")
         target["function_selector"] = analysis.get("function_selector", "")
@@ -1610,6 +1657,8 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             target["contract_address"] = analysis["target_address"]
             target["target_address_provenance"] = \
                 "analysis-chosen in-scope target"
+        if analysis.get("simulation_poc"):
+            simulation_poc = analysis["simulation_poc"]
 
     asset_class = str(target.get("asset_class") or "").strip().lower()
     specialist_record = {
@@ -1634,6 +1683,33 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
          for n in (analysis.get("validation_notes") or [])[:6]] + (
         [f"prior attempts: {len(prior_attempts)} (Fleet 2 outcomes)"]
         if prior_attempts else [])
+
+    # Fix29: Foundry PRIMARY EVM gate, evaluated before the
+    # Python-simulation gates below (Fix27 had it last, after sim
+    # trials/math/Boss, so a grounded EVM hypothesis with no valid
+    # simulation died at NO REAL POC without ever reaching real
+    # Solidity execution). Verified Foundry makes the Python sim
+    # optional; unverified Foundry on EVM source still cannot PASS
+    # on sim alone (Boss + bug-or-nothing enforce that).
+    _needs_foundry = _has_evm_source(target) and bool(analysis.get("grounded"))
+    foundry_res = None
+    if _needs_foundry:
+        try:
+            foundry_res = await verify_with_foundry(analysis, target, bounty)
+        except Exception as e:  # never crash the run; record honestly
+            foundry_res = {"attempted": True, "verified": False,
+                           "stage": "error", "reason": f"Foundry step error: {e}"}
+        analysis["foundry"] = foundry_res
+        chain.record(8, "foundry_primary_gate", {
+            "verified": bool(foundry_res.get("verified")),
+            "stage": foundry_res.get("stage"),
+            "commit": foundry_res.get("commit") or target.get("repo_commit") or "",
+            "test_hash": foundry_res.get("test_hash") or "",
+            "python_sim_optional": _python_sim_optional(foundry_res)})
+        print(f"[PIPELINE] Foundry primary gate {bounty_id}: verified="
+              f"{foundry_res.get('verified')} stage={foundry_res.get('stage')} "
+              f"- {foundry_res.get('reason')}")
+    _foundry_ok = _foundry_verified(foundry_res)
 
     # Asset-class NA: website/node target, no EVM source, and no
     # grounded simulation demonstrating a bug in its own source.
@@ -1668,14 +1744,17 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     # it, is UNSURE (theory, no PoC — never denied) with what was
     # tried. No template, no trials, no math gate on an artifact.
     # This DOES count as a try.
-    if not simulation_poc:
+    if not simulation_poc and not _foundry_ok:
         if analysis.get("grounded"):
             no_poc_reason = (
                 f"NO REAL POC: source analysis grounded a hypothesis "
                 f"in {analysis.get('target_file')} "
                 f"{analysis.get('target_function')}() but produced "
-                f"no valid simulation PoC demonstrating it; refusing "
-                f"to substitute a sample/observation template")
+                f"no valid simulation PoC demonstrating it"
+                + (f" and the Foundry primary gate did not verify "
+                   f"({(foundry_res or {}).get('reason') or 'not attempted'})"
+                   if _needs_foundry else "")
+                + "; refusing to substitute a sample/observation template")
         else:
             no_poc_reason = (
                 "NO REAL POC: source analysis did not ground a real "
@@ -1700,7 +1779,9 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
 
     if agent_id in AGENT_NAMES:
         chain.record(agent_id, "draft_poc", {
-            "poc_hash": _poc_hash(simulation_poc),
+            "poc_hash": _poc_hash(
+                simulation_poc
+                or (foundry_res or {}).get("test_code") or ""),
             "target_file": analysis.get("target_file", ""),
             "target_function": analysis.get("target_function", "")})
     # Phase 2: Accountant (math/ROI; assignment already handed out)
@@ -1738,9 +1819,18 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     # comparison matches prior tries.
     if (specialist_res["poc_code"] or "").strip() == (simulation_poc or "").strip():
         specialist_res["poc_code"] = simulation_poc
-    simulation_poc = specialist_res["poc_code"]
+    if not simulation_poc and _foundry_ok:
+        # No Python sim, Foundry verified: the real Solidity test
+        # IS the PoC. simulation_poc stays "" (truthful: no sim ran
+        # as proof); the specialist's NO REAL POC artifact is not
+        # staged as the PoC.
+        specialist_res["poc_code"] = foundry_res["test_code"]
+        specialist_res["proof_basis"] = "foundry_primary"
+        specialist_res["python_sim_optional"] = True
+    poc_code = specialist_res["poc_code"]
+    if simulation_poc:
+        simulation_poc = poc_code
     bounty["_specialist_res"] = specialist_res
-    poc_code = simulation_poc
 
     # Repeat detection against ledger-seeded prior PoC hashes: an
     # identical PoC is not a fresh attempt. It stages no new row,
@@ -1777,6 +1867,15 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "target": target,
         "intel": intel,
         "poc": poc_code,
+        # Fix29: with no Python sim and Foundry verified, Watchdog
+        # validates scope (repo scope needs no addresses) + sandbox
+        # lifecycle; it does not execute Solidity as Python.
+        "execution_mode": ("foundry_primary"
+                           if not simulation_poc and _foundry_ok
+                           else "python_simulation"),
+        "python_sim_optional": bool(not simulation_poc and _foundry_ok),
+        "foundry": foundry_res,
+        "require_foundry": _needs_foundry,
         "telemetry": {
             "repo_url": bounty.get("repo_url"),
         },
@@ -1785,6 +1884,19 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     # (asset/wallet security: no keys, no network in the sim).
     draft_security = security_validate_draft(poc_code)
     chain.record(8, "security_validate_draft", draft_security)
+    if not draft_security["security_validated"] and _foundry_ok \
+            and poc_code != foundry_res["test_code"]:
+        # Refused Python sim is optional once Foundry verified:
+        # the staged PoC becomes the Foundry test (itself
+        # security-validated below), never the refused draft.
+        poc_code = foundry_res["test_code"]
+        specialist_res["poc_code"] = poc_code
+        watchdog_payload.update({
+            "poc": poc_code, "execution_mode": "foundry_primary",
+            "python_sim_optional": True})
+        draft_security = security_validate_draft(poc_code)
+        chain.record(8, "security_validate_foundry_draft",
+                     draft_security)
     if not draft_security["security_validated"]:
         return await _stage_outcome(
             comms, bounty, target,
@@ -1806,6 +1918,27 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     triple_run_results = watchdog_res.get("triple_run_results") or []
     sandbox_build_hash = watchdog_res.get("sandbox_build_hash")
     sandbox_destruction_hash = watchdog_res.get("sandbox_destruction_hash")
+    if watchdog_res.get("error") and _foundry_ok \
+            and watchdog_payload["execution_mode"] != "foundry_primary":
+        # Python sim failed/refused but Foundry already verified:
+        # sim is optional. Re-run Watchdog in foundry_primary mode
+        # so scope (repo/address) + sandbox lifecycle still gate;
+        # a scope failure there still blocks below.
+        _fallback = await run_b2_watchdog(
+            comms_for(comms, 8),
+            {**watchdog_payload,
+             "poc": foundry_res["test_code"],
+             "execution_mode": "foundry_primary",
+             "python_sim_optional": True})
+        if not _fallback.get("error"):
+            _fallback["python_sim_error"] = watchdog_res.get("error")
+            watchdog_res = _fallback
+            sandbox_build_hash = watchdog_res.get("sandbox_build_hash")
+            sandbox_destruction_hash = watchdog_res.get(
+                "sandbox_destruction_hash")
+            chain.record(8, "foundry_primary_watchdog", {
+                "scope_basis": watchdog_res.get("scope_basis"),
+                "python_sim_error": _fallback["python_sim_error"]})
     if watchdog_res.get("error"):
         return await _stage_outcome(
             comms, bounty, target,
@@ -1830,7 +1963,15 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     math_verified, math_reason = validate_evm_math(execution_log)
     chain.record(2, "verify_math", {"math_verified": math_verified,
                                     "math_reason": math_reason})
-    if not math_verified:
+    if not math_verified and _foundry_ok:
+        # Sim-log math is part of the optional Python simulation;
+        # record it unverified, do not block the Foundry proof.
+        print(f"[PIPELINE] {bounty_id}: sim math unverified "
+              f"({math_reason}); Python sim optional, Foundry "
+              "primary gate verified -- continuing.")
+        math_reason = (f"{math_reason}; Python simulation optional "
+                       "(Foundry primary gate verified)")
+    if not math_verified and not _foundry_ok:
         return await _stage_outcome(
             comms, bounty, target,
             f"EVM math not verified on trial logs: {math_reason}",
@@ -1850,6 +1991,8 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "poc_code": poc_code,
         "triple_run_results": triple_run_results,
         "math_verified": math_verified,
+        "foundry": foundry_res,
+        "require_foundry": _needs_foundry,
         "accountant": accountant_res,
         "specialist": specialist_res,
         "watchdog": watchdog_res,
@@ -1923,6 +2066,18 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         executable_onchain=bool(not simulation_poc and (analysis or {}).get("executable")),
         simulation_only=bool(simulation_poc),
     )
+    if _foundry_ok and not finding.get("severity"):
+        # core/finding_severity knows sim/on-chain bases only; a
+        # verified Foundry proof is real-source execution capped
+        # at MEDIUM here (no quantified impact), never HIGH+.
+        finding = {
+            "severity": "MEDIUM",
+            "basis": ("Foundry primary gate verified 3/3 identical "
+                      "runs on real source at the pinned commit; "
+                      "Python simulation optional; capped at MEDIUM, "
+                      "no quantified impact exists."),
+            "finding_severity_known": True,
+        }
     bounty["finding_severity"] = finding["severity"]
     bounty["finding_severity_basis"] = finding["basis"]
     bounty["severity"] = finding["severity"] or "UNKNOWN"
@@ -1933,24 +2088,16 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     # (class + hypothesis), its file/function, its impact, a
     # justified severity, and a runnable asserting PoC with a passed
     # trial. Anything missing stages POSSIBLE/UNSURE, listing pieces.
-    # Fix27: real Solidity proof. On EVM source, author + run a Foundry
-    # test against the real repo at the recorded commit (3 identical
-    # runs, local EVM, no network). Python simulation alone can no
-    # longer reach Fleet 1 as proof.
-    _needs_foundry = _has_evm_source(target) and bool(analysis.get("grounded"))
-    foundry_res = None
-    if _needs_foundry:
-        try:
-            foundry_res = await verify_with_foundry(analysis, target, bounty)
-        except Exception as e:  # never crash the run; record honestly
-            foundry_res = {"attempted": True, "verified": False,
-                           "stage": "error", "reason": f"Foundry step error: {e}"}
-        analysis["foundry"] = foundry_res
-        print(f"[PIPELINE] Foundry {bounty_id}: verified="
-              f"{foundry_res.get('verified')} stage={foundry_res.get('stage')} "
-              f"- {foundry_res.get('reason')}")
+    # Fix27/Fix29: Foundry already ran as the primary gate above.
+    # Passed-trial evidence is the Python sim trials when they
+    # passed, else the real Foundry runs (labelled foundry).
+    _gate_trials = triple_run_results
+    if _foundry_ok and not any(
+            isinstance(tr, dict) and tr.get("passed") is True
+            for tr in triple_run_results):
+        _gate_trials = _foundry_trial_records(foundry_res)
     bug_ok, bug_missing = validate_bug_or_nothing(
-        analysis, poc_code, triple_run_results, finding,
+        analysis, poc_code, _gate_trials, finding,
         foundry=foundry_res, require_foundry=_needs_foundry)
     if not bug_ok:
         gate_reason = ("Bug-or-nothing gate failed — missing: "
@@ -2148,7 +2295,10 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     verifications = triple_verify(chain, final_package, checks={
         10: f"Boss consensus {boss_res.get('trials_passed')}/"
             f"{boss_res.get('consensus_trials')} verified",
-        2: f"Accountant math verified: {math_reason}",
+        2: (f"Accountant math verified: {math_reason}"
+            if math_verified else
+            f"Foundry primary gate verified; sim math optional: "
+            f"{math_reason}"),
         11: "Closer scope verified; submits final result to Neon",
     })
     try:
@@ -2280,7 +2430,7 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
                     f"{(closer_res.get('guideline_check') or {}).get('reason') or 'passed'}"),
                 trial_results=triple_run_results,
                 scope_check=closer_res.get("guideline_check"),
-                simulation_poc=poc_code, target=target,
+                simulation_poc=simulation_poc, target=target,
                 category=ready_for_review(), outcome=pass_outcome()),
         },
     }

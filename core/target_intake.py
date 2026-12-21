@@ -28,7 +28,9 @@ optional GITHUB_TOKEN to api.github.com for rate limits.
 """
 
 import ast
+import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -38,9 +40,14 @@ from typing import Dict, List, Optional
 
 from core.bounty_shared_config import GITHUB_TOKEN
 from core import chain_registry
+from core.repo_scoring import SIDE_REPO_TOKENS, side_repo_verdict
+from core.scanner_scope import (
+    checksum_address, normalize_structured_scope,
+    verify_contracts as _verify_onchain_contracts)
 
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
-ADDRESS_RE = re.compile(r"0x[a-fA-F0-9]{40}")
+# Boundaries both sides: a 41+ hex/alnum token is not an address.
+ADDRESS_RE = re.compile(r"(?<![0-9a-zA-Z])0x[a-fA-F0-9]{40}(?![0-9a-zA-Z])")
 BASE58_RE = re.compile(r"[1-9A-HJ-NP-Za-km-z]{32,44}")
 
 # Bounds: 24 files, 64 KiB each, 768 KiB total (Fix15 excerpt bodies).
@@ -356,6 +363,7 @@ def match_org_repo(repos, asset_names, program_name=""):
 
     scored = []
     non_code_matches = []
+    side_repo_matches = []
     for cand in candidates:
         # Best asset score + small corroboration, never a stack:
         # brand-token assets ("Origin Governance" -> {origin})
@@ -383,8 +391,25 @@ def match_org_repo(repos, asset_names, program_name=""):
         if cand["non_code"]:
             non_code_matches.append(cand["name"])
             continue
-        # Fix21: code evidence must outweigh name coincidence.
-        if cand["raw_tokens"] & _CODE_REPO_TOKENS:
+        # Fix29: side repos (governance/adapters/metadata) are
+        # ineligible unless exempted by an in-scope contract name
+        # or core identity -- this overrides the governance +30
+        # code-token bonus below. Scope-named URLs
+        # (scope_repo_candidates) are NOT filtered: published scope
+        # naming the repo is evidence, org-list matching is not.
+        verdict = side_repo_verdict(cand["name"], asset_names,
+                                    program_name)
+        if not verdict["eligible"]:
+            side_repo_matches.append(
+                f"{cand['name']} ({verdict['reason']})")
+            continue
+        score += verdict["score_delta"]
+        # Fix21: code evidence must outweigh name coincidence. A
+        # side token itself (governance) earns no code bonus.
+        code_tokens = cand["raw_tokens"] & _CODE_REPO_TOKENS
+        if verdict["is_side_repo"]:
+            code_tokens -= SIDE_REPO_TOKENS
+        if code_tokens:
             score += 30
         if cand["language"] in _CODE_LANGUAGES:
             score += 25
@@ -394,6 +419,11 @@ def match_org_repo(repos, asset_names, program_name=""):
             score -= 25
         scored.append((score, cand, matched_assets))
     if not scored:
+        if side_repo_matches and not non_code_matches:
+            return "", ("org_unmatched: only side repo(s) matched "
+                        "in-scope assets ("
+                        + "; ".join(side_repo_matches[:3])
+                        + "); adopting none")
         if non_code_matches:
             return "", ("org_unmatched: only website/docs/audit-named "
                         "repo(s) matched in-scope assets ("
@@ -452,12 +482,13 @@ def _chain_from_url(url: str) -> str:
 
 def _extract_addresses(text: str) -> List[str]:
     """All distinct non-zero 0x addresses in `text`, in first-seen order."""
-    seen = []
+    seen, seen_lower = [], set()
     for addr in ADDRESS_RE.findall(text or ""):
-        if addr.lower() == ZERO_ADDRESS.lower():
+        if addr.lower() == ZERO_ADDRESS.lower() \
+                or addr.lower() in seen_lower:
             continue
-        if addr not in seen:
-            seen.append(addr)
+        seen_lower.add(addr.lower())
+        seen.append(checksum_address(addr))
     return seen
 
 
@@ -633,6 +664,58 @@ def classify_repo_tree(tree_entries) -> dict:
     }
 
 
+# --- Repo-tree file cache (Fix29) ---
+# Between Actions runs the workspace is ephemeral, so the cache
+# only persists when the workflow restores it (actions/cache on
+# .cache/fleet2) AND FLEET2_CACHE_DIR points there. Opt-in by env
+# so tests/local runs never read a stale tree by accident. Only
+# successful tree listings are cached, with a TTL; failures and
+# truncated-with-no-source verdicts are never served from cache
+# as proof (truncated flag is stored and re-evaluated by callers).
+_TREE_CACHE_TTL = float(os.environ.get("FLEET2_TREE_CACHE_TTL", "21600"))
+
+
+def _tree_cache_dir():
+    return os.environ.get("FLEET2_CACHE_DIR", "").strip()
+
+
+def _tree_cache_path(owner, repo, branch):
+    key = hashlib.sha256(
+        f"{owner}/{repo}@{branch}".lower().encode()).hexdigest()
+    return os.path.join(_tree_cache_dir(), f"tree-{key}.json")
+
+
+def _github_tree(owner, repo, branch, fetch, use_cache):
+    """Recursive tree dict via cache (when enabled) or fetch().
+    Returns (tree_or_None, cache_hit)."""
+    path = _tree_cache_path(owner, repo, branch) if use_cache else ""
+    if path and _tree_cache_dir():
+        try:
+            with open(path) as fh:
+                cached = json.load(fh)
+            if time.time() - float(cached.get("fetched_at") or 0) \
+                    <= _TREE_CACHE_TTL and isinstance(
+                        cached.get("tree"), dict):
+                return cached["tree"], True
+        except Exception:
+            pass  # unreadable/expired cache: refetch, never fail
+    tree = fetch(f"https://api.github.com/repos/{owner}/{repo}"
+                 f"/git/trees/{branch}?recursive=1")
+    if path and _tree_cache_dir() and isinstance(tree, dict) \
+            and isinstance(tree.get("tree"), list):
+        try:
+            os.makedirs(_tree_cache_dir(), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w") as fh:
+                json.dump({"owner": owner, "repo": repo,
+                           "branch": branch, "fetched_at": time.time(),
+                           "tree": tree}, fh)
+            os.replace(tmp, path)
+        except Exception:
+            pass  # cache write failure never blocks intake
+    return tree, False
+
+
 def verify_repo_source(repo_url: str, fetch_json=None) -> dict:
     """Tree-check one repo for supported source (scanner/intake gate).
 
@@ -674,8 +757,10 @@ def verify_repo_source(repo_url: str, fetch_json=None) -> dict:
         return result
     branch = meta.get("default_branch") or "main"
     result["default_branch"] = branch
-    tree = fetch(f"https://api.github.com/repos/{owner}/{repo}"
-                 f"/git/trees/{branch}?recursive=1")
+    # Injectable fetch (tests) bypasses the file cache entirely.
+    tree, cache_hit = _github_tree(owner, repo, branch, fetch,
+                                   use_cache=fetch_json is None)
+    result["tree_cache_hit"] = cache_hit
     if not isinstance(tree, dict) or not isinstance(tree.get("tree"), list):
         result["reason"] = (
             _github_failure_reason(owner, repo, "list repo tree for")
@@ -876,9 +961,11 @@ def _fetch_repo_source_files(repo_url: str, notes: List[str],
     if isinstance(commit_meta, dict) and commit_meta.get("sha"):
         head_sha = commit_meta["sha"]
 
-    tree = _http_get_json_retry(
-        f"https://api.github.com/repos/{owner}/{repo}/git/trees/"
-        f"{default_branch}?recursive=1", headers)
+    tree, cache_hit = _github_tree(
+        owner, repo, default_branch,
+        lambda url: _http_get_json_retry(url, headers),
+        use_cache=True)
+    info["tree_cache_hit"] = cache_hit
     if not isinstance(tree, dict) or not isinstance(tree.get("tree"), list):
         info["reason"] = (_github_failure_reason(
             owner, repo, "list repo tree for") + " after retry")
@@ -1243,6 +1330,40 @@ def resolve_target(bounty: dict) -> dict:
             if pid not in program_ids:
                 program_ids.append(pid)
 
+    # --- Structured address-only scope (Fix29): {name,address,
+    # chain_id,explorer_url} from the scanner (structured_scope /
+    # scope_onchain.contracts). No repo required: these are the
+    # program's published in-scope contracts, validated +
+    # explorer-host-checked by normalize_structured_scope, and
+    # fully verified on-chain below (scanner_scope.verify_contracts).
+    _raw_structured = list(bounty.get("structured_scope") or []) \
+        + list(bounty.get("scope_contracts") or [])
+    _rec = bounty.get("scope_onchain") or {}
+    if isinstance(_rec, dict):
+        _raw_structured += list(_rec.get("contracts") or [])
+    structured_scope = normalize_structured_scope(_raw_structured)
+    _chain_name_by_id = {info["chain_id"]: name
+                         for name, info in chain_registry.CHAINS.items()
+                         if info["chain_id"] is not None}
+    for entry in structured_scope:
+        addr = entry["address"]
+        if addr.lower() not in {a.lower() for a in contract_addresses}:
+            contract_addresses.append(addr)
+        if addr.lower() not in {a.lower() for a in in_scope_addresses}:
+            in_scope_addresses.append(addr)
+        cname = _chain_name_by_id.get(entry["chain_id"], "")
+        if cname and addr.lower() not in addr_chain:
+            addr_chain[addr.lower()] = cname
+        if entry.get("name") and entry["name"] not in asset_names:
+            asset_names.append(str(entry["name"]))
+        label = f"{entry.get('name') or 'contract'}: {entry['explorer_url']}"
+        if label not in scope_items:
+            scope_items.append(label)
+    if structured_scope:
+        notes.append(
+            f"structured scope: {len(structured_scope)} in-scope "
+            f"contract(s) with chain/explorer, no repo required")
+
     # --- GitHub repo: actually fetched source code + HEAD commit ---
     # Policy/docs-only gate: the tree check inside
     # _fetch_repo_source_files proves whether the resolved repo
@@ -1364,7 +1485,7 @@ def resolve_target(bounty: dict) -> dict:
     # report, no attempt slot — even if scope also lists contract
     # addresses (an address without source cannot ground a PoC).
     not_picked = bool(
-        not source_files
+        not source_files and not structured_scope
         and fetch_info.get("status") == "no_supported_source")
     not_picked_reason = ""
     if not_picked:
@@ -1384,7 +1505,12 @@ def resolve_target(bounty: dict) -> dict:
     # explicit in chain_status, instead of a wrong-chain template.
     chain = ""
     chain_source = "unknown"
-    for addr in in_scope_addresses:
+    if structured_scope:
+        chain = _chain_name_by_id.get(
+            structured_scope[0]["chain_id"], "")
+        if chain:
+            chain_source = "structured_scope"
+    for addr in in_scope_addresses if not chain else []:
         c = addr_chain.get(addr.lower(), "")
         if c:
             chain, chain_source = c, "asset_host"
@@ -1436,7 +1562,33 @@ def resolve_target(bounty: dict) -> dict:
     # --- Grounding (gap 1): does the in-scope address actually have
     # code on the NAMED chain? Bounded eth_getCode on the public RPC.
     code_on_chain: Dict[str, object] = {}
-    if chain in chain_registry.EVM_CHAINS and in_scope_addresses:
+    onchain_verification_error = ""
+    if structured_scope:
+        # Full verification (Fix29): eth_chainId, pinned block,
+        # bytecode size, balance, EIP-1967 impl -- scanner_scope,
+        # not the thin eth_getCode probe below.
+        try:
+            structured_scope = _verify_onchain_contracts(
+                [dict(e) for e in structured_scope])
+        except Exception as e:
+            onchain_verification_error = f"{type(e).__name__}: {e}"
+            notes.append("on-chain verification failed: "
+                         + onchain_verification_error)
+        for entry in structured_scope:
+            ver = entry.get("onchain_verification") or {}
+            if "has_bytecode" in ver:
+                code_on_chain[entry["address"]] = \
+                    ver["has_bytecode"] if ver["has_bytecode"] is not None \
+                    else "unknown"
+            if ver.get("has_bytecode") is False:
+                notes.append(
+                    f"address {entry['address']} has NO bytecode on "
+                    f"chain {entry['chain_id']} at block "
+                    f"{ver.get('block_number')}; not an executable target")
+        primary = contract_addresses[0] if contract_addresses else ""
+        if primary and code_on_chain.get(primary) is False:
+            executable_chain = ""
+    elif chain in chain_registry.EVM_CHAINS and in_scope_addresses:
         rpc = chain_registry.public_rpc_url(chain)
         for addr in in_scope_addresses[:3]:
             code_on_chain[addr] = _eth_get_code_present(rpc, addr)
@@ -1511,6 +1663,14 @@ def resolve_target(bounty: dict) -> dict:
         "source_files": source_files,
         "function_inventory": _function_inventory(source_files),
         "in_scope_addresses": in_scope_addresses,
+        "structured_scope": structured_scope,
+        "scope_contracts": structured_scope,
+        "address_only": bool(structured_scope and not source_files),
+        "onchain_verified_count": sum(
+            1 for e in structured_scope
+            if (e.get("onchain_verification") or {}).get("has_bytecode")
+            is True),
+        "onchain_verification_error": onchain_verification_error,
         "program_rules": program_rules,
         "chain": chain,
         "chain_id": chain_registry.chain_id(chain),

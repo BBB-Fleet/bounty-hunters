@@ -13,7 +13,7 @@ import os
 import sys
 import json
 import asyncio
-from datetime import datetime
+from datetime import datetime, timezone
 
 AGENT_ID = 7
 AGENT_NAME = "B2 Minter Specialist"
@@ -131,7 +131,7 @@ async def run(comms=None, context: dict = None) -> dict:
             "not_applicable": True, "outcome_kind": "not_applicable",
             "structural_attempt": False,
             **specialist_author_fields(payload, _authored),
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
         }
     poc_code, no_poc_reason, what_tried = specialist_grounded_poc(
         ctx, AGENT_NAME, picked)
@@ -151,7 +151,7 @@ async def run(comms=None, context: dict = None) -> dict:
             "no_real_poc": True, "outcome_kind": "no_real_poc",
             "what_tried": what_tried, "structural_attempt": False,
             **specialist_author_fields(payload, _authored),
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
         }
     target_file, draft_text, poc_code = generate_dynamic_poc_and_draft(
         target_title=target_title,
@@ -161,7 +161,7 @@ async def run(comms=None, context: dict = None) -> dict:
         analysis=analysis, picked=picked, chain_info=chain_info,
     )
 
-    timestamp = datetime.utcnow().isoformat()
+    timestamp = datetime.now(timezone.utc).isoformat()
 
     result = {
         "agent_id": AGENT_ID,

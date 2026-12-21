@@ -57,15 +57,22 @@ separate uid or rely on sudo/docker being configured for this):
    grandchildren do not survive. When the parent runs as root, the
    child additionally drops to uid `nobody` (not available to a
    non-root GitHub Actions job — recorded in `containment`).
-6. Scope fails closed: execution requires a published in-scope
-   list (structured intake fields: in_scope_addresses and/or the
-   intake-derived contract_addresses/program_ids) AND a target
-   contract_address/program_id that is a member of it. A repo URL
-   alone is not scope evidence; a list with no target address
-   verifies nothing. EVM addresses compare case-insensitively;
-   Solana program IDs (and any non-EVM ID) compare case-sensitively,
-   exactly. No evidence => the PoC is NOT executed, `error` says
-   why, and no trials/hashes are fabricated.
+6. Scope fails closed, on either of two bases (Fix29):
+   (a) address scope: a published in-scope list (structured intake
+   fields: in_scope_addresses and/or the intake-derived
+   contract_addresses/program_ids) AND a target
+   contract_address/program_id that is a member of it; or
+   (b) repo scope: a github.com repo URL AND a pinned full 40-hex
+   commit AND a target file that is one of the in-scope paths
+   fetched at that commit (explicit in_scope_paths/scope_paths or
+   the fetched source_files paths). Repo scope does NOT require
+   contract addresses -- a repo-only program is in scope on its
+   pinned code. A repo URL alone is not scope evidence on either
+   basis; a list with no target verifies nothing. EVM addresses
+   compare case-insensitively; Solana program IDs (and any non-EVM
+   ID) compare case-sensitively, exactly. No evidence => the PoC is
+   NOT executed, `error` says why, and no trials/hashes are
+   fabricated.
 7. Pass means evidence, not exit 0: a trial passes only on exit 0
    with no traceback in stderr, at least one valid typed SIM_VALUE
    line (known kind, integer value > 0) in stdout, and an assert
@@ -434,6 +441,108 @@ def validate_target_scope(bounty_metadata: dict, repo_url: str,
     if not targets:
         return False
     return all(_normalize_id(t) in in_scope for t in targets)
+
+
+def _normalize_repo_path(value):
+    """Repo-relative path key, or None for absolute/traversing paths."""
+    if not isinstance(value, str):
+        return None
+    path = value.strip().replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    if not path or path.startswith("/") or ".." in path.split("/"):
+        return None
+    return path.rstrip("/")
+
+
+def validate_repo_scope(bounty_metadata: dict, repo_url: str,
+                        repo_commit: str, in_scope_paths: list = None,
+                        target_file: str = "") -> bool:
+    """True ONLY on pinned-commit repo scope (Fix29).
+
+    Requires all of: a github.com owner/repo URL, a pinned full
+    40-hex commit (a branch name or short SHA is not a pin), and a
+    target file that is an in-scope path fetched at that commit
+    (exact file, or under an explicit in-scope directory). No
+    contract address is required on this basis."""
+    if not isinstance(repo_url, str) or not re.fullmatch(
+            r"https://github\.com/[\w.-]+/[\w.-]+?(?:\.git)?/?",
+            repo_url.strip()):
+        return False
+    if not isinstance(repo_commit, str) or not re.fullmatch(
+            r"[0-9a-fA-F]{40}", repo_commit.strip()):
+        return False
+    target = _normalize_repo_path(target_file)
+    if not target or not isinstance(in_scope_paths, (list, tuple)):
+        return False
+    for entry in in_scope_paths:
+        scoped = _normalize_repo_path(entry)
+        if scoped and (target == scoped
+                       or target.startswith(scoped + "/")):
+            return True
+    return False
+
+
+def _collect_repo_scope(payload: dict) -> dict:
+    """Repo-scope evidence from structured intake fields.
+
+    Trusted provenance: target/intel dicts built by target_intake +
+    runner (repo_url + repo_commit + source_files fetched at that
+    commit; analysis.target_file names the audited file)."""
+    sources = []
+    for key in ("target", "intel", "bounty"):
+        value = payload.get(key)
+        if isinstance(value, dict):
+            sources.append(value)
+    repo_url = ""
+    repo_commit = ""
+    target_file = ""
+    in_scope_paths = []
+    for src in sources + [payload]:
+        if not repo_url and isinstance(src.get("repo_url"), str):
+            repo_url = src["repo_url"].strip()
+        for key in ("repo_commit", "pinned_commit", "target_commit",
+                    "commit"):
+            if not repo_commit and isinstance(src.get(key), str) \
+                    and src[key].strip():
+                repo_commit = src[key].strip()
+        if not target_file and isinstance(src.get("target_file"), str):
+            target_file = src["target_file"].strip()
+        analysis = src.get("analysis")
+        if not target_file and isinstance(analysis, dict) \
+                and isinstance(analysis.get("target_file"), str):
+            target_file = analysis["target_file"].strip()
+        for key in ("in_scope_paths", "scope_paths", "in_scope_files"):
+            value = src.get(key)
+            if isinstance(value, (list, tuple)):
+                for entry in value:
+                    if isinstance(entry, str) and entry.strip() \
+                            and entry.strip() not in in_scope_paths:
+                        in_scope_paths.append(entry.strip())
+        repo_data = src.get("repo_data")
+        file_lists = [src.get("source_files")]
+        if isinstance(repo_data, dict):
+            file_lists.append(repo_data.get("source_files"))
+            if not repo_commit and isinstance(
+                    repo_data.get("repo_commit"), str):
+                repo_commit = repo_data["repo_commit"].strip()
+        for files in file_lists:
+            if isinstance(files, (list, tuple)):
+                for entry in files:
+                    path = entry.get("path") if isinstance(entry, dict) \
+                        else entry
+                    if isinstance(path, str) and path.strip() \
+                            and path.strip() not in in_scope_paths:
+                        in_scope_paths.append(path.strip())
+    return {
+        "repo_url": repo_url,
+        "repo_commit": repo_commit,
+        "target_file": target_file,
+        "in_scope_paths": in_scope_paths,
+        "verified": validate_repo_scope(
+            payload.get("bounty") or {}, repo_url, repo_commit,
+            in_scope_paths, target_file),
+    }
 
 
 def _collect_scope(payload: dict):
@@ -1124,37 +1233,60 @@ async def run(comms=None, context: dict = None) -> dict:
         poc = ""
 
     in_scope, target_ids, scope_error = _collect_scope(payload)
+    repo_scope = _collect_repo_scope(payload)
+    if not repo_url:
+        repo_url = repo_scope["repo_url"]
+    # Fix29: two scope bases. Address scope as before; repo scope
+    # (pinned commit + in-scope target path) needs no addresses.
+    address_verified = bool(
+        not scope_error and in_scope and target_ids
+        and validate_target_scope(
+            bounty, repo_url, in_scope, target_ids[0],
+            target_ids[1] if len(target_ids) > 1 else "")
+        and all(_normalize_id(t) in {_normalize_id(a) for a in in_scope}
+                for t in target_ids))
     scope_verified = False
-    if scope_error:
+    scope_basis = None
+    if scope_error and not repo_scope["verified"]:
         error, scope_note = scope_error, scope_error
-    elif not in_scope:
-        error = ("Scope violation: no published in-scope address/program "
-                 "list in structured intake fields; refusing to execute "
-                 "(a repo URL alone is not scope evidence)")
-        scope_note = error
-    elif not target_ids:
-        error = ("Scope violation: in-scope list present but no target "
-                 "contract_address/program_id to check against it; "
-                 "refusing to execute")
-        scope_note = error
-    elif not validate_target_scope(bounty, repo_url, in_scope,
-                                   target_ids[0],
-                                   target_ids[1] if len(target_ids) > 1
-                                   else "") \
-            or not all(_normalize_id(t) in
-                       {_normalize_id(a) for a in in_scope}
-                       for t in target_ids):
-        error = ("Scope violation: target "
-                 f"{target_ids} is not on the program's published "
-                 "in-scope list; refusing to execute")
-        scope_note = error
-    else:
+    elif address_verified:
         error = ""
         scope_verified = True
+        scope_basis = "address"
         scope_note = (f"Target {target_ids} verified on the published "
                       f"in-scope list ({len(in_scope)} entr"
                       f"{'y' if len(in_scope) == 1 else 'ies'}; EVM "
                       "case-insensitive, Solana case-sensitive).")
+    elif repo_scope["verified"]:
+        error = ""
+        scope_verified = True
+        scope_basis = "repo"
+        scope_note = (f"Repo scope verified: {repo_scope['target_file']} "
+                      f"is an in-scope path of {repo_scope['repo_url']} "
+                      f"at pinned commit "
+                      f"{repo_scope['repo_commit'][:12]}... "
+                      f"({len(repo_scope['in_scope_paths'])} in-scope "
+                      "path(s); no contract address required).")
+    elif not in_scope:
+        error = ("Scope violation: no published in-scope address/program "
+                 "list in structured intake fields and no repo scope "
+                 "(github repo + pinned 40-hex commit + in-scope "
+                 "target path); refusing to execute "
+                 "(a repo URL alone is not scope evidence)")
+        scope_note = error
+    elif not target_ids:
+        error = ("Scope violation: in-scope list present but no target "
+                 "contract_address/program_id to check against it, "
+                 "and no repo scope (pinned commit + in-scope target "
+                 "path); refusing to execute")
+        scope_note = error
+    else:
+        error = ("Scope violation: target "
+                 f"{target_ids} is not on the program's published "
+                 "in-scope list and no repo scope (pinned commit + "
+                 "in-scope target path) verifies it; "
+                 "refusing to execute")
+        scope_note = error
     if not error:
         if not isinstance(poc, str) or not poc.strip():
             error = "Empty PoC: nothing to execute"
@@ -1168,13 +1300,36 @@ async def run(comms=None, context: dict = None) -> dict:
                     "execution_time_ms": 0, "passed": False,
                     "agreed": False, "triple_run_results": [],
                     "trials_passed": 0, "executed_trials": 0}
+    # Fix29: Foundry-primary mode. The proof already ran as a
+    # Foundry test on real source; the Python simulation is
+    # optional, so the Watchdog validates scope and runs the
+    # sandbox lifecycle (real build/destruction record hashes)
+    # without executing the Solidity PoC as Python. Zero Python
+    # trials are recorded -- none are fabricated.
+    foundry_primary = (
+        payload.get("execution_mode") == "foundry_primary"
+        or payload.get("python_sim_optional") is True)
     if not error:
         try:
             sandbox_path, build_hash = initialize_isolated_sandbox(repo_url)
             sandbox_created = True
-            exec_results = verify_poc_execution(sandbox_path, poc)
-            if exec_results.get("error"):
-                error = exec_results["error"]
+            if foundry_primary:
+                exec_results = {
+                    "exit_code": 0, "stdout": "", "stderr": "",
+                    "execution_time_ms": 0, "passed": False,
+                    "agreed": False, "triple_run_results": [],
+                    "trials_passed": 0, "executed_trials": 0,
+                    "execution_mode": "foundry_primary",
+                    "python_sim_optional": True,
+                    "note": ("Python simulation optional: Foundry is "
+                             "the primary EVM gate; Watchdog "
+                             "validated scope + sandbox lifecycle "
+                             "only, no Python trials executed"),
+                }
+            else:
+                exec_results = verify_poc_execution(sandbox_path, poc)
+                if exec_results.get("error"):
+                    error = exec_results["error"]
         except Exception as exc:  # structured failure, never no-record
             error = f"Watchdog sandbox failure: {exc}"
         finally:
@@ -1224,9 +1379,19 @@ async def run(comms=None, context: dict = None) -> dict:
         "error": error or None,
         "sandbox_destroyed": destroyed,
         "scope_verified": scope_verified,
+        "scope_basis": scope_basis,
         "scope_note": scope_note,
+        "execution_mode": ("foundry_primary" if foundry_primary
+                           else "python_simulation"),
+        "python_sim_optional": bool(foundry_primary),
         "scope_evidence": {"in_scope_count": len(in_scope),
-                           "target_ids": target_ids},
+                           "target_ids": target_ids,
+                           "basis": scope_basis,
+                           "repo_url": repo_scope["repo_url"],
+                           "repo_commit": repo_scope["repo_commit"],
+                           "target_file": repo_scope["target_file"],
+                           "in_scope_path_count": len(
+                               repo_scope["in_scope_paths"])},
         "timestamp": datetime.now(timezone.utc).isoformat(),
     }
     if comms:

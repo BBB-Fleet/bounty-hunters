@@ -15,12 +15,12 @@
 
 BBB Fleet 2 operates purely on logic, zero capital, and strict peer consensus. The fleet is a cloud-based autonomous bounty hunting system that discovers, analyzes, and verifies real bounties across open AI-friendly bug bounty platforms — and stages results in Neon for Fleet 1 review. **Fleet 2 never denies and never submits to any bounty platform**: its outcomes are PASS / POSSIBLE / UNSURE / MORE_RESEARCH_REQUIRED, Fleet 1 is the approval/denial side, and platform submission is always Blade's, by hand. Each agent does its own SHA-256 after each move (chained); hashing/sealing is the Accountant's, Boss's and Watchdog's job; the package is verified 3 times by Boss, Accountant and Closer, and the Closer submits the final result to Neon.
 
-### Daily Run Schedule (reconciled, fix #8)
+### Hourly Run Schedule
 
-One scheduled run per day, driven by `.github/workflows/deploy-v3.yml`:
-- **When**: daily at **06:00 UTC** (~midnight CST), `0 6 * * *`. Job timeout 300 minutes.
-- **Cycle 0 — Practice Run**: one curated Daily Target Arena audit (Damn Vulnerable DeFi, rotating by day) with findings from a real specialist run — never canned text. Practice never blocks the real run.
-- **Cycles 1–16 — Real Vulnerability Runs**: the scanner runs **once** per daily run; cycle *i* processes bounty *i−1* from that single scan — one bounty per cycle, 16 bounties max per day.
+Bounded hourly runs, driven by `.github/workflows/deploy-v3.yml`:
+- **When**: **hourly**. Each run is one bounded pool pass (`FLEET2_MAX_POOLS=1`) and then exits cleanly; the next hourly run picks up where the ledger left off (5-try cap per bounty, tracked in Neon).
+- **Practice Run**: at most one curated Daily Target Arena audit per UTC day (ledger-guarded, so hourly runs never stage it twice in a day), with findings from a real specialist run — never canned text. Practice never blocks the real run.
+- **Real Vulnerability Runs**: the scanner runs **once** per run; up to 16 bounties are attempted per run by default (`FLEET2_MAX_BOUNTIES_PER_RUN=16`). On LLM cap exhaustion the run ends immediately and the next hourly run retries.
 - **Manual hunts**: `.github/workflows/manual_hunt.yml` (`workflow_dispatch`) runs the same runner for one program URL via `TARGET_BOUNTY_URL`, plus the practice cycle.
 
 ---
@@ -43,7 +43,7 @@ One scheduled run per day, driven by `.github/workflows/deploy-v3.yml`:
 | 1 | **The Hunt** | Agent 1 (Scanner) + Agent 9 (Broadcaster) + Agent 11 (Closer) | Scanner checks all 12 bounty sites, ranks with Fleet 1 real-world market data from Neon; Broadcaster enriches, Closer scope-hints |
 | 2 | **Handout** | Agent 2 (Accountant) | Verifies math; hands out/assigns bounties to agents 3-8 |
 | 3 | **Decide, run, draft** | Agents 3-7 specialists | Decide which bounty to do, vet source, draft a real PoC or honest NO REAL POC (UNSURE) |
-| 4 | **Asset security + sandbox** | Agent 8 (Watchdog) | Hardcore asset/fleet-wallet security: no keys/network in sim, scope containment fail-closed, security-validates drafts, runs PoC x3 |
+| 4 | **Asset security + sandbox** | Agent 8 (Watchdog) | Hardcore asset/fleet-wallet security: no keys/network in sim, scope containment fail-closed (address scope, or repo scope at a pinned commit with in-scope paths — no addresses required), security-validates drafts, runs PoC x3. On EVM source Foundry is the primary gate; a verified Foundry proof makes the Python simulation optional |
 | 5 | **Math + consensus** | Agent 2 (Accountant) + Agent 10 (Boss) | Math verified on real trial logs; 3-trial deterministic consensus (PASS/POSSIBLE/UNSURE) |
 | 6 | **Format + status** | Agent 9 (Broadcaster) | Formats PASS package; posts Fleet 2 status/findings summaries to Neon/dashboard only, never external platforms |
 | 7 | **Verify x3 + Neon** | Boss (10), Accountant (2), Closer (11) | Three distinct chained-hash verifications; Closer submits final result to Neon for Fleet 1 approval/denial |
@@ -73,9 +73,8 @@ There is no Agent 12 and no Agent 99. Fleet 2 outcomes: PASS / POSSIBLE / UNSURE
 ## Infrastructure
 
 - **Compute**: GitHub Actions / Cloud Runner
-- **LLM**: Groq API free tier / Ollama local
-- **Database**: Neon Postgres (`bbb_bounty_master_ledger` handoff table)
-- **Cache**: Upstash Redis (`bounty:` key prefix)
+- **LLM**: NVIDIA NIM (GLM) primary, Groq overflow (Gemini skipped)
+- **Database**: Neon Postgres (`bbb_bounty_master_ledger` handoff table); no external cache — Fleet 2 state/handoff is Neon
 - **Payout**: Splits.org Mercenary Vault (`0xc87c3e8CB21e5A630Baf8D38b2060aCBb047afCb`)
 
 ---

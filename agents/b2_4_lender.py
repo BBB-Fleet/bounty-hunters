@@ -57,58 +57,9 @@ def get_alchemy_url(chain_info: dict = None) -> str:
     return rpc_url_for_chain_info(chain_info)
 
 
-def simulate_liquidation_math(
-    collateral_amount: float,
-    borrow_amount: float,
-    collateral_price: float,
-    borrow_price: float = None,
-    liquidation_threshold: float = None,
-    liquidation_penalty: float = None,
-) -> Dict[str, Any]:
-    """
-    Computes real liquidation metrics (health factor, max borrow capacity, and liquidation profit)
-    operating purely on REAL fetched on-chain values. No hardcoded or synthetic demo values.
-    """
-    # No invented defaults (fix #12): threshold/penalty/prices must come
-    # from the real protocol/source; absent them, no HF is computed.
-    if (collateral_price <= 0 or not borrow_price or borrow_price <= 0
-            or liquidation_threshold is None or liquidation_penalty is None):
-        return {
-            "collateral_value_usd": 0.0,
-            "borrow_value_usd": 0.0,
-            "max_borrow_usd": 0.0,
-            "health_factor": 0.0,
-            "is_liquidatable": False,
-            "liquidation_profit_usd": 0.0,
-        }
-
-    collateral_value = collateral_amount * collateral_price
-    borrow_value = borrow_amount * borrow_price
-
-    if borrow_value == 0:
-        health_factor = float("inf")
-        is_liquidatable = False
-    else:
-        health_factor = (collateral_value * liquidation_threshold) / borrow_value
-        is_liquidatable = health_factor < 1.0
-
-    max_borrow = collateral_value * liquidation_threshold
-    liquidation_profit = 0.0
-    if is_liquidatable:
-        seized_value = min(
-            collateral_value, borrow_value * (1.0 + liquidation_penalty)
-        )
-        liquidation_profit = max(0.0, seized_value - borrow_value)
-
-    return {
-        "collateral_value_usd": collateral_value,
-        "borrow_value_usd": borrow_value,
-        "max_borrow_usd": max_borrow,
-        "health_factor": health_factor,
-        "is_liquidatable": is_liquidatable,
-        "liquidation_profit_usd": liquidation_profit,
-    }
-
+# Fix29: simulate_liquidation_math removed -- dead code with no
+# caller anywhere in the repo, and no real protocol prices/
+# thresholds reach this specialist to wire it honestly.
 
 
 def generate_defi_poc(target_file: str = "", contract_address: str = "",

@@ -55,6 +55,157 @@ _EVM_MARKERS = ("solidity", "vyper", "evm", "smart contract",
                 "smart_contract", "ethereum", "erc20", "erc721")
 _SOLANA_MARKERS = ("solana", "anchor", "spl-token", "spl token")
 
+# Fix29 routing: whole-word/phrase matching everywhere, with
+# EXPLICIT variants instead of substring/stem matching. A keyword
+# only matches as a whole token (separators: anything that is not
+# a letter/digit, so "anchor.toml" and "spl-token" match but
+# "AnchorStateRegistry", "anchored", "approved" (prove),
+# "blockchain" (lock) and "gasket" (gas) do not). Inflections and
+# compounds that should match are listed here, never inferred by
+# stemming: "bridging", "liquidations", "flashloan"/"flash loan".
+_TERM_VARIANTS = {
+    "bridge": ("bridge", "bridges", "bridging", "bridged"),
+    "cross-chain": ("cross-chain", "cross chain", "cross-chains",
+                    "cross chains", "crosschain"),
+    "cross chain": ("cross-chain", "cross chain", "cross-chains",
+                    "cross chains", "crosschain"),
+    "relay": ("relay", "relays", "relaying", "relayed"),
+    "message": ("message", "messages", "messaging"),
+    "lock": ("lock", "locks", "locking", "locked"),
+    "unlock": ("unlock", "unlocks", "unlocking", "unlocked"),
+    "mint": ("mint", "mints", "minting", "minted"),
+    "burn": ("burn", "burns", "burning", "burned", "burnt"),
+    "deposit": ("deposit", "deposits", "depositing", "deposited"),
+    "withdraw": ("withdraw", "withdraws", "withdrawing", "withdrew",
+                 "withdrawn", "withdrawal", "withdrawals"),
+    "finalize": ("finalize", "finalizes", "finalizing", "finalized",
+                 "finalise", "finalises", "finalising", "finalised"),
+    "prove": ("prove", "proves", "proving", "proved", "proven"),
+    "lending": ("lending",),
+    "lend": ("lend", "lends", "lending", "lent", "lender", "lenders"),
+    "borrow": ("borrow", "borrows", "borrowing", "borrowed",
+               "borrower", "borrowers"),
+    "oracle": ("oracle", "oracles"),
+    "liquidat": ("liquidate", "liquidates", "liquidating",
+                 "liquidated", "liquidation", "liquidations",
+                 "liquidator", "liquidators", "liquidatable"),
+    "collateral": ("collateral", "collaterals", "collateralized",
+                   "collateralised"),
+    "interest": ("interest", "interests"),
+    "vault": ("vault", "vaults"),
+    "flash": ("flash", "flashloan", "flashloans", "flash loan",
+              "flash loans", "flash-loan", "flash-loans"),
+    "price": ("price", "prices", "pricing", "priced"),
+    "repay": ("repay", "repays", "repaying", "repaid", "repayment",
+              "repayments"),
+    "supply": ("supply", "supplies", "supplying", "supplied"),
+    "redeem": ("redeem", "redeems", "redeeming", "redeemed",
+               "redemption", "redemptions"),
+    "gas": ("gas", "gasless"),
+    "dos": ("dos", "denial of service", "denial-of-service"),
+    "loop": ("loop", "loops", "looping", "looped"),
+    "batch": ("batch", "batches", "batching", "batched"),
+    "multicall": ("multicall", "multicalls", "multi-call",
+                  "multi call"),
+    "queue": ("queue", "queues", "queuing", "queueing", "queued"),
+    "process": ("process", "processes", "processing", "processed"),
+    "execute": ("execute", "executes", "executing", "executed",
+                "execution", "executions"),
+    "claim": ("claim", "claims", "claiming", "claimed"),
+    "solana": ("solana",),
+    "anchor": ("anchor", "anchors"),
+    "rust": ("rust",),
+    "program": ("program", "programs", "programme", "programmes"),
+    "instruction": ("instruction", "instructions"),
+    "account": ("account", "accounts"),
+    "lamport": ("lamport", "lamports"),
+    "spl": ("spl", "spl-token", "spl token"),
+    "spl-token": ("spl-token", "spl token"),
+    "spl token": ("spl-token", "spl token"),
+    "token": ("token", "tokens"),
+    "permit": ("permit", "permits", "permitting", "permitted"),
+    "router": ("router", "routers"),
+    "allowance": ("allowance", "allowances"),
+    "swap": ("swap", "swaps", "swapping", "swapped"),
+    "transfer": ("transfer", "transfers", "transferring",
+                 "transferred"),
+    "approve": ("approve", "approves", "approving", "approved",
+                "approval", "approvals"),
+    "stake": ("stake", "stakes", "staking", "staked", "staker",
+              "stakers"),
+    "reward": ("reward", "rewards", "rewarding", "rewarded"),
+    "nft": ("nft", "nfts"),
+    "erc20": ("erc20", "erc-20"),
+    "erc721": ("erc721", "erc-721"),
+    "erc1155": ("erc1155", "erc-1155"),
+    # Scope markers (uncovered / EVM families).
+    "website": ("website", "websites", "web site", "web sites"),
+    "web app": ("web app", "web apps", "webapp", "webapps",
+                "web application", "web applications"),
+    "mobile": ("mobile",),
+    "android": ("android",),
+    "ios": ("ios",),
+    "api only": ("api only", "api-only"),
+    "hardware": ("hardware",),
+    "social engineering": ("social engineering",),
+    "phishing": ("phishing",),
+    "dns": ("dns",),
+    "email": ("email", "emails", "e-mail", "e-mails"),
+    "solidity": ("solidity",),
+    "vyper": ("vyper",),
+    "evm": ("evm",),
+    "smart contract": ("smart contract", "smart contracts",
+                       "smartcontract", "smartcontracts"),
+    "smart_contract": ("smart contract", "smart contracts",
+                       "smartcontract", "smartcontracts"),
+    "ethereum": ("ethereum",),
+    "interface": ("interface", "interfaces"),
+    "contract": ("contract", "contracts"),
+    "pool": ("pool", "pools"),
+}
+_TERM_PATTERNS = {}
+
+
+def _term_pattern(term):
+    pat = _TERM_PATTERNS.get(term)
+    if pat is None:
+        alts = []
+        for variant in sorted(_TERM_VARIANTS.get(term, (term,)),
+                              key=len, reverse=True):
+            words = [re.escape(w) for w in
+                     re.split(r"[\s_-]+", variant.lower()) if w]
+            alts.append(r"[\s_-]+".join(words))
+        # Whole token/phrase: neighbours must not be letters/digits
+        # (underscore/hyphen/dot/slash are separators, so
+        # smart_contract_audit, anchor.toml, spl-token match).
+        pat = re.compile(r"(?<![a-z0-9])(?:%s)(?![a-z0-9])"
+                         % "|".join(alts))
+        _TERM_PATTERNS[term] = pat
+    return pat
+
+
+def _contains_term(text, term):
+    return bool(_term_pattern(term).search(text or ""))
+
+
+def _contains_any(text, terms):
+    return any(_contains_term(text, t) for t in terms)
+
+
+def _keyword_hits(text, keywords):
+    return [k for k in keywords if _contains_term(text, k)]
+
+
+def _name_text(name):
+    """Function name as whole tokens: flashLoan -> 'flash loan',
+    liquidate_position -> 'liquidate position'. Only for function
+    names (identifiers the specialist would call); listing/scope
+    text is matched as-is, so AnchorStateRegistry stays one token
+    and never yields 'anchor'."""
+    s = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", str(name or ""))
+    s = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", s)
+    return s.replace("_", " ").lower()
+
 
 def _text_of(bounty):
     parts = [str(bounty.get(k) or "") for k in
@@ -65,7 +216,37 @@ def _text_of(bounty):
         if isinstance(value, str):
             value = [value]
         parts.extend(str(v) for v in value)
-    return " ".join(parts).lower()
+    # Fix29: structured address-only scope names are scope text too.
+    for entry in structured_scope_of(bounty):
+        parts.append(str(entry.get("name") or ""))
+    if structured_scope_of(bounty):
+        parts.append("smart_contract evm")
+    # " | " between fields: a phrase must not match across fields.
+    return " | ".join(parts).lower()
+
+
+def structured_scope_of(obj):
+    """[{name,address,chain_id,explorer_url,...}] from a bounty or
+    target dict (structured_scope / scope_contracts /
+    scope_onchain.contracts), unvalidated beyond shape."""
+    obj = obj or {}
+    out = []
+    for key in ("structured_scope", "scope_contracts"):
+        out.extend(e for e in (obj.get(key) or []) if isinstance(e, dict))
+    rec = obj.get("scope_onchain") or {}
+    if isinstance(rec, dict):
+        out.extend(e for e in (rec.get("contracts") or [])
+                   if isinstance(e, dict))
+    return out
+
+
+def verified_structured_scope(obj):
+    """Structured entries with pinned-block bytecode proof. These
+    make a program intake-doable with NO repo (Fix29 address-only
+    path); a bare listed address without verification does not."""
+    return [e for e in structured_scope_of(obj)
+            if (e.get("onchain_verification") or {}).get("has_bytecode")
+            is True and e.get("address") and e.get("chain_id")]
 
 
 def match_specialist(bounty):
@@ -78,21 +259,25 @@ def match_specialist(bounty):
     """
     text = _text_of(bounty)
     vuln = str(bounty.get("vulnerability_type") or "").lower()
-    if vuln != "smart_contract_audit" and any(
-            m in text for m in _UNCOVERED_MARKERS) and not any(
-            m in text for m in _EVM_MARKERS):
+    if vuln != "smart_contract_audit" and _contains_any(
+            text, _UNCOVERED_MARKERS) and not _contains_any(
+            text, _EVM_MARKERS):
         return {"agent_id": None, "specialist": None, "matched_on": "",
                 "reason": "no specialist covers this bounty type "
                           "(website/mobile/api/hardware scope, no "
                           "smart-contract surface named)"}
-    if any(m in text for m in _SOLANA_MARKERS):
+    # Verified structured scope is pinned-block EVM bytecode proof:
+    # a whole-word "anchor"/"solana" in a contract NAME must not
+    # route that proven EVM target to the Solana specialist.
+    if _contains_any(text, _SOLANA_MARKERS) and not \
+            verified_structured_scope(bounty):
         return {"agent_id": 6, "specialist": "solana_ghost",
                 "matched_on": "solana/anchor scope",
                 "reason": "Solana program scope -> Agent 6 Solana Ghost"}
     # Keyword specialists first (bridge/lender/gas before generic).
     for agent_id in (3, 4, 5, 7):
         cap = SPECIALIST_CAPABILITIES[agent_id]
-        hits = [k for k in cap["keywords"] if k in text]
+        hits = _keyword_hits(text, cap["keywords"])
         # Generic words alone (mint/transfer in an asset name) are a
         # weak signal; require a distinctive hit for 3/4/5.
         distinctive = [h for h in hits if h not in
@@ -104,12 +289,14 @@ def match_specialist(bounty):
                     "matched_on": ", ".join(distinctive[:3]),
                     "reason": (f"scope/type matches Agent {agent_id} "
                                f"{cap['label']} ({', '.join(distinctive[:3])})")}
-    if vuln == "smart_contract_audit" or any(m in text for m in _EVM_MARKERS):
+    if verified_structured_scope(bounty) or \
+            vuln == "smart_contract_audit" or \
+            _contains_any(text, _EVM_MARKERS):
         return {"agent_id": 7, "specialist": "minter",
                 "matched_on": "smart-contract scope",
                 "reason": "EVM smart-contract scope -> Agent 7 Minter "
                           "(general EVM specialist)"}
-    if any(m in text for m in _UNCOVERED_MARKERS):
+    if _contains_any(text, _UNCOVERED_MARKERS):
         return {"agent_id": None, "specialist": None, "matched_on": "",
                 "reason": "no specialist covers this bounty type "
                           "(website/mobile/api/hardware scope, no "
@@ -118,7 +305,8 @@ def match_specialist(bounty):
     # specialist pre-flight on fetched source decides; assign the
     # general EVM specialist provisionally ONLY if scope names
     # contract-like assets, else leave unassigned for discovery.
-    if re.search(r"\.(sol|vy|rs)\b|contract|vault|pool|token", text):
+    if re.search(r"\.(sol|vy|rs)(?![a-z0-9])", text) or \
+            _contains_any(text, ("contract", "vault", "pool", "token")):
         return {"agent_id": 7, "specialist": "minter",
                 "matched_on": "contract-like scope assets",
                 "reason": "contract-like scope assets -> Agent 7 "
@@ -140,10 +328,24 @@ _SKIP_PATH = ("test", "mock", "interface", "/interfaces/", "script/",
 
 def _source_files(target):
     out = []
-    for f in (target or {}).get("source_files") or []:
+    if isinstance(target, (list, tuple)):
+        files = list(target)
+    elif isinstance(target, str):
+        files = [target]
+    else:
+        # supported_files: scanner verification dicts
+        # (route_by_source called with the verification record)
+        # carry paths, no content.
+        files = (target or {}).get("source_files") or \
+            (target or {}).get("supported_files") or []
+    for f in files:
         if isinstance(f, dict):
-            out.append((str(f.get("path") or ""),
+            out.append((str(f.get("path") or f.get("name") or
+                            f.get("filename") or ""),
                         str(f.get("content") or f.get("source") or "")))
+        elif isinstance(f, (list, tuple)) and f:
+            out.append((str(f[0]),
+                        str(f[1]) if len(f) > 1 else ""))
         else:
             out.append((str(f), ""))
     return out
@@ -180,6 +382,25 @@ def preflight_doability(bounty, target, match=None):
                 "target_file": "", "target_function": "",
                 "candidates": []}
     if agent_id != 6 and not sol_files:
+        # Fix29 address-only: on-chain-verified structured scope is
+        # a real target surface with no repo/source files required
+        # at intake. Unverified addresses do not qualify.
+        verified = verified_structured_scope(bounty) or \
+            verified_structured_scope(target)
+        if verified:
+            names = ", ".join(
+                f"{e.get('name') or 'contract'} {e['address']} "
+                f"(chain {e['chain_id']})" for e in verified[:4])
+            return {"doable": True, "agent_id": agent_id,
+                    "specialist": cap["name"], "address_only": True,
+                    "reason": (f"Agent {agent_id} {cap['label']} doable "
+                               f"address-only: {len(verified)} in-scope "
+                               f"contract(s) verified on-chain with "
+                               f"bytecode ({names}); no repo required"),
+                    "target_file": verified[0].get("explorer_url") or "",
+                    "target_function": "",
+                    "candidates": [f"{e['address']}@chain{e['chain_id']}"
+                                   for e in verified[:10]]}
         return {"doable": False, "agent_id": agent_id,
                 "specialist": cap["name"],
                 "reason": (f"Agent {agent_id} {cap['label']} assigned but "
@@ -202,21 +423,22 @@ def preflight_doability(bounty, target, match=None):
                 or low.endswith(".t.sol")
                 or stem.endswith(("test", "tests")) and len(stem) > 4
                 or low.startswith("i")
-                and "interface" in content[:2000].lower()):
+                and _contains_term(content[:2000].lower(),
+                                   "interface")):
             continue
         if agent_id == 6:
             for m in _RUST_FN_RE.finditer(content):
                 name = m.group(1)
-                if any(k in name.lower() for k in cap["keywords"]) \
+                if _keyword_hits(_name_text(name), cap["keywords"]) \
                         or name not in ("main", "test"):
                     candidates.append((path, name))
         else:
             for m in _FUNC_RE.finditer(content):
                 name, _params, attrs = m.group(1), m.group(2), m.group(3)
                 attrs_low = attrs.lower()
-                if "internal" in attrs_low or "private" in attrs_low:
+                if _contains_any(attrs_low, ("internal", "private")):
                     continue
-                if "view" in attrs_low or "pure" in attrs_low:
+                if _contains_any(attrs_low, ("view", "pure")):
                     continue
                 # external/public state-changing surface
                 candidates.append((path, name))
@@ -231,10 +453,11 @@ def preflight_doability(bounty, target, match=None):
                 "candidates": []}
     # Prefer a surface in the specialist's domain; general EVM (7)
     # accepts any external state-changing function.
+    # Whole-token domain match on the function name's tokens
+    # (flashLoan/liquidate_position match; approveAndCall is
+    # approve, never prove).
     domain = [(p, n) for p, n in candidates
-              if any(k.replace("-", "").replace(" ", "") in
-                     n.lower().replace("_", "")
-                     for k in cap["keywords"])]
+              if _keyword_hits(_name_text(n), cap["keywords"])]
     chosen = domain[0] if domain else (
         candidates[0] if agent_id in (6, 7) else None)
     if chosen is None:
@@ -276,71 +499,110 @@ def preflight_doability(bounty, target, match=None):
 _EVM_IDS = (3, 4, 5, 7)
 
 
+def fetched_extension_counts(target):
+    """{"evm": n, "rust": n} from fetched file extensions:
+    .sol/.vy vs .rs (case-insensitive, final extension only).
+
+    Shapes: a target/verification dict -- its tree-wide
+    "extensions" counts ({".sol": 12, ".rs": 1}) are authoritative
+    and supported_files (a subset) is not added on top; without
+    usable extension counts, source_files/supported_files paths
+    are counted -- or a plain list of paths / file dicts."""
+    if isinstance(target, dict):
+        exts = target.get("extensions") or {}
+        if isinstance(exts, dict) and exts:
+            counts = {"evm": 0, "rust": 0}
+            for ext, n in exts.items():
+                key = str(ext).strip().lower().lstrip(".")
+                try:
+                    n = int(n)
+                except (TypeError, ValueError):
+                    continue
+                if key in ("sol", "vy"):
+                    counts["evm"] += n
+                elif key == "rs":
+                    counts["rust"] += n
+            if counts["evm"] or counts["rust"]:
+                return counts
+    counts = {"evm": 0, "rust": 0}
+    for path, _content in _source_files(target):
+        clean = path.strip().lower().split("?")[0].split("#")[0]
+        if clean.endswith((".sol", ".vy")):
+            counts["evm"] += 1
+        elif clean.endswith(".rs"):
+            counts["rust"] += 1
+    return counts
+
+
 def source_language_family(target):
-    """'evm' | 'solana' | 'mixed' | 'none' from the fetched files."""
-    files = _source_files(target)
-    sol = sum(1 for p, _c in files if p.lower().endswith((".sol", ".vy")))
-    rust = 0
-    for p, c in files:
-        if p.lower().endswith(".rs"):
-            rust += 1
-    anchor = any(("anchor_lang" in c or "solana_program" in c
-                  or "declare_id!" in c)
-                 for p, c in files if p.lower().endswith(".rs"))
-    if sol and (rust and anchor):
+    """'evm' | 'solana' | 'mixed' | 'none' from fetched file
+    extensions (.sol/.vy vs .rs), whatever the listing claimed
+    and whether or not Rust files carry Anchor markers."""
+    counts = fetched_extension_counts(target)
+    if counts["evm"] and counts["rust"]:
         return "mixed"
-    if sol:
+    if counts["evm"]:
         return "evm"
-    if rust:
+    if counts["rust"]:
         return "solana"
     return "none"
 
 
 def _keyword_order(bounty, target):
-    """EVM specialists ordered by keyword hits in fetched function
-    names + listing text; Agent 7 always last (general fallback)."""
+    """EVM specialists ordered by whole-word keyword hits in
+    fetched function names + listing text; Agent 7 always last
+    (general fallback)."""
     text = _text_of(bounty)
-    names = " ".join(m.group(1).lower()
-                     for _p, c in _source_files(target)
-                     for m in _FUNC_RE.finditer(c or ""))
+    names = " | ".join(_name_text(m.group(1))
+                       for _p, c in _source_files(target)
+                       for m in _FUNC_RE.finditer(c or ""))
     scored = []
     for aid in (3, 4, 5):
         kws = SPECIALIST_CAPABILITIES[aid]["keywords"]
-        hits = sum(1 for k in kws if k in names) * 2 + sum(
-            1 for k in kws if k in text)
+        hits = len(_keyword_hits(names, kws)) * 2 + len(
+            _keyword_hits(text, kws))
         scored.append((hits, aid))
     scored.sort(key=lambda t: (-t[0], t[1]))
     return [aid for hits, aid in scored if hits > 0] + [7]
 
 
 def route_by_source(bounty, target, match=None):
-    """Listing match corrected by the fetched code's language family.
+    """Listing match overridden by fetched file extensions.
 
-    Returns (match, route_note). The listing match is kept when it
-    fits the fetched language; otherwise it is replaced and the note
-    says why, so the payload shows the reroute."""
+    .sol/.vy vs .rs counts decide: an EVM majority reroutes a
+    Solana/no listing match to the best-fitting EVM specialist, a
+    Rust majority reroutes an EVM/no listing match to Agent 6.
+    A mixed tie keeps a listing match that fits either family
+    (no match at all -> EVM keyword order, pre-flight fallback
+    still tries Agent 6). No fetched source keeps the listing.
+    Returns (match, route_note); note is "" when nothing changed
+    and otherwise carries the exact extension counts."""
     match = dict(match or match_specialist(bounty))
-    family = source_language_family(target)
     aid = match.get("agent_id")
-    if family == "evm" and (aid == 6 or aid is None):
+    counts = fetched_extension_counts(target)
+    evm, rust = counts["evm"], counts["rust"]
+    if not evm and not rust:
+        return match, ""
+    tally = f"{evm} .sol/.vy vs {rust} .rs"
+    was = (f"Agent {aid} "
+           f"{SPECIALIST_CAPABILITIES[aid]['label']}"
+           if aid in SPECIALIST_CAPABILITIES else "none")
+    if evm > rust and (aid == 6 or aid is None):
         new = _keyword_order(bounty, target)[0]
-        cap = SPECIALIST_CAPABILITIES[new]
-        note = (f"rerouted by fetched source: Solidity/Vyper files "
-                f"fetched, listing match was "
-                f"{'Agent 6 Solana Ghost' if aid == 6 else 'none'} "
-                f"-> Agent {new} {cap['label']}")
-        return ({"agent_id": new, "specialist": cap["name"],
-                 "matched_on": "fetched source language",
-                 "reason": note}, note)
-    if family == "solana" and aid in _EVM_IDS:
-        cap = SPECIALIST_CAPABILITIES[6]
-        note = (f"rerouted by fetched source: Rust/Anchor files "
-                f"fetched, listing match was Agent {aid} -> "
-                f"Agent 6 Solana Ghost")
-        return ({"agent_id": 6, "specialist": cap["name"],
-                 "matched_on": "fetched source language",
-                 "reason": note}, note)
-    return match, ""
+    elif rust > evm and (aid in _EVM_IDS or aid is None):
+        new = 6
+    elif evm == rust and aid is None:
+        new = _keyword_order(bounty, target)[0]
+    else:
+        # Majority already fits the listing, or a tie with a
+        # listing match that fits one of the fetched families.
+        return match, ""
+    cap = SPECIALIST_CAPABILITIES[new]
+    note = (f"rerouted by fetched source: {tally} fetched, "
+            f"listing match was {was} -> Agent {new} {cap['label']}")
+    return ({"agent_id": new, "specialist": cap["name"],
+             "matched_on": "fetched source language",
+             "reason": note}, note)
 
 
 def preflight_with_fallback(bounty, target, match=None):

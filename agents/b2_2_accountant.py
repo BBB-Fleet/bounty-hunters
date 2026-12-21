@@ -54,7 +54,7 @@ import asyncio
 import json
 import re
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 from decimal import Decimal, getcontext
 
 # Set global precision for EVM math
@@ -586,7 +586,7 @@ async def run(comms, context: dict = None) -> dict:
         return {"agent": AGENT_NAME, "agent_id": AGENT_ID,
                 "phase": "math_verification",
                 "math_verified": verified, "math_reason": reason,
-                "timestamp": datetime.utcnow().isoformat()}
+                "timestamp": datetime.now(timezone.utc).isoformat()}
     print(f"[{AGENT_NAME}] FINANCIAL VALIDATION started...")
 
     bounty = payload.get("bounty", {}) or {}
@@ -641,7 +641,7 @@ async def run(comms, context: dict = None) -> dict:
         "roi_note": roi_note,
         "math_verified": False,
         "math_note": "No execution log at Phase 2; EVM math is validated post-sandbox on the real trial logs.",
-        "timestamp": datetime.utcnow().isoformat()
+        "timestamp": datetime.now(timezone.utc).isoformat()
     }
 
     if comms:

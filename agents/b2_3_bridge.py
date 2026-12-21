@@ -15,7 +15,7 @@ import os
 import re
 import sys
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 
 AGENT_ID = 3
 AGENT_NAME = "B2 Bridge Specialist"
@@ -957,7 +957,7 @@ async def run(comms=None, context: dict = None) -> dict:
             "not_applicable": True, "outcome_kind": "not_applicable",
             "structural_attempt": False,
             **specialist_author_fields(payload, _authored),
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
         }
     # Grounded-bug gate (Blade, Dec 17): the only PoC emitted is the
     # vetted simulation for a grounded hypothesis. Ungrounded (or no
@@ -982,7 +982,7 @@ async def run(comms=None, context: dict = None) -> dict:
             "no_real_poc": True, "outcome_kind": "no_real_poc",
             "what_tried": what_tried, "structural_attempt": False,
             **specialist_author_fields(payload, _authored),
-            "timestamp": datetime.utcnow().isoformat(),
+            "timestamp": datetime.now(timezone.utc).isoformat(),
         }
     is_checksummed = validate_eip55_checksum(contract_address) if contract_address else False
     bridge_validation = {
@@ -1014,7 +1014,7 @@ async def run(comms=None, context: dict = None) -> dict:
         "structural_attempt": False, "grounded": True,
         "what_tried": what_tried,
         **specialist_author_fields(payload, _authored),
-        "timestamp": datetime.utcnow().isoformat(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
     }
     if comms:
         await comms.save_pipeline_log(

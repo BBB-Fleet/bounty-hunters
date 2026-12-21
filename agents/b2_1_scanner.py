@@ -23,8 +23,13 @@ Live sources (endpoints verified 2026-11-28):
   Bugcrowd       https://bugcrowd.com/engagement_listings (public JSON, paginated)
   Immunefi       https://immunefi.com/public-api/bounties.json (145 open of 217)
   Code4rena      https://code4rena.com/audits (server-rendered; 0 live contests today)
-  Sherlock       https://mainnet-contest.sherlock.xyz/contests (public JSON, paginated;
-                 0 open contests today)
+  Sherlock       https://api-audit-engine.sherlock.xyz/v1/bug-bounty/programs
+                 (bug-bounty programs API, NOT contests; paginated,
+                 scope contracts in the program detail)
+  Cantina        https://cantina.xyz/api/v0/bounties (public JSON;
+                 live public_bounty only, structured contract scope)
+  HackenProof    https://hackenproof.com/sitemap.xml (program slugs;
+                 scope/active state from each program page)
 
 Skipped (each logs its reason and returns []):
   Open Bug Bounty - Cloudflare bot challenge (HTTP 403) on homepage and
@@ -59,7 +64,10 @@ from core.bounty_shared_config import MASTER_BUG_BOUNTY_SOURCES
 from core.target_intake import (
     _extract_addresses, match_org_repo, scope_repo_candidates,
     verify_repo_source)
-from core.doability import match_specialist
+from core.doability import (
+    match_specialist, route_by_source, verified_structured_scope)
+from core.scanner_scope import (
+    normalize_structured_scope, structured_scope as _structured_scope)
 from core.bounty_issue import parse_issue_url, pick_bounty_issue
 
 AGENT_ID = 1
@@ -94,9 +102,12 @@ _TIER_META = {
     "TIER_4_WEB3_PLATFORMS": "Tier 4",
 }
 
-# Sherlock contest statuses that mean "open for findings". Anything else
-# (FINISHED, JUDGING, CANCELLED, ...) is not actionable.
-_SHERLOCK_OPEN_STATUSES = {"RUNNING", "CREATED", "LIVE", "OPEN", "ACTIVE"}
+# Fix29 per-source health: last HTTP status per fetched URL and the
+# last scan's per-platform health record. A source answering HTTP
+# 200 with 0 programs normalized is a WARNING (adapter/schema
+# drift), never silently "live".
+_HTTP_HEALTH: dict = {}
+SOURCE_HEALTH: dict = {}
 
 
 def _log(msg: str) -> None:
@@ -176,6 +187,10 @@ def solvability_score(bounty: dict) -> float:
     if _github_repo_url(bounty.get("repo_url") or "") and \
             bounty.get("repo_source_status") != "no_supported_source":
         score += 60.0
+    elif verified_structured_scope(bounty):
+        # Address-only with pinned-block bytecode proof: real
+        # target surface, no repo required (below repo+source).
+        score += 50.0
     elif bounty.get("github_org_url"):
         score += 10.0
     if bounty.get("has_scope") or bounty.get("scope"):
@@ -195,6 +210,18 @@ def attemptable_reason(bounty: dict) -> str:
     """Why a listing is/isn't attemptable (for skip logs + payloads)."""
     bounty = bounty or {}
     if not _github_repo_url(bounty.get("repo_url") or ""):
+        verified = verified_structured_scope(bounty)
+        if verified and (bounty.get("platform_url")
+                         or bounty.get("program_url")):
+            match = bounty.get("specialist_match") or match_specialist(bounty)
+            if match.get("agent_id"):
+                return (f"attemptable address-only: {len(verified)} "
+                        f"in-scope contract(s) verified on-chain "
+                        f"(structured scope, no repo required) + "
+                        f"{match.get('reason') or 'specialist matched'}")
+            return ("not attemptable: address-only structured scope "
+                    "verified on-chain but no specialist can do this "
+                    "bounty — " + (match.get("reason") or "no match"))
         if bounty.get("github_org_url"):
             return ("not attemptable: only a GitHub org link "
                     f"({bounty['github_org_url']}), no repo resolved "
@@ -259,13 +286,15 @@ def is_attemptable(bounty: dict) -> bool:
     """
     bounty = bounty or {}
     match = bounty.get("specialist_match") or match_specialist(bounty)
-    return bool(
-        _github_repo_url(bounty.get("repo_url") or "")
-        and bounty.get("repo_source_status") == "verified_source"
-        and bounty.get("repo_source_verified")
-        and (bounty.get("platform_url") or bounty.get("program_url")
-             or bounty.get("bounty_url"))
-        and match.get("agent_id"))
+    if not ((bounty.get("platform_url") or bounty.get("program_url")
+             or bounty.get("bounty_url")) and match.get("agent_id")):
+        return False
+    if _github_repo_url(bounty.get("repo_url") or "") and \
+            bounty.get("repo_source_status") == "verified_source" and \
+            bounty.get("repo_source_verified"):
+        return True
+    # Fix29 address-only: verified structured scope, no repo.
+    return bool(verified_structured_scope(bounty))
 
 
 def apply_source_verification(bounty: dict, verification: dict,
@@ -320,8 +349,15 @@ def apply_source_verification(bounty: dict, verification: dict,
             bounty["vulnerability_type_basis"] = "tree-verified Rust source"
         bounty["specialist_match"] = match_specialist(bounty)
     match = bounty.get("specialist_match") or match_specialist(bounty)
-    bounty["specialist_match"] = match
     if bounty["repo_source_verified"]:
+        # Fix29: route by fetched source language on EVERY verified
+        # repo, regardless of listing vulnerability_type (a Solidity
+        # repo stamped solana_rust, or vice versa, reroutes here).
+        match, route_note = route_by_source(bounty, verification, match)
+        bounty["specialist_route_note"] = route_note
+    bounty["specialist_match"] = match
+    if bounty["repo_source_verified"] or \
+            verified_structured_scope(bounty):
         bounty["assigned_specialist"] = match.get("specialist")
         bounty["assigned_agent_id"] = match.get("agent_id")
     else:
@@ -944,27 +980,35 @@ async def _verify_github_bounty_issues(session, raws):
     return raws
 
 async def _get_json(session: aiohttp.ClientSession, url: str):
-    """GET + parse JSON. Returns parsed object or None on ANY failure (fail closed)."""
+    """GET + parse JSON. Returns parsed object or None on ANY failure (fail closed).
+    Records HTTP status in _HTTP_HEALTH for per-source health."""
     try:
         async with session.get(url, timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)) as resp:
+            _HTTP_HEALTH[url] = {"http_status": resp.status, "error": ""}
             if resp.status != 200:
                 _log(f"GET {url} -> HTTP {resp.status}; skipping source")
                 return None
             return await resp.json(content_type=None)
     except Exception as e:  # timeout, DNS, TLS, bad JSON, ...
+        _HTTP_HEALTH[url] = {"http_status": None,
+                             "error": f"{type(e).__name__}: {e}"}
         _log(f"GET {url} failed ({type(e).__name__}: {e}); skipping source")
         return None
 
 
 async def _get_text(session: aiohttp.ClientSession, url: str):
-    """GET + return body text, or None on ANY failure (fail closed)."""
+    """GET + return body text, or None on ANY failure (fail closed).
+    Records HTTP status in _HTTP_HEALTH for per-source health."""
     try:
         async with session.get(url, timeout=aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)) as resp:
+            _HTTP_HEALTH[url] = {"http_status": resp.status, "error": ""}
             if resp.status != 200:
                 _log(f"GET {url} -> HTTP {resp.status}; skipping source")
                 return None
             return await resp.text()
     except Exception as e:  # timeout, DNS, TLS, ...
+        _HTTP_HEALTH[url] = {"http_status": None,
+                             "error": f"{type(e).__name__}: {e}"}
         _log(f"GET {url} failed ({type(e).__name__}: {e}); skipping source")
         return None
 
@@ -987,7 +1031,8 @@ def _raw(program_name, platform_url, reward, vulnerability_type, repo_url,
           tier_name, bounty_id, has_scope=False, has_onchain_target=False,
           scope=None, github_org_url="", asset_names=None,
           repo_source="", repo_resolution="", asset_types=None,
-          program_slug="", scope_url="", scope_meta=None):
+          program_slug="", scope_url="", scope_meta=None,
+         structured_scope=None):
     """One raw program dict, in the shape normalize_bounty() expects.
 
     Carries every measured fact the source published: repo (or org
@@ -1016,6 +1061,7 @@ def _raw(program_name, platform_url, reward, vulnerability_type, repo_url,
         "program_slug": program_slug,
         "scope_url": scope_url,
         "scope_meta": scope_meta or {},
+        "structured_scope": normalize_structured_scope(structured_scope),
         "scope_onchain": None,
     }
 
@@ -1334,34 +1380,46 @@ async def _fetch_code4rena(session, api_url, tier_name, reason, platform_key):
 
 
 async def _fetch_sherlock(session, api_url, tier_name, reason, platform_key):
-    # Fix28 workflow: bug-bounty programs API, scope in detail.
+    # Fix28/29: bug-bounty programs API (NOT contests), paginated
+    # by total/per_page; scope contracts live in the detail and are
+    # fetched in scope enrichment. List rows assert no on-chain
+    # target until the detail proves it.
     from core.scanner_scope import sherlock_active
-    data = await _get_json(session, api_url)
-    items = data.get("items") if isinstance(data, dict) else None
-    if not isinstance(items, list):
-        return []
-    programs = []
-    for item in items:
-        if not isinstance(item, dict) or not sherlock_active(item):
-            continue
-        num = item.get("id") or item.get("number")
-        if num is None:
-            continue
-        name = item.get("title") or item.get("name") or str(num)
-        cents = item.get("max_payout_cents")
-        programs.append(_raw(
-            program_name=name,
-            platform_url=f"https://app.sherlock.xyz/bug-bounties/{num}",
-            reward=(cents / 100 if cents else 0),
-            vulnerability_type="smart_contract_audit", repo_url="",
-            tier_name=tier_name, bounty_id=f"sherlock:{num}",
-            has_scope=True, has_onchain_target=True, scope=[],
-            asset_types=["smart_contract"], program_slug=str(num),
-            scope_url=f"https://app.sherlock.xyz/bug-bounties/{num}",
-            scope_meta={"program_name": name}))
+    programs, seen = [], set()
+    page = 1
+    while page <= 20:  # bounded pagination
+        sep = "&" if "?" in api_url else "?"
+        url = api_url if page == 1 else f"{api_url}{sep}page={page}"
+        data = await _get_json(session, url)
+        items = data.get("items") if isinstance(data, dict) else None
+        if not isinstance(items, list) or not items:
+            break
+        for item in items:
+            if not isinstance(item, dict) or not sherlock_active(item):
+                continue
+            num = item.get("number", item.get("id"))
+            if num is None or num in seen:
+                continue
+            seen.add(num)
+            name = item.get("title") or item.get("name") or str(num)
+            cents = item.get("max_payout_cents")
+            programs.append(_raw(
+                program_name=name,
+                platform_url=f"https://app.sherlock.xyz/bug-bounties/{num}",
+                reward=(cents / 100 if cents else 0),
+                vulnerability_type="smart_contract_audit", repo_url="",
+                tier_name=tier_name, bounty_id=f"sherlock:{num}",
+                has_scope=True, has_onchain_target=False, scope=[],
+                asset_types=["smart_contract"], program_slug=str(num),
+                scope_url=f"https://app.sherlock.xyz/bug-bounties/{num}",
+                scope_meta={"program_name": name}))
+        total = data.get("total") or 0
+        per_page = data.get("per_page") or len(items)
+        if not total or page * per_page >= total:
+            break
+        page += 1
     _log(f"sherlock: {len(programs)} active bug-bounty programs")
     return programs
-
 
 async def _fetch_cantina(session, api_url, tier_name, reason, platform_key):
     from core.scanner_scope import cantina_active, cantina_contracts
@@ -1384,8 +1442,9 @@ async def _fetch_cantina(session, api_url, tier_name, reason, platform_key):
             reward=_parse_money(item.get("totalRewardPot")),
             vulnerability_type="smart_contract_audit", repo_url=repo_url,
             tier_name=tier_name, bounty_id=f"cantina:{item.get('id')}",
-            has_scope=True, has_onchain_target=True,
+            has_scope=True, has_onchain_target=bool(contracts),
             scope=[c["address"] for c in contracts],
+            structured_scope=_structured_scope(contracts),
             asset_names=[c["name"] for c in contracts if c["name"]],
             asset_types=["smart_contract"], program_slug=str(item.get("id")),
             scope_url=item.get("url") or "",
@@ -1408,7 +1467,9 @@ async def _fetch_hackenproof(session, api_url, tier_name, reason, platform_key):
         platform_url=f"https://hackenproof.com/programs/{slug}",
         reward=0, vulnerability_type="smart_contract_audit", repo_url="",
         tier_name=tier_name, bounty_id=f"hackenproof:{slug}",
-        has_scope=True, has_onchain_target=True, scope=[],
+        # Slug only: scope/active/on-chain unknown until the
+        # program page is fetched in scope enrichment.
+        has_scope=False, has_onchain_target=False, scope=[],
         asset_types=["smart_contract"], program_slug=slug,
         scope_url=f"https://hackenproof.com/programs/{slug}")
         for slug in slugs[:MAX_RAW_PER_SOURCE]]
@@ -1437,19 +1498,47 @@ async def _enrich_scope_onchain(bounties):
                 meta=b.get("scope_meta") or {})
         if rec:
             b["scope_onchain"] = rec
+            b["structured_scope"] = normalize_structured_scope(
+                rec.get("structured_scope") or rec.get("contracts"))
             b["has_onchain_target"] = bool(rec["contracts"])
+            b["has_scope"] = bool(rec["contracts"]) or b.get("has_scope")
             if rec["contracts"]:
                 b["scope"] = [c["address"] for c in rec["contracts"]]
                 b["asset_names"] = [c["name"] for c in rec["contracts"]
                                     if c["name"]]
+                b["vulnerability_type"] = "smart_contract_audit"
+                b["bounty_type"] = "smart_contract_audit"
             if not b.get("repo_url"):
-                for cand in rec.get("repo_candidates") or []:
-                    repo = _github_repo_url(str(cand or ""))
-                    if repo:
-                        b["repo_url"] = repo
-                        b["has_repo"] = True
-                        b["repo_source"] = "program_scope"
-                        break
+                # Corroborated pick only; address-only programs do
+                # not need a repo and must not adopt a stray link.
+                repo = _pick_github_repo(
+                    [str(c or "") for c in rec.get("repo_candidates") or []],
+                    b.get("program_name") or "",
+                    " ".join(b.get("asset_names") or []))
+                if repo:
+                    b["repo_url"] = repo
+                    b["has_repo"] = True
+                    b["repo_source"] = "program_scope"
+                    if b.get("repo_source_status") == "no_repo":
+                        b["repo_source_status"] = "unverified"
+            # Recompute match/scores/attemptable now that structured
+            # scope is known (address-only path included).
+            b["specialist_match"] = match_specialist(b)
+            if b.get("repo_source_verified") or \
+                    verified_structured_scope(b):
+                b["assigned_specialist"] = \
+                    b["specialist_match"].get("specialist")
+                b["assigned_agent_id"] = \
+                    b["specialist_match"].get("agent_id")
+            b["solvability_score"] = solvability_score(b)
+            b["priority_score"] = compute_priority_score(
+                b.get("program_max_payout_usd") or 0,
+                b.get("program_severity") or "MEDIUM",
+                b.get("detail_completeness", 0.0),
+                solvability=b["solvability_score"])
+            b["attemptable"] = is_attemptable(b)
+            b["attemptable_reason"] = attemptable_reason(b)
+            b["picked"] = b["attemptable"]
         else:
             b["scope_onchain"] = None
             b["scope_onchain_reason"] = "scope fetch/parse/filter failed"
@@ -1495,16 +1584,49 @@ async def _fetch_one_source(session, platform_key, api_url, tier_name, skip_reas
     # reaches its fetcher, even if _FETCHERS still lists it.
     if skip_reason:
         _log(f"SKIPPED {platform_key}: {skip_reason}")
+        SOURCE_HEALTH[platform_key] = {
+            "platform": platform_key, "api_url": api_url,
+            "http_status": None, "fetched": 0, "status": "skipped",
+            "warning": "", "error": skip_reason}
         return []
     fetcher = _FETCHERS.get(platform_key)
     if fetcher is None:
         _log(f"no fetcher for platform '{platform_key}'; skipping")
+        SOURCE_HEALTH[platform_key] = {
+            "platform": platform_key, "api_url": api_url,
+            "http_status": None, "fetched": 0, "status": "no_fetcher",
+            "warning": f"no fetcher for platform '{platform_key}'",
+            "error": ""}
         return []
     try:
-        return await fetcher(session, api_url, tier_name, skip_reason, platform_key)
+        result = await fetcher(session, api_url, tier_name,
+                               skip_reason, platform_key)
     except Exception as e:
         _log(f"{platform_key}: fetcher crashed ({type(e).__name__}: {e}); returning []")
-        return []
+        result = []
+        SOURCE_HEALTH[platform_key] = {
+            "platform": platform_key, "api_url": api_url,
+            "http_status": (_HTTP_HEALTH.get(api_url) or {}).get(
+                "http_status"),
+            "fetched": 0, "status": "error", "warning": "",
+            "error": f"{type(e).__name__}: {e}"}
+        return result
+    health = _HTTP_HEALTH.get(api_url) or {}
+    status = health.get("http_status")
+    fetched = len(result) if isinstance(result, list) else 0
+    warning = ""
+    if status == 200 and fetched == 0:
+        warning = (f"WARNING {platform_key}: HTTP 200 but 0 programs "
+                   f"normalized from {api_url} -- adapter/schema "
+                   f"drift suspected, not a healthy empty source")
+        _log(warning)
+    SOURCE_HEALTH[platform_key] = {
+        "platform": platform_key, "api_url": api_url,
+        "http_status": status, "fetched": fetched,
+        "status": ("warning_200_zero" if warning else
+                   "live_fetched" if fetched else "live_empty"),
+        "warning": warning, "error": health.get("error", "")}
+    return result
 
 
 
@@ -1530,7 +1652,8 @@ def normalize_bounty(raw, platform_key, url):
     scope = normalize_str_list(raw.get("scope"))
     has_repo = bool(repo_url)
     has_scope = bool(raw.get("has_scope") or scope)
-    has_onchain_target = bool(raw.get("has_onchain_target"))
+    has_onchain_target = bool(raw.get("has_onchain_target")
+                              or raw.get("structured_scope"))
     has_payout = reward_value > 0
     completeness = detail_completeness(has_repo, has_scope,
                                        has_onchain_target, has_payout)
@@ -1586,6 +1709,8 @@ def normalize_bounty(raw, platform_key, url):
         "program_slug": raw.get("program_slug") or "",
         "scope_url": raw.get("scope_url") or "",
         "scope_meta": raw.get("scope_meta") or {},
+        "structured_scope": normalize_structured_scope(
+            raw.get("structured_scope")),
         "scope_onchain": raw.get("scope_onchain"),
         "state": "DISCOVERED",
     }
@@ -1606,7 +1731,8 @@ def normalize_bounty(raw, platform_key, url):
         and bounty["repo_source_status"] == "verified_source")
     bounty["repo_source_reason"] = str(raw.get("repo_source_reason") or "")
     bounty["rejected_repos"] = list(raw.get("rejected_repos") or [])
-    if bounty["repo_source_verified"]:
+    if bounty["repo_source_verified"] or \
+            verified_structured_scope(bounty):
         bounty["assigned_specialist"] = \
             bounty["specialist_match"].get("specialist")
         bounty["assigned_agent_id"] = \
@@ -1842,13 +1968,23 @@ async def scrape_master_sources(market_summary=None):
         if not isinstance(result, list):
             per_source[key] = {"fetched": 0}
             continue
-        per_source[key] = {"fetched": len(result)}
+        per_source[key] = {"fetched": len(result),
+                           **{k: v for k, v in
+                              SOURCE_HEALTH.get(key, {}).items()
+                              if k in ("http_status", "warning",
+                                       "error")}}
         raw_programs.extend((key, r) for r in result)
     # Fix25: record that all 12 sites were checked, with status.
     checks = source_checks()
     for check in checks:
         check.update(per_source.get(check["key"], {"fetched": 0}))
-        if check["status"] == "live" and check.get("fetched"):
+        health = SOURCE_HEALTH.get(check["key"], {})
+        for k in ("http_status", "warning", "error"):
+            if health.get(k) not in (None, ""):
+                check[k] = health[k]
+        if check.get("warning"):
+            check["status"] = "warning_200_zero"
+        elif check["status"] == "live" and check.get("fetched"):
             check["status"] = "live_fetched"
     LAST_SCAN_REPORT.clear()
     LAST_SCAN_REPORT.update({

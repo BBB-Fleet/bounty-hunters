@@ -302,7 +302,7 @@ MASTER_BUG_BOUNTY_SOURCES: Dict[str, List[BountySource]] = {
         {
             "name": "Sherlock",
             "url": "https://sherlock.xyz",
-            "type": "Web3 Security Contests",
+            "type": "Web3 Bug Bounties (bug-bounty API, not contests)",
             "key": "sherlock",
             "api_url": "https://api-audit-engine.sherlock.xyz/v1/bug-bounty/programs",
             "skip_reason": "",
