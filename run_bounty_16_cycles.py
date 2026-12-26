@@ -204,6 +204,8 @@ def _scanner_work(bounty, target):
             "listed_in_official_scope": True,
             "onchain_verification":
                 entry.get("onchain_verification") or {},
+            "source_verification":
+                entry.get("source_verification") or {},
         })
     if not contracts:
         code_on_chain = target.get("code_on_chain") or {}
@@ -277,6 +279,9 @@ def _scanner_work(bounty, target):
                      "scope; explorer host checked",
             "source": "repo tree fetched at pinned commit; "
                       "supported source files inventoried",
+            "verified_source": "Sourcify v2 (all chains), Routescan "
+                               "(ETH/AVAX), Blockscout; 403 = "
+                               "unknown, not unverified",
         },
         "records": {
             "dataset": "Fleet 2 Scanner pick: program, published "
@@ -287,6 +292,12 @@ def _scanner_work(bounty, target):
             "purpose": "Show Scanner's actual acquired data and "
                        "checks for this attempt; no exploit data.",
             "programs": [program],
+            "platform_totals":
+                (LAST_SCAN_REPORT.get("bounties_onchain_data") or {})
+                .get("platform_totals") or {},
+            "bounties_onchain_data_summary":
+                (LAST_SCAN_REPORT.get("bounties_onchain_data") or {})
+                .get("summary") or {},
             "summary": {
                 "program_count": 1,
                 "platform": program["platform"],
