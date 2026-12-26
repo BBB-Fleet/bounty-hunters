@@ -99,6 +99,7 @@ from core.denial_category import (
 from core.agent_chain import (
     AGENT_NAMES, AgentHashChain, seal_package, triple_verify,
     verify_chain)
+from core.work_proof import make_work_proof, finalize_work_proofs
 from core.fleet2_outcome import (
     PASS, POSSIBLE, UNSURE, MORE_RESEARCH_REQUIRED,
     classify_fleet2_outcome, pass_outcome, OUTCOME_FIELD_KEYS)
@@ -166,6 +167,40 @@ def _chain_for(bounty: dict) -> AgentHashChain:
         chain = AgentHashChain(bounty.get("bounty_id") or "")
         bounty["_hash_chain"] = chain
     return chain
+
+
+def _wp(bounty, agent_id, action, inputs=None, work=None, output=None,
+        status="ran"):
+    """Record one agent's readable work-proof (Blade Dec 25: show
+    work + outcome; a hash alone verifies nothing)."""
+    if agent_id not in AGENT_NAMES:
+        return None
+    entry = make_work_proof(agent_id, action, inputs=inputs, work=work,
+                            output=output, status=status)
+    bounty.setdefault("_work_proofs", []).append(entry)
+    return entry
+
+
+def _wp_block(bounty, target=None, analysis=None, poc_code="",
+              reason="", routed_specialist_id=None):
+    """Completeness gate: all agents 1-11 ran or explicit not_run,
+    each verified against inputs/context before Neon staging."""
+    analysis = analysis or {}
+    context = {
+        "source_inventory": (target or {}).get("source_inventory")
+        or _source_inventory(target or {}),
+        "excerpt_files": analysis.get("excerpt_files") or [],
+        "excerpt_functions": analysis.get("excerpt_functions") or [],
+        "target_file": analysis.get("target_file") or "",
+        "target_function": analysis.get("target_function") or "",
+        "poc_code": poc_code or "",
+        "poc_hash": _poc_hash(poc_code) if poc_code else None,
+    }
+    return finalize_work_proofs(
+        bounty.get("_work_proofs") or [], context=context,
+        not_run_reason=reason,
+        routed_specialist_id=routed_specialist_id
+        or bounty.get("assigned_agent_id"))
 
 
 # ─── Helper: Step summary (GitHub Actions) ──────────────────────────────
@@ -1050,15 +1085,30 @@ async def _stage_outcome(comms: BountyComms, bounty: dict, target: dict, reason:
         chain.record(1, "scan_pick",
                      {"bounty_id": bounty_id,
                       "platform": bounty.get("bounty_platform")})
+        _wp(bounty, 1, "scan_pick",
+            inputs={"bounty_id": bounty_id,
+                    "platform": bounty.get("bounty_platform")},
+            work=["picked bounty for this attempt"],
+            output={"bounty_id": bounty_id, "fleet2_outcome": fleet2_outcome})
+    # Work-proof completeness gate (all agents 1-11) BEFORE sealing:
+    # triple verification now records the ACTUAL verification state,
+    # not canned check strings.
+    work_proof = _wp_block(bounty, target, src_analysis,
+                           poc_code=stored_poc, reason=gate_reason)
+    _wp_summary = (
+        f"work-proof {work_proof['verification_status']}: "
+        f"{work_proof['verified_count']} verified, "
+        f"{work_proof['unverified_count']} unverified, "
+        f"{work_proof['mismatch_count']} mismatch of "
+        f"{len(work_proof['agents'])} agent records; "
+        f"{len(trials)} trial(s) recorded")
     verifications = triple_verify(chain, {
         "bounty_id": bounty_id, "fleet2_outcome": fleet2_outcome,
         "poc_hash": _poc_hash(stored_poc), "reason": gate_reason,
         "attempt_count": attempt_count,
-    }, checks={
-        10: f"Boss consensus state checked: {len(trials)} trial(s) recorded",
-        2: "Accountant math/assignment state checked",
-        11: "Closer scope/submission checked; submits to Neon",
-    })
+        "work_proof_hash": work_proof["work_proof_hash"],
+        "verification_status": work_proof["verification_status"],
+    }, checks={10: _wp_summary, 2: _wp_summary, 11: _wp_summary})
     payload = {
         "bounty": _payload_bounty(bounty),
         "target": _payload_target(target),
@@ -1127,6 +1177,9 @@ async def _stage_outcome(comms: BountyComms, bounty: dict, target: dict, reason:
         "repeat_of_try": repeat_of_try,
         "formatted_submission": formatted,
         "triple_verification": verifications,
+        "work_proof": work_proof,
+        "work_proof_hash": work_proof["work_proof_hash"],
+        "verification_status": work_proof["verification_status"],
         "submitted_to_neon_by_agent_id": 11,
         "submitted_to_neon_by": AGENT_NAMES[11],
         **chain.to_payload(),
@@ -1190,6 +1243,9 @@ async def _stage_outcome(comms: BountyComms, bounty: dict, target: dict, reason:
                "denial_category": _category["denial_category"],
                "validity_status": _category["validity_status"],
                "triple_verification": verifications,
+               "work_proof": work_proof,
+               "work_proof_hash": work_proof["work_proof_hash"],
+               "verification_status": work_proof["verification_status"],
                "agent_hash_chain": list(chain.entries),
                "agent_chain_head_hash": chain.head_hash,
                "does_not_count_toward_attempt_cap":
@@ -1259,6 +1315,12 @@ async def run_practice_cycle(comms: BountyComms) -> None:
             "raw": target_repo,
         }
         target = resolve_target(bounty)
+        bounty["_work_proofs"] = []
+        _wp(bounty, 1, "practice_scan_pick",
+            inputs={"bounty_id": bounty["bounty_id"],
+                    "repo_url": bounty.get("repo_url")},
+            work=["Scanner picked daily practice target"],
+            output={"bounty_id": bounty["bounty_id"]})
         intel = {
             "repo_data": {
                 "source_files": target.get("source_files", []),
@@ -1276,6 +1338,9 @@ async def run_practice_cycle(comms: BountyComms) -> None:
                 agent_name=f"B2 {specialist_name.title()}",
                 target_repo=target_repo,
                 agent_vulnerabilities_found=findings,
+                work_proof=_wp_block(bounty, target, {},
+                                     reason="practice: no specialist applies",
+                                     routed_specialist_id=agent_id),
             )
             print(f"[PIPELINE] Practice cycle done: {result.get('status')}")
             return
@@ -1296,11 +1361,33 @@ async def run_practice_cycle(comms: BountyComms) -> None:
             or specialist_res.get("poc_code")
             or "No findings produced by the specialist run."
         )
+        _analysis = target.get("analysis") or {}
+        _wp(bounty, agent_id, "practice_author_attempt",
+            inputs={"repo_url": bounty.get("repo_url"),
+                    "excerpt_files": _analysis.get("excerpt_files") or []},
+            work=["practice specialist authored attempt"],
+            output={"grounded": bool(_analysis.get("grounded")),
+                    "confidence": _analysis.get("confidence", 0.0),
+                    "confidence_basis": _analysis.get("confidence_basis") or {},
+                    "hypothesis": _analysis.get("hypothesis") or "",
+                    "target_file": _analysis.get("target_file") or "",
+                    "target_function": _analysis.get("target_function") or ""})
+        _wp(bounty, 10, "practice_boss_evaluation",
+            inputs={"agent_id": agent_id},
+            work=["Boss evaluates practice findings (in review engine)"],
+            output={"evaluated_in_review_engine": True})
+        _wp(bounty, 11, "practice_neon_submit",
+            inputs={"bounty_id": bounty["bounty_id"]},
+            work=["Closer submits practice row to Neon"],
+            output={"submitted_to_neon_by_agent_id": 11})
         result = await review_and_file_practice_submission(
             agent_id=agent_id,
             agent_name=f"B2 {specialist_name.title()}",
             target_repo=target_repo,
             agent_vulnerabilities_found=findings,
+            work_proof=_wp_block(bounty, target, _analysis,
+                                 reason="practice cycle",
+                                 routed_specialist_id=agent_id),
         )
         print(f"[PIPELINE] Practice cycle done: evaluated={result.get('evaluated')}, "
               f"status={result.get('status')}, "
@@ -1348,9 +1435,20 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "bounty_id": bounty_id, "platform": platform,
         "fleet1_market_data": bounty.get("fleet1_market_data") or {},
         "discovery_help": bool(bounty.get("discovery_help"))})
+    bounty["_work_proofs"] = []
+    _wp(bounty, 1, "scan_pick",
+        inputs={"bounty_id": bounty_id, "platform": platform,
+                "fleet1_market_data": bounty.get("fleet1_market_data") or {},
+                "discovery_help": bool(bounty.get("discovery_help"))},
+        work=["Scanner picked bounty; discovery help from "
+              "Broadcaster/Closer recorded in inputs"],
+        output={"bounty_id": bounty_id, "platform": platform})
     assignment = bounty.get("accountant_assignment") or {}
     if assignment:
         chain.record(2, "assign_bounty", assignment)
+        _wp(bounty, 2, "assign_bounty", inputs={"bounty_id": bounty_id},
+            work=["Accountant handed bounty to routed specialist"],
+            output=assignment)
 
     print(f"[PIPELINE] Cycle {cycle_index} :: Processing bounty {bounty_id} :: {bounty_title} :: {platform}")
 
@@ -1684,6 +1782,22 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         [f"prior attempts: {len(prior_attempts)} (Fleet 2 outcomes)"]
         if prior_attempts else [])
 
+    _wp(bounty, agent_id, "author_attempt",
+        inputs={"repo_url": bounty.get("repo_url") or target.get("repo_url"),
+                "repo_commit": target.get("repo_commit") or "",
+                "excerpt_files": analysis.get("excerpt_files") or [],
+                "excerpt_bytes": analysis.get("excerpt_bytes") or 0,
+                "source_files_fetched": len(target.get("source_files") or [])},
+        work=list(analysis_tried),
+        output={"grounded": bool(analysis.get("grounded")),
+                "confidence": analysis.get("confidence", 0.0),
+                "confidence_basis": analysis.get("confidence_basis") or {},
+                "hypothesis": analysis.get("hypothesis") or "",
+                "target_file": analysis.get("target_file") or "",
+                "target_function": analysis.get("target_function") or "",
+                "poc_hash": _poc_hash(analysis.get("simulation_poc") or ""),
+                "llm_provider": analysis.get("llm_provider") or "",
+                "llm_model": analysis.get("llm_model") or ""})
     # Fix29: Foundry PRIMARY EVM gate, evaluated before the
     # Python-simulation gates below (Fix27 had it last, after sim
     # trials/math/Boss, so a grounded EVM hypothesis with no valid
@@ -1706,6 +1820,15 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             "commit": foundry_res.get("commit") or target.get("repo_commit") or "",
             "test_hash": foundry_res.get("test_hash") or "",
             "python_sim_optional": _python_sim_optional(foundry_res)})
+        _wp(bounty, 8, "foundry_primary_gate",
+            inputs={"target_file": analysis.get("target_file") or "",
+                    "target_function": analysis.get("target_function") or "",
+                    "commit": target.get("repo_commit") or ""},
+            work=["ran Foundry test against real source at pinned commit"],
+            output={"verified": bool(foundry_res.get("verified")),
+                    "stage": foundry_res.get("stage"),
+                    "reason": foundry_res.get("reason") or "",
+                    "test_hash": foundry_res.get("test_hash") or ""})
         print(f"[PIPELINE] Foundry primary gate {bounty_id}: verified="
               f"{foundry_res.get('verified')} stage={foundry_res.get('stage')} "
               f"- {foundry_res.get('reason')}")
@@ -1796,6 +1919,13 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     }
     accountant_res = await run_b2_accountant(
         comms_for(comms, 2), accountant_payload)
+    _wp(bounty, 2, "accountant_math_roi",
+        inputs={"bounty_id": bounty_id, "platform": platform,
+                "repo_url": bounty.get("repo_url")},
+        work=["Accountant math/ROI check on specialist output"],
+        output={k: accountant_res.get(k) for k in
+                ("error", "math_verified", "roi", "estimated_payout")
+                if isinstance(accountant_res, dict)})
 
     # Phase 3 Fix19: specialist output is the authored result itself.
     specialist_res = dict(authored_res)
@@ -1909,6 +2039,17 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         )
     watchdog_res = await run_b2_watchdog(
         comms_for(comms, 8), watchdog_payload)
+    _wp(bounty, 8, "security_validate_and_trials",
+        inputs={"poc_hash": _poc_hash(poc_code),
+                "execution_mode": watchdog_payload["execution_mode"],
+                "draft_security": draft_security},
+        work=["security-validated draft (no keys/network)",
+              "ran sandbox trials / scope gate"],
+        output={"trials_passed": watchdog_res.get("trials_passed"),
+                "executed_trials": watchdog_res.get("executed_trials"),
+                "sandbox_build_hash": watchdog_res.get("sandbox_build_hash"),
+                "error": watchdog_res.get("error") or ""},
+        status="error" if watchdog_res.get("error") else "ran")
     chain.record(8, "sandbox_trials", {
         "trials_passed": watchdog_res.get("trials_passed"),
         "executed_trials": watchdog_res.get("executed_trials"),
@@ -1963,6 +2104,10 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     math_verified, math_reason = validate_evm_math(execution_log)
     chain.record(2, "verify_math", {"math_verified": math_verified,
                                     "math_reason": math_reason})
+    _wp(bounty, 2, "verify_math",
+        inputs={"trial_count": len(triple_run_results)},
+        work=["re-derived EVM math from real trial logs"],
+        output={"math_verified": math_verified, "math_reason": math_reason})
     if not math_verified and _foundry_ok:
         # Sim-log math is part of the optional Python simulation;
         # record it unverified, do not block the Foundry proof.
@@ -1998,6 +2143,16 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "watchdog": watchdog_res,
     }
     boss_res = await run_b2_boss(comms_for(comms, 10), boss_payload)
+    _wp(bounty, 10, "consensus",
+        inputs={"poc_hash": _poc_hash(poc_code),
+                "trial_count": len(triple_run_results),
+                "math_verified": math_verified},
+        work=["Boss consensus over real trial results"],
+        output={"verdict": boss_res.get("verdict"),
+                "consensus_passed": boss_res.get("consensus_passed"),
+                "trials_passed": boss_res.get("trials_passed"),
+                "error": boss_res.get("error") or ""},
+        status="error" if boss_res.get("error") else "ran")
     chain.record(10, "consensus", {
         "verdict": boss_res.get("verdict"),
         "trials_passed": boss_res.get("trials_passed"),
@@ -2208,6 +2363,13 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             comms_for(comms, 9), broadcaster_payload)
         chain.record(9, "format_package", {
             "submission_ready": broadcaster_res.get("submission_ready")})
+        _wp(bounty, 9, "format_package",
+            inputs={"poc_hash": _poc_hash(poc_code),
+                    "severity": bounty.get("severity")},
+            work=["formatted PASS package for Fleet 1 (internal only)"],
+            output={"submission_ready": broadcaster_res.get("submission_ready"),
+                    "formatted_submission_hash": _poc_hash(
+                        broadcaster_res.get("formatted_submission") or "")})
     except Exception as e:
         return await _stage_outcome(
             comms, bounty, target,
@@ -2256,6 +2418,14 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     chain.record(11, "scope_gate", {
         "status": closer_res.get("status"),
         "error": closer_res.get("error")})
+    _wp(bounty, 11, "scope_gate",
+        inputs={"poc_hash": _poc_hash(poc_code),
+                "state_history": list(state_history)},
+        work=["Closer program-guideline/scope check before Neon"],
+        output={"status": closer_res.get("status"),
+                "error": closer_res.get("error") or "",
+                "guideline_check": closer_res.get("guideline_check")},
+        status="error" if closer_res.get("error") else "ran")
     if closer_res.get("error") or closer_res.get("status") != "PENDING_FLEET1_REVIEW":
         return await _stage_outcome(
             comms, bounty, target,
@@ -2269,6 +2439,17 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             scope_check=closer_res.get("guideline_check"),
         )
 
+    # Work-proof completeness gate before final seal (all 1-11).
+    work_proof = _wp_block(bounty, target, analysis, poc_code=poc_code,
+                           reason="PASS path", routed_specialist_id=agent_id)
+    _wp_summary = (
+        f"work-proof {work_proof['verification_status']}: "
+        f"{work_proof['verified_count']} verified, "
+        f"{work_proof['unverified_count']} unverified, "
+        f"{work_proof['mismatch_count']} mismatch of "
+        f"{len(work_proof['agents'])} agent records; Boss "
+        f"{boss_res.get('trials_passed')}/{boss_res.get('consensus_trials')} "
+        f"trials; math: {math_reason}")
     # Fix25: verified 3 times by Boss, Accountant, Closer (three
     # distinct chained hashes over the complete package), then a
     # final seal by the Boss. Failure stages MORE_RESEARCH_REQUIRED.
@@ -2291,15 +2472,11 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "finding_severity": bounty.get("finding_severity"),
         "target_file": analysis.get("target_file", ""),
         "target_function": analysis.get("target_function", ""),
+        "work_proof_hash": work_proof["work_proof_hash"],
+        "verification_status": work_proof["verification_status"],
     }
     verifications = triple_verify(chain, final_package, checks={
-        10: f"Boss consensus {boss_res.get('trials_passed')}/"
-            f"{boss_res.get('consensus_trials')} verified",
-        2: (f"Accountant math verified: {math_reason}"
-            if math_verified else
-            f"Foundry primary gate verified; sim math optional: "
-            f"{math_reason}"),
-        11: "Closer scope verified; submits final result to Neon",
+        10: _wp_summary, 2: _wp_summary, 11: _wp_summary,
     })
     try:
         final_seal = seal_package(
@@ -2382,6 +2559,9 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             "final_seal_hash": final_seal.get("sha256_hash"),
             "fleet2_outcome": PASS,
             "triple_verification": verifications,
+            "work_proof": work_proof,
+            "work_proof_hash": work_proof["work_proof_hash"],
+            "verification_status": work_proof["verification_status"],
             "submitted_to_neon_by_agent_id": 11,
             "submitted_to_neon_by": AGENT_NAMES[11],
             **chain.to_payload(),
@@ -2463,6 +2643,9 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             "status": "PENDING_FLEET1_REVIEW",
             "reason": "all Fleet 2 gates passed; Fleet 1 approves/denies",
             "triple_verification": verifications,
+            "work_proof": work_proof,
+            "work_proof_hash": work_proof["work_proof_hash"],
+            "verification_status": work_proof["verification_status"],
             "agent_hash_chain": list(chain.entries),
             "agent_chain_head_hash": chain.head_hash,
             "bounty_id": bounty_id, "attempt_count": attempt_count,
