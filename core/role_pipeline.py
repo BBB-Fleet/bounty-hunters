@@ -3,8 +3,10 @@
 - The Accountant does NOT get the Scanner dataset and does not
   hand out / assign bounties.
 - Specialists (agents 3-8) get the WHOLE Scanner dataset.
-  Specialists verify it, pick from it, and work it to find bugs
-  (3-7 author attempts; 8 Watchdog receives it for security).
+  Specialists verify it, pick from it, work it to find bugs, and
+  RUN the vulnerability/PoC they picked (simulation trials +
+  Foundry verify, credited to the picking specialist 3-7;
+  8 Watchdog receives the dataset for security only).
 - Watchdog (8) is security: no data leak when running the PoC,
   no public-info leak from the specialist.
 - Broadcaster (9) helps verify sources / find more sources.
@@ -41,6 +43,10 @@ ROLE_DESIGN = {
     "dataset_recipients": list(DATASET_RECIPIENT_IDS),
     "accountant_gets_dataset": False,
     "specialists_verify_pick_work_dataset": True,
+    "specialists_run_picked_vulnerability_and_poc": True,
+    "poc_execution_credit": "picking_specialist",
+    "foundry_execution_credit": "picking_specialist",
+    "watchdog_executes_trials": False,
     "watchdog": "security: no data leak running PoC, no public-info "
                 "leak from specialist",
     "broadcaster": "verify sources / find more sources",
@@ -521,3 +527,141 @@ def closer_watchdog_completion(*, bounty=None, target=None,
                 "incomplete pieces named; staged to Neon for "
                 "Fleet 1 as non-PASS, never to a platform")},
     }
+
+
+async def specialist_verify_foundry(agent_id, analysis, target, bounty,
+                                    verify_fn):
+    """Picking specialist runs Foundry verify on its own pick,
+    after the Watchdog leak/security gate. Execution credit and
+    the trial record belong to the specialist, never the runner
+    or Watchdog (Blade Dec 26)."""
+    result = await verify_fn(analysis, target, bounty)
+    result = dict(result or {})
+    result["executor_agent_id"] = agent_id
+    result["executor_agent_name"] = AGENT_NAMES.get(agent_id, "")
+    result["execution_credit"] = "picking_specialist"
+    result["watchdog_role"] = "leak/security gate only"
+    return result
+
+
+async def specialist_execute_poc(agent_id, payload, gate=None):
+    """Picking specialist (3-7) executes its own PoC simulation
+    trials in the sandbox, AFTER the Watchdog security gate
+    (scope + draft + leak) passes. Watchdog executes nothing.
+    Result keeps the downstream trial/sandbox keys; every trial
+    record is stamped with the specialist executor id."""
+    payload = payload if isinstance(payload, dict) else {}
+    gate = gate if isinstance(gate, dict) else {}
+    poc = payload.get("poc")
+    if poc is None:
+        poc = payload.get("poc_code") or ""
+    base = {
+        "agent_id": agent_id,
+        "agent_name": AGENT_NAMES.get(agent_id, ""),
+        "executor_agent_id": agent_id,
+        "executor_agent_name": AGENT_NAMES.get(agent_id, ""),
+        "execution_credit": "picking_specialist",
+        "action": "specialist_execute_poc_trials",
+        "watchdog_gate": {
+            "agent_id": WATCHDOG_ID,
+            "gate_passed": bool(gate.get("gate_passed")),
+            "scope_verified": gate.get("scope_verified"),
+            "scope_basis": gate.get("scope_basis"),
+            "leak_clean": (gate.get("leak_check") or {}).get("clean"),
+            "trials_executed_by_watchdog": 0,
+        },
+        "scope_verified": gate.get("scope_verified"),
+        "scope_basis": gate.get("scope_basis"),
+        "scope_note": gate.get("scope_note") or "",
+        "scope_evidence": gate.get("scope_evidence") or {},
+        "asset_security": gate.get("asset_security") or {},
+        "triple_run_results": [], "trials_passed": 0,
+        "executed_trials": 0,
+        "sandbox_build_hash": None,
+        "sandbox_destruction_hash": None,
+        "sandbox_id": "", "sandbox_created": False,
+        "sandbox_destroyed": False,
+        "network": "none", "network_allowed_hosts": [],
+        "error": None,
+    }
+    if agent_id not in AUTHOR_SPECIALIST_IDS:
+        base["error"] = (f"PoC execution refused: executor "
+                         f"{agent_id!r} is not a picking specialist "
+                         f"(3-7); Watchdog/runner do not execute")
+        return base
+    if not gate.get("gate_passed"):
+        base["error"] = (gate.get("error")
+                         or "Watchdog security gate did not pass; "
+                            "specialist did not execute")
+        return base
+    from agents.b2_8_watchdog import (
+        destroy_isolated_sandbox, initialize_isolated_sandbox,
+        verify_poc_execution)
+    bounty = payload.get("bounty") if isinstance(
+        payload.get("bounty"), dict) else {}
+    repo_url = (bounty.get("repo_url")
+                or (payload.get("telemetry") or {}).get("repo_url")
+                or (gate.get("scope_evidence") or {}).get("repo_url")
+                or "")
+    foundry_primary = (
+        payload.get("execution_mode") == "foundry_primary"
+        or payload.get("python_sim_optional") is True)
+    base["execution_mode"] = ("foundry_primary" if foundry_primary
+                              else "python_simulation")
+    base["python_sim_optional"] = bool(foundry_primary)
+    base["poc_sha256"] = _sha(poc) if isinstance(poc, str) and poc else None
+    sandbox_path = ""
+    destroyed = False
+    try:
+        sandbox_path, build_hash = initialize_isolated_sandbox(repo_url)
+        base["sandbox_created"] = True
+        base["sandbox_build_hash"] = build_hash
+        base["sandbox_build_record_hash"] = build_hash
+        base["sandbox_id"] = sandbox_path.rstrip("/").rsplit("/", 1)[-1]
+        base["sandbox_path_used"] = sandbox_path
+        if foundry_primary:
+            # Proof already ran as the specialist's Foundry test;
+            # specialist runs sandbox lifecycle, zero Python trials
+            # fabricated.
+            base["note"] = ("Python simulation optional: Foundry is "
+                            "the primary EVM gate and was run by the "
+                            "picking specialist; no Python trials "
+                            "executed")
+            base["execution_results"] = {
+                "exit_code": 0, "stdout": "", "stderr": "",
+                "execution_time_ms": 0, "passed": False,
+                "agreed": False, "triple_run_results": [],
+                "trials_passed": 0, "executed_trials": 0,
+                "execution_mode": "foundry_primary",
+                "python_sim_optional": True,
+                "executor_agent_id": agent_id,
+            }
+        else:
+            exec_results = verify_poc_execution(sandbox_path, poc)
+            trials = []
+            for t in exec_results.get("triple_run_results") or []:
+                t = dict(t)
+                t["executor_agent_id"] = agent_id
+                t["executor_agent_name"] = AGENT_NAMES.get(agent_id, "")
+                trials.append(t)
+            exec_results["triple_run_results"] = trials
+            exec_results["executor_agent_id"] = agent_id
+            base["execution_results"] = exec_results
+            base["triple_run_results"] = trials
+            base["trials_passed"] = exec_results.get("trials_passed", 0)
+            base["executed_trials"] = exec_results.get(
+                "executed_trials", 0)
+            if exec_results.get("error"):
+                base["error"] = exec_results["error"]
+    except Exception as exc:  # structured failure, never no-record
+        base["error"] = f"Specialist sandbox failure: {exc}"
+    finally:
+        if base["sandbox_created"]:
+            destroyed, destroy_hash = destroy_isolated_sandbox(
+                sandbox_path)
+            base["sandbox_destroyed"] = destroyed
+            base["sandbox_destruction_hash"] = destroy_hash or None
+            base["sandbox_destruction_record_hash"] = destroy_hash or None
+            if not destroyed and not base["error"]:
+                base["error"] = "Sandbox destruction failure"
+    return base

@@ -1218,6 +1218,142 @@ def security_validate_draft(poc_code: str) -> dict:
     }
 
 
+
+def _scope_verdict(payload: dict) -> dict:
+    """Watchdog scope decision only (fail-closed). No execution:
+    Blade Dec 26 -- the picking specialist runs its own PoC after
+    this gate; Watchdog is leak/scope/draft security + trio seal."""
+    payload = payload if isinstance(payload, dict) else {}
+    bounty = payload.get("bounty") if isinstance(
+        payload.get("bounty"), dict) else {}
+    telemetry = payload.get("telemetry") if isinstance(
+        payload.get("telemetry"), dict) else {}
+    repo_url = bounty.get("repo_url") or telemetry.get("repo_url") or ""
+    if not isinstance(repo_url, str):
+        repo_url = ""
+    poc = payload.get("poc")
+    if poc is None:
+        poc = payload.get("poc_code")
+    if poc is None:
+        poc = ""
+    in_scope, target_ids, scope_error = _collect_scope(payload)
+    repo_scope = _collect_repo_scope(payload)
+    if not repo_url:
+        repo_url = repo_scope["repo_url"]
+    address_verified = bool(
+        not scope_error and in_scope and target_ids
+        and validate_target_scope(
+            bounty, repo_url, in_scope, target_ids[0],
+            target_ids[1] if len(target_ids) > 1 else "")
+        and all(_normalize_id(t) in {_normalize_id(a) for a in in_scope}
+                for t in target_ids))
+    scope_verified = False
+    scope_basis = None
+    if scope_error and not repo_scope["verified"]:
+        error, scope_note = scope_error, scope_error
+    elif address_verified:
+        error = ""
+        scope_verified = True
+        scope_basis = "address"
+        scope_note = (f"Target {target_ids} verified on the published "
+                      f"in-scope list ({len(in_scope)} entr"
+                      f"{'y' if len(in_scope) == 1 else 'ies'}; EVM "
+                      "case-insensitive, Solana case-sensitive).")
+    elif repo_scope["verified"]:
+        error = ""
+        scope_verified = True
+        scope_basis = "repo"
+        scope_note = (f"Repo scope verified: {repo_scope['target_file']} "
+                      f"is an in-scope path of {repo_scope['repo_url']} "
+                      f"at pinned commit "
+                      f"{repo_scope['repo_commit'][:12]}... "
+                      f"({len(repo_scope['in_scope_paths'])} in-scope "
+                      "path(s); no contract address required).")
+    elif not in_scope:
+        error = ("Scope violation: no published in-scope address/program "
+                 "list in structured intake fields and no repo scope "
+                 "(github repo + pinned 40-hex commit + in-scope "
+                 "target path); refusing to execute "
+                 "(a repo URL alone is not scope evidence)")
+        scope_note = error
+    elif not target_ids:
+        error = ("Scope violation: in-scope list present but no target "
+                 "contract_address/program_id to check against it, "
+                 "and no repo scope (pinned commit + in-scope target "
+                 "path); refusing to execute")
+        scope_note = error
+    else:
+        error = (f"Scope violation: target {target_ids} is not on the "
+                 "program's published in-scope list and no repo scope "
+                 "(pinned commit + in-scope target path) verifies it; "
+                 "refusing to execute")
+        scope_note = error
+    if not error:
+        if not isinstance(poc, str) or not poc.strip():
+            error = "Empty PoC: nothing to execute"
+        elif len(poc.encode("utf-8")) > MAX_POC_BYTES:
+            error = f"PoC exceeds {MAX_POC_BYTES} bytes; not executed"
+    return {
+        "repo_url": repo_url, "poc": poc, "error": error or "",
+        "scope_verified": scope_verified, "scope_basis": scope_basis,
+        "scope_note": scope_note,
+        "scope_evidence": {"in_scope_count": len(in_scope),
+                           "target_ids": target_ids,
+                           "basis": scope_basis,
+                           "repo_url": repo_scope["repo_url"],
+                           "repo_commit": repo_scope["repo_commit"],
+                           "target_file": repo_scope["target_file"],
+                           "in_scope_path_count": len(
+                               repo_scope["in_scope_paths"])},
+    }
+
+
+def security_gate(payload: dict) -> dict:
+    """Watchdog (8) security gate BEFORE specialist execution:
+    scope + draft security + leak check. Executes nothing, runs
+    no trials -- execution credit belongs to the picking
+    specialist (Blade Dec 26)."""
+    payload = payload if isinstance(payload, dict) else {}
+    verdict = _scope_verdict(payload)
+    poc = verdict["poc"] if isinstance(verdict["poc"], str) else ""
+    draft = security_validate_draft(poc)
+    leak = leak_validate_package({
+        "poc_code": poc,
+        "draft": payload.get("draft") or "",
+        "specialist_output": str(payload.get("specialist_output") or ""),
+        "hypothesis": payload.get("hypothesis") or ""})
+    errors = []
+    if verdict["error"]:
+        errors.append(verdict["error"])
+    if not draft["security_validated"]:
+        errors.append(draft["reason"])
+    if not leak["clean"]:
+        errors.append("Watchdog leak security blocked specialist "
+                      "output: " + ", ".join(
+                          f"{f['field']}:{f['pattern']}"
+                          for f in leak["findings"]))
+    return {
+        "agent_id": AGENT_ID, "agent_name": AGENT_NAME,
+        "action": "watchdog_security_gate",
+        "gate_passed": not errors,
+        "error": "; ".join(errors) or None,
+        "scope_verified": verdict["scope_verified"],
+        "scope_basis": verdict["scope_basis"],
+        "scope_note": verdict["scope_note"],
+        "scope_evidence": verdict["scope_evidence"],
+        "draft_security": draft,
+        "leak_check": leak,
+        "trials_executed_by_watchdog": 0,
+        "execution_credit": "picking_specialist",
+        "asset_security": {
+            "wallet_keys_in_sandbox": False,
+            "network": "none",
+            "secrets_in_env": False,
+            "scope_fail_closed": True,
+            "draft_security": draft,
+        },
+    }
+
 # ------------------------------------------------------------------ run
 
 async def run(comms=None, context: dict = None) -> dict:

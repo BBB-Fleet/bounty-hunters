@@ -65,8 +65,9 @@ from agents.b2_5_gas_requester import run as run_b2_gas         # Agent 5:  Gas 
 from agents.b2_6_solana_ghost import run as run_b2_solana       # Agent 6:  Solana Ghost
 from agents.b2_7_minter import run as run_b2_minter             # Agent 7:  Minter Specialist
 from agents.b2_8_watchdog import (
-    run as run_b2_watchdog, security_validate_draft,
-    leak_validate_package)  # Agent 8: Watchdog security
+    security_gate as watchdog_security_gate,
+    security_validate_draft,
+    leak_validate_package)  # Agent 8: Watchdog security gate only
 from agents.b2_9_broadcaster import (
     run as run_b2_broadcaster, status_summary,
     verify_sources as broadcaster_verify_sources)  # Agent 9
@@ -99,7 +100,8 @@ from core.agent_chain import (
 from core.work_proof import make_work_proof, finalize_work_proofs
 from core.role_pipeline import (
     ROLE_DESIGN, handoff_dataset_to_specialists,
-    specialist_verify_and_pick, trio_check_math_work_seal)
+    specialist_execute_poc, specialist_verify_and_pick,
+    specialist_verify_foundry, trio_check_math_work_seal)
 from core.fleet2_outcome import (
     PASS, POSSIBLE, UNSURE, MORE_RESEARCH_REQUIRED,
     classify_fleet2_outcome, pass_outcome, OUTCOME_FIELD_KEYS)
@@ -1720,6 +1722,53 @@ async def run_practice_cycle(comms: BountyComms) -> None:
                      "target_file": _analysis.get("target_file") or "",
                      "target_function":
                          _analysis.get("target_function") or ""})
+        # Blade Dec 26: practice specialist also RUNS the PoC it
+        # picked, after Watchdog leak/security gate. Non-blocking:
+        # gate refusal / no PoC is recorded honestly.
+        _practice_poc = (_analysis.get("simulation_poc")
+                         or specialist_res.get("poc_code") or "")
+        if str(_practice_poc).strip():
+            _practice_payload = {
+                "bounty": bounty, "target": target,
+                "poc": _practice_poc,
+                "draft": specialist_res.get("draft") or "",
+                "hypothesis": _analysis.get("hypothesis") or "",
+                "telemetry": {"repo_url": target.get("repo_url")
+                              or bounty.get("repo_url")}}
+            _practice_gate = watchdog_security_gate(_practice_payload)
+            _wp(bounty, 8, "practice_watchdog_security_gate",
+                sources={"poc_artifact": "practice specialist draft"},
+                verification_method={
+                    "gate": "scope + draft + leak; Watchdog "
+                            "executes no trials"},
+                records=_practice_gate,
+                checks=[{"check": "Watchdog gate passed",
+                         "result": str(_practice_gate["gate_passed"]),
+                         "error": _practice_gate.get("error") or ""}],
+                outcome={"gate_passed": _practice_gate["gate_passed"],
+                         "trials_executed_by_watchdog": 0})
+            _practice_exec = await specialist_execute_poc(
+                agent_id, _practice_payload, _practice_gate)
+            _wp(bounty, agent_id, "practice_execute_poc_trials",
+                sources={"poc_artifact": "practice specialist draft",
+                         "watchdog_gate_passed":
+                             _practice_gate["gate_passed"]},
+                verification_method={
+                    "trials": "picking specialist sandbox execution "
+                              "after Watchdog gate"},
+                records=_practice_exec,
+                checks=[{"check": "specialist practice trials",
+                         "result": (
+                             f"{_practice_exec.get('trials_passed')}/"
+                             f"{_practice_exec.get('executed_trials')}"),
+                         "executor_agent_id": agent_id,
+                         "error": _practice_exec.get("error") or ""}],
+                outcome={"executor_agent_id": agent_id,
+                         "trials_passed":
+                             _practice_exec.get("trials_passed"),
+                         "executed_trials":
+                             _practice_exec.get("executed_trials"),
+                         "error": _practice_exec.get("error") or ""})
         _wp(bounty, 10, "practice_boss_evaluation",
             sources={"specialist_findings":
                      f"{len(str(findings).encode('utf-8'))} bytes "
@@ -2261,25 +2310,35 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     foundry_res = None
     if _needs_foundry:
         try:
-            foundry_res = await verify_with_foundry(analysis, target, bounty)
+            # Blade Dec 26: picking specialist runs its own
+            # Foundry verify after Watchdog leak gate above.
+            foundry_res = await specialist_verify_foundry(
+                agent_id, analysis, target, bounty,
+                verify_with_foundry)
         except Exception as e:  # never crash the run; record honestly
             foundry_res = {"attempted": True, "verified": False,
+                           "executor_agent_id": agent_id,
+                           "execution_credit": "picking_specialist",
                            "stage": "error", "reason": f"Foundry step error: {e}"}
         analysis["foundry"] = foundry_res
-        chain.record(8, "foundry_primary_gate", {
+        chain.record(agent_id, "foundry_primary_gate", {
+            "executor_agent_id": agent_id,
             "verified": bool(foundry_res.get("verified")),
             "stage": foundry_res.get("stage"),
             "commit": foundry_res.get("commit") or target.get("repo_commit") or "",
             "test_hash": foundry_res.get("test_hash") or "",
             "python_sim_optional": _python_sim_optional(foundry_res)})
-        _wp(bounty, 8, "foundry_primary_gate",
+        _wp(bounty, agent_id, "foundry_primary_gate",
             sources={"repo": target.get("repo_url") or "",
                      "repo_commit": target.get("repo_commit") or ""},
             verification_method={
-                "foundry": "real Solidity test executed against "
-                           "fetched source at pinned commit; "
-                           "identical reruns required"},
+                "foundry": "picking specialist executed real "
+                           "Solidity test against fetched source "
+                           "at pinned commit after Watchdog leak "
+                           "gate; identical reruns required"},
             records={
+                "executor_agent_id": agent_id,
+                "execution_credit": "picking_specialist",
                 "target_file": analysis.get("target_file") or "",
                 "target_function":
                     analysis.get("target_function") or "",
@@ -2528,49 +2587,86 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             trial_results=[],
             trial_results_reason="no trials ran: Watchdog refused draft",
         )
-    watchdog_res = await run_b2_watchdog(
-        comms_for(comms, 8), watchdog_payload)
-    _wp(bounty, 8, "security_validate_and_trials",
+    # Blade Dec 26: Watchdog security gate first (scope + draft
+    # + leak, executes nothing), then the PICKING SPECIALIST
+    # executes its own PoC simulation trials. Trial records and
+    # execution credit are under the specialist id.
+    gate = watchdog_security_gate(watchdog_payload)
+    chain.record(8, "watchdog_security_gate", {
+        "gate_passed": gate["gate_passed"],
+        "scope_basis": gate.get("scope_basis"),
+        "leak_clean": (gate.get("leak_check") or {}).get("clean"),
+        "trials_executed_by_watchdog": 0,
+        "error": gate.get("error")})
+    _wp(bounty, 8, "watchdog_security_gate",
         sources={"poc_artifact": "specialist draft for this attempt",
                  "repo": target.get("repo_url") or "",
                  "repo_commit": target.get("repo_commit") or ""},
         verification_method={
-            "draft_security": "no key material, no network in sim",
-            "trials": "sandbox execution, identical reruns; "
-                      "scope gate on repo/address"},
+            "gate": "scope fail-closed + draft security + leak "
+                    "check; Watchdog executes no trials"},
+        records=gate,
+        checks=[{
+            "check": "Watchdog security gate passed",
+            "result": str(gate["gate_passed"]),
+            "scope_basis": gate.get("scope_basis"),
+            "error": gate.get("error") or "",
+        }],
+        outcome={"gate_passed": gate["gate_passed"],
+                 "trials_executed_by_watchdog": 0,
+                 "execution_credit": "picking_specialist"})
+    execution_res = await specialist_execute_poc(
+        agent_id, watchdog_payload, gate)
+    _wp(bounty, agent_id, "execute_poc_trials",
+        sources={"poc_artifact": "specialist draft for this attempt",
+                 "repo": target.get("repo_url") or "",
+                 "repo_commit": target.get("repo_commit") or "",
+                 "watchdog_gate_passed": gate["gate_passed"]},
+        verification_method={
+            "trials": "picking specialist sandbox execution after "
+                      "Watchdog gate, identical reruns; scope "
+                      "gate on repo/address"},
         records={
+            "executor_agent_id": agent_id,
+            "execution_credit": "picking_specialist",
             "poc_hash": _poc_hash(poc_code),
             "poc_bytes": len(str(poc_code).encode("utf-8")),
             "execution_mode": watchdog_payload["execution_mode"],
-            "draft_security": draft_security,
-            "trials": watchdog_res.get("triple_run_results") or [],
-            "scope_basis": watchdog_res.get("scope_basis"),
+            "trials": execution_res.get("triple_run_results") or [],
+            "scope_basis": execution_res.get("scope_basis"),
             "sandbox_build_hash":
-                watchdog_res.get("sandbox_build_hash"),
+                execution_res.get("sandbox_build_hash"),
             "sandbox_destruction_hash":
-                watchdog_res.get("sandbox_destruction_hash"),
+                execution_res.get("sandbox_destruction_hash"),
         },
         checks=[{
-            "check": "draft security validated",
-            "result": str(draft_security.get("security_validated")),
-            "reason": draft_security.get("reason") or "",
-        }, {
-            "check": "sandbox trials passed",
-            "result": (f"{watchdog_res.get('trials_passed')}/"
-                       f"{watchdog_res.get('executed_trials')}"),
-            "error": watchdog_res.get("error") or "",
+            "check": "specialist sandbox trials passed",
+            "result": (f"{execution_res.get('trials_passed')}/"
+                       f"{execution_res.get('executed_trials')}"),
+            "executor_agent_id": agent_id,
+            "error": execution_res.get("error") or "",
         }],
-        outcome={"trials_passed": watchdog_res.get("trials_passed"),
+        outcome={"executor_agent_id": agent_id,
+                 "trials_passed": execution_res.get("trials_passed"),
                  "executed_trials":
-                     watchdog_res.get("executed_trials"),
+                     execution_res.get("executed_trials"),
                  "sandbox_build_hash":
-                     watchdog_res.get("sandbox_build_hash"),
-                 "error": watchdog_res.get("error") or ""})
-    chain.record(8, "sandbox_trials", {
-        "trials_passed": watchdog_res.get("trials_passed"),
-        "executed_trials": watchdog_res.get("executed_trials"),
-        "sandbox_build_hash": watchdog_res.get("sandbox_build_hash"),
-        "error": watchdog_res.get("error")})
+                     execution_res.get("sandbox_build_hash"),
+                 "error": execution_res.get("error") or ""})
+    chain.record(agent_id, "poc_trials", {
+        "executor_agent_id": agent_id,
+        "trials_passed": execution_res.get("trials_passed"),
+        "executed_trials": execution_res.get("executed_trials"),
+        "sandbox_build_hash": execution_res.get("sandbox_build_hash"),
+        "error": execution_res.get("error")})
+    # Downstream keys keep working; credit stays specialist.
+    watchdog_res = {**gate, **execution_res,
+                    "watchdog_gate": gate,
+                    "specialist_execution": execution_res}
+    specialist_res["poc_execution"] = execution_res
+    specialist_res["executor_agent_id"] = agent_id
+    bounty["_specialist_execution"] = execution_res
+    bounty["_watchdog_gate"] = gate
     # Capture trials + sandbox hashes before any non-PASS staging.
     triple_run_results = watchdog_res.get("triple_run_results") or []
     sandbox_build_hash = watchdog_res.get("sandbox_build_hash")
@@ -2578,34 +2674,42 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     if watchdog_res.get("error") and _foundry_ok \
             and watchdog_payload["execution_mode"] != "foundry_primary":
         # Python sim failed/refused but Foundry already verified:
-        # sim is optional. Re-run Watchdog in foundry_primary mode
-        # so scope (repo/address) + sandbox lifecycle still gate;
-        # a scope failure there still blocks below.
-        _fallback = await run_b2_watchdog(
-            comms_for(comms, 8),
-            {**watchdog_payload,
-             "poc": foundry_res["test_code"],
-             "execution_mode": "foundry_primary",
-             "python_sim_optional": True})
+        # sim is optional. Specialist re-executes in
+        # foundry_primary mode after Watchdog gate so scope
+        # (repo/address) + sandbox lifecycle still gate; a scope
+        # failure there still blocks below.
+        _fb_payload = {**watchdog_payload,
+                       "poc": foundry_res["test_code"],
+                       "execution_mode": "foundry_primary",
+                       "python_sim_optional": True}
+        _fb_gate = watchdog_security_gate(_fb_payload)
+        _fallback_exec = await specialist_execute_poc(
+            agent_id, _fb_payload, _fb_gate)
+        _fallback = {**_fb_gate, **_fallback_exec,
+                     "watchdog_gate": _fb_gate,
+                     "specialist_execution": _fallback_exec}
         if not _fallback.get("error"):
             _fallback["python_sim_error"] = watchdog_res.get("error")
             watchdog_res = _fallback
             sandbox_build_hash = watchdog_res.get("sandbox_build_hash")
             sandbox_destruction_hash = watchdog_res.get(
                 "sandbox_destruction_hash")
-            chain.record(8, "foundry_primary_watchdog", {
+            chain.record(agent_id, "foundry_primary_specialist", {
+                "executor_agent_id": agent_id,
                 "scope_basis": watchdog_res.get("scope_basis"),
                 "python_sim_error": _fallback["python_sim_error"]})
     if watchdog_res.get("error"):
         return await _stage_outcome(
             comms, bounty, target,
-            f"Watchdog failed: {watchdog_res.get('error')}",
+            f"Specialist PoC execution failed after Watchdog "
+            f"gate: {watchdog_res.get('error')}",
             poc_code=poc_code, cycle_index=cycle_index,
             attempt_count=attempt_count,
             analysis=analysis, source_analysis=analysis,
             trial_results=triple_run_results,
-            trial_results_reason=("no trials ran: Watchdog failed "
-                                  "before completing trials"
+            trial_results_reason=("no trials ran: specialist "
+                                  "execution failed before "
+                                  "completing trials"
                                   if not triple_run_results else None),
             sandbox_build_hash=sandbox_build_hash,
             sandbox_destruction_hash=sandbox_destruction_hash,
@@ -2613,7 +2717,7 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     execution_log = "\n".join(
         str(t.get("stdout") or "") for t in triple_run_results if isinstance(t, dict)
     )
-    state_history.append("SANDBOX_VALIDATED")  # Watchdog trials ran
+    state_history.append("SANDBOX_VALIDATED")  # specialist trials ran
 
     # Phase 4b: EVM math on the REAL trial logs (fix #6). The Boss also
     # gates on this; a log with no verifiable amounts fails closed.
@@ -2622,7 +2726,7 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
                                     "math_reason": math_reason})
     _wp(bounty, 2, "verify_math",
         sources={"trial_logs":
-                 f"{len(triple_run_results)} Watchdog trial log(s)"},
+                 f"{len(triple_run_results)} specialist trial log(s)"},
         verification_method={
             "math": "amounts re-derived from real trial stdout; "
                     "log with no verifiable amounts fails closed"},
@@ -2673,12 +2777,13 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "require_foundry": _needs_foundry,
         "accountant": accountant_res,
         "specialist": specialist_res,
-        "watchdog": watchdog_res,
+        "watchdog": watchdog_res.get("watchdog_gate") or {},
+        "specialist_execution": execution_res,
     }
     boss_res = await run_b2_boss(comms_for(comms, 10), boss_payload)
     _wp(bounty, 10, "consensus",
         sources={"trial_results":
-                 f"{len(triple_run_results)} Watchdog trial(s)",
+                 f"{len(triple_run_results)} specialist trial(s)",
                  "accountant_math": math_reason,
                  "foundry": (foundry_res or {}).get("stage")},
         verification_method={
@@ -2689,7 +2794,7 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             "trials": triple_run_results,
             "math_verified": math_verified,
             "accountant": accountant_res,
-            "watchdog_trials_passed":
+            "specialist_trials_passed":
                 watchdog_res.get("trials_passed"),
         },
         checks=[{

@@ -17,7 +17,8 @@ from agents import (b2_2_accountant as accountant,
                     b2_11_closer as closer)
 from core.role_pipeline import (
     ROLE_DESIGN, handoff_dataset_to_specialists,
-    specialist_verify_and_pick, trio_check_math_work_seal,
+    specialist_execute_poc, specialist_verify_and_pick,
+    specialist_verify_foundry, trio_check_math_work_seal,
     watchdog_leak_check, closer_watchdog_completion)
 
 
@@ -231,6 +232,89 @@ class RunnerRoleWorkTest(unittest.TestCase):
                         "checks", "outcome"):
                 self.assertIn(key, entry)
         self.assertFalse(bounty["accountant_gets_dataset"])
+
+
+class SpecialistRunsPickedPocTest(unittest.TestCase):
+    """Blade Dec 26: specialists pick AND run the vulnerability/
+    PoC they picked; Watchdog gate executes nothing."""
+
+    def _payload(self):
+        address = "0x" + "1" * 40
+        poc = ("import json\n"
+               "gain = 1000 - 400\n"
+               "assert gain > 0\n"
+               "print('SIM_VALUE ' + json.dumps("
+               "{'kind': 'wei', 'value': int(gain)}))\n")
+        return {"bounty": {"repo_url": "https://github.com/acme/vault"},
+                "target": {"contract_address": address,
+                           "in_scope_addresses": [address]},
+                "poc": poc}
+
+    def test_watchdog_gate_executes_nothing(self):
+        gate = watchdog.security_gate(self._payload())
+        self.assertTrue(gate["gate_passed"], gate)
+        self.assertEqual(gate["agent_id"], 8)
+        self.assertEqual(gate["trials_executed_by_watchdog"], 0)
+        self.assertEqual(gate["execution_credit"],
+                         "picking_specialist")
+        self.assertNotIn("triple_run_results", gate)
+
+    def test_specialist_executes_own_trials_credited(self):
+        payload = self._payload()
+        gate = watchdog.security_gate(payload)
+        out = asyncio.run(specialist_execute_poc(4, payload, gate))
+        self.assertIsNone(out["error"], out)
+        self.assertEqual(out["executor_agent_id"], 4)
+        self.assertEqual(out["execution_credit"],
+                         "picking_specialist")
+        self.assertEqual(out["executed_trials"], 3)
+        self.assertEqual(out["trials_passed"], 3)
+        for trial in out["triple_run_results"]:
+            self.assertEqual(trial["executor_agent_id"], 4)
+        self.assertEqual(
+            out["watchdog_gate"]["trials_executed_by_watchdog"], 0)
+        self.assertTrue(out["sandbox_destroyed"])
+
+    def test_gate_failure_blocks_specialist_execution(self):
+        payload = self._payload()
+        payload["target"] = {"contract_address": "0x" + "9" * 40,
+                             "in_scope_addresses": ["0x" + "1" * 40]}
+        gate = watchdog.security_gate(payload)
+        self.assertFalse(gate["gate_passed"])
+        out = asyncio.run(specialist_execute_poc(4, payload, gate))
+        self.assertTrue(out["error"])
+        self.assertEqual(out["executed_trials"], 0)
+        self.assertEqual(out["triple_run_results"], [])
+
+    def test_watchdog_cannot_be_executor(self):
+        payload = self._payload()
+        gate = watchdog.security_gate(payload)
+        out = asyncio.run(specialist_execute_poc(8, payload, gate))
+        self.assertTrue(out["error"])
+        self.assertEqual(out["executed_trials"], 0)
+
+    def test_specialist_foundry_credit(self):
+        async def fake_verify(analysis, target, bounty):
+            return {"attempted": True, "verified": True,
+                    "stage": "verified"}
+        out = asyncio.run(specialist_verify_foundry(
+            5, {}, {}, {}, fake_verify))
+        self.assertTrue(out["verified"])
+        self.assertEqual(out["executor_agent_id"], 5)
+        self.assertEqual(out["execution_credit"],
+                         "picking_specialist")
+
+    def test_runner_credits_specialist_not_watchdog(self):
+        import pathlib
+        src = pathlib.Path("run_bounty_16_cycles.py").read_text()
+        self.assertIn("specialist_execute_poc(", src)
+        self.assertIn("specialist_verify_foundry(", src)
+        self.assertIn("watchdog_security_gate(", src)
+        self.assertNotIn("run_b2_watchdog", src)
+        self.assertNotIn("security_validate_and_trials", src)
+        self.assertTrue(
+            ROLE_DESIGN["specialists_run_picked_vulnerability_and_poc"])
+        self.assertFalse(ROLE_DESIGN["watchdog_executes_trials"])
 
 
 if __name__ == "__main__":
