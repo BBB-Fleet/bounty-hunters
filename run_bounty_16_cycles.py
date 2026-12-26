@@ -664,6 +664,14 @@ def normalize_scanner_output(scanner_result) -> list[dict]:
             "fleet1_market_data": b.get("fleet1_market_data") or {},
             "discovery_help": b.get("discovery_help") or {},
             "accountant_assignment": b.get("accountant_assignment") or {},
+            # Fix31: structured scope + dataset record must survive
+            # normalization or the loop gate re-check loses the
+            # verified-source/address-only verdict Scanner made.
+            "platform": b.get("platform") or "",
+            "program_slug": b.get("program_slug") or "",
+            "scope_url": b.get("scope_url") or "",
+            "structured_scope": list(b.get("structured_scope") or []),
+            "scope_onchain": b.get("scope_onchain"),
             "raw": b,
         }
         normalized.append(norm)

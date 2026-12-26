@@ -123,3 +123,18 @@ def test_enrich_mirrors_into_structured_scope():
     assert b["structured_scope"][0]["source_verification"]["status"] \
         == "verified"
     assert is_attemptable(b)
+
+
+def test_runner_normalize_carries_verified_source_gate():
+    from run_bounty_16_cycles import normalize_scanner_output
+    b = _bounty(verified=True)
+    b.update({"bounty_id": "cantina:x", "bounty_title": "X",
+              "attemptable": True,
+              "specialist_match": {"agent_id": 7,
+                                   "specialist": "minter",
+                                   "reason": "evm"}})
+    norm = normalize_scanner_output([b])[0]
+    assert norm["structured_scope"][0]["source_verification"][
+        "status"] == "verified"
+    assert norm["scope_onchain"]["contracts"]
+    assert is_attemptable(norm)
