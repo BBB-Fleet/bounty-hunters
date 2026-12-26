@@ -1,14 +1,12 @@
 """
 BBB Fleet 2: Bounty Hunters — Agent 2: Accountant
 ========================================================================
-Fix25 (Blade Dec 20 2026): the Accountant verifies the math AND
-hands out/assigns the bounties to agents 3-8 (3 Bridge, 4 Lender,
-5 Gas, 6 Solana, 7 Minter decide which to do, run them and draft
-the PoC; 8 Watchdog decides/runs security validation of drafts).
-Hashing/sealing is Accountant + Boss + Watchdog (no Agent 12); the
-Accountant is the 2nd of the 3 verifications (Boss, Accountant,
-Closer). Validates all financial math (18-decimal precision) from
-the sandbox execution logs.
+Fix32 (Blade Dec 26 2026): the Accountant does NOT get the
+Scanner dataset and does not hand out/assign bounties.
+Specialists 3-8 get the whole dataset, verify it, pick, and
+work it. The Accountant checks math with Boss + Watchdog,
+verifies work, and helps make sure it is sealed. Validates all
+financial math (18-decimal precision) from sandbox logs.
 
 Fix #6: validate_evm_math is NO LONGER mocked. The old version checked
 only that 1 WETH == 1e18 (a tautology) and never looked at the execution
@@ -515,48 +513,19 @@ def fetch_live_eth_price_usd() -> Decimal:
     return Decimal(str(price))
 
 
-# Agents 3-8 the Accountant hands bounties to. 3-7 author PoCs;
-# 8 (Watchdog) security-validates every draft (containment is not
-# weakened by giving it the validation decision).
-ASSIGNABLE_AGENTS = {
-    3: "bridge", 4: "lender", 5: "gas", 6: "solana", 7: "minter",
-    8: "watchdog_security_validation",
-}
+# Fix32: assignment retired. Specialists 3-8 get the whole
+# Scanner dataset and pick their own work; the Accountant is
+# not a dataset recipient and assigns nothing.
+ASSIGNABLE_AGENTS = {}
 
 
 def assign_bounties(bounties: list) -> list:
-    """Hand out scanned bounties to agents 3-8.
-
-    Assignment follows the Scanner capability match (specialist
-    3-7 authors; Watchdog 8 validates the draft's security). The
-    assigned specialist still DECIDES doable-or-not on the fetched
-    source (pre-flight) — assignment is a handout, not an order to
-    fabricate. Unmatched bounties stay unassigned with the reason.
-    """
-    from core.doability import match_specialist
-    assignments = []
-    for bounty in bounties or []:
-        if not isinstance(bounty, dict):
-            continue
-        match = bounty.get("specialist_match") or match_specialist(bounty)
-        agent_id = match.get("agent_id")
-        assignment = {
-            "bounty_id": bounty.get("bounty_id"),
-            "assigned_by_agent_id": AGENT_ID,
-            "assigned_by": AGENT_NAME,
-            "author_agent_id": agent_id if agent_id in (3, 4, 5, 6, 7) else None,
-            "author_specialist": match.get("specialist"),
-            "security_validation_agent_id": 8,
-            "security_validation": "watchdog",
-            "reason": match.get("reason") or "",
-        }
-        bounty["accountant_assignment"] = assignment
-        if assignment["author_agent_id"]:
-            bounty["assigned_agent_id"] = assignment["author_agent_id"]
-            bounty["assigned_specialist"] = assignment["author_specialist"]
-        assignments.append(assignment)
-    return assignments
-
+    """Retired (Blade Dec 26): Accountant assigns nothing and
+    does not get the dataset. Kept as a fail-visible stub so old
+    callers cannot silently restore the handout role."""
+    raise RuntimeError(
+        "Accountant does not get the dataset or assign bounties; "
+        "specialists 3-8 verify, pick, and work the whole dataset")
 
 async def run(comms, context: dict = None) -> dict:
     """Accountant verifies math and ROI before final sign-off.
@@ -576,10 +545,14 @@ async def run(comms, context: dict = None) -> dict:
     False here by design — it is set by the post-sandbox check.
     """
     payload = context or {}
-    if payload.get("phase") == "assign":
-        assignments = assign_bounties(payload.get("bounties") or [])
+    if payload.get("phase") == "assign" or "dataset" in payload \
+            or "bounties" in payload:
         return {"agent": AGENT_NAME, "agent_id": AGENT_ID,
-                "phase": "assign_bounties", "assignments": assignments}
+                "phase": "dataset_refused",
+                "error": "Accountant does not get the dataset or "
+                         "assign bounties; specialists 3-8 verify, "
+                         "pick, and work the whole dataset",
+                "accountant_gets_dataset": False}
     if payload.get("execution_log"):
         # Post-sandbox math verification on the real trial logs.
         verified, reason = validate_evm_math(payload["execution_log"])

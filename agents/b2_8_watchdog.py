@@ -1182,6 +1182,14 @@ _KEY_MATERIAL_MARKERS = (
 )
 
 
+def leak_validate_package(fields: dict) -> dict:
+    """Watchdog security role (Blade Dec 26): no data leak when
+    running the PoC, no public-info leak from the specialist.
+    Findings are pattern+field+hash only, values redacted."""
+    from core.role_pipeline import watchdog_leak_check
+    return watchdog_leak_check(fields)
+
+
 def security_validate_draft(poc_code: str) -> dict:
     """Agent 8's security decision on a specialist draft (3-8):
     no network, no keys/wallet material, no subprocess. Refusal is

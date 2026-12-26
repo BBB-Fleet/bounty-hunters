@@ -3,11 +3,11 @@
 There is NO Agent 12 and NO Agent 99. Fleet 2 is agents 1-11 only.
 Every agent does its OWN SHA-256 after each move/action; each entry
 chains to the previous entry's hash (prev_hash), so altering any
-earlier move breaks every later hash. Hashing/sealing is the
-Accountant's, Boss's and Watchdog's job — the final package is
-verified three times, by three distinct agents, in this order:
-Boss (10), Accountant (2), Closer (11). The Closer then submits the
-final result to Neon. Fleet 1 is the approval/denial side; Fleet 2
+earlier move breaks every later hash. Fix32 (Blade Dec 26): Accountant + Boss + Watchdog check the
+math, verify the work, and make sure it is sealed — the final
+package is verified three times by those three distinct agents.
+Closer + Watchdog then verify submittable-info completion and
+the Closer submits the final result to Neon for Fleet 1. Fleet 1 is the approval/denial side; Fleet 2
 only ever reports PASS / POSSIBLE / UNSURE / MORE_RESEARCH_REQUIRED.
 
 The persistent Ed25519 fleet signing key (env EVIDENCE_SIGNING_KEY,
@@ -38,9 +38,9 @@ AGENT_NAMES = {
     11: "B2 Closer",
 }
 SEALING_AGENT_IDS = (2, 8, 10)  # Accountant, Watchdog, Boss
-# Verified 3 times, by these three distinct agents, in this order.
-TRIPLE_VERIFIERS = ((10, "B2 Boss"), (2, "B2 Accountant"),
-                    (11, "B2 Closer"))
+# Verified 3 times by Accountant + Boss + Watchdog (Fix32).
+TRIPLE_VERIFIERS = ((2, "B2 Accountant"), (10, "B2 Boss"),
+                    (8, "B2 Watchdog"))
 GENESIS_HASH = "0" * 64
 
 
@@ -121,7 +121,7 @@ def verify_chain(entries) -> dict:
 
 def triple_verify(chain: AgentHashChain, subject: dict,
                   checks: dict = None) -> list:
-    """Verified 3 times: Boss, then Accountant, then Closer.
+    """Verified 3 times: Accountant, Boss, Watchdog.
 
     Each verifier records its OWN chained hash over the same subject
     hash plus its own check result — three distinct records/hashes,

@@ -36,17 +36,21 @@ Bounded hourly runs, driven by `.github/workflows/deploy-v3.yml`:
 
 ---
 
-### Bounty Pipeline (Fix25)
+### Bounty Pipeline (Fix32, Blade Dec 26 2026)
+
+Accountant does **not** get the dataset. Specialists 3-8 get the
+**whole** Scanner dataset; specialists verify, pick, and work it.
 
 | Phase | Name | Lead Agent | Description |
 |-------|------|-----------|-------------|
-| 1 | **The Hunt** | Agent 1 (Scanner) + Agent 9 (Broadcaster) + Agent 11 (Closer) | Scanner checks all 12 bounty sites, ranks with Fleet 1 real-world market data from Neon; Broadcaster enriches, Closer scope-hints |
-| 2 | **Handout** | Agent 2 (Accountant) | Verifies math; hands out/assigns bounties to agents 3-8 |
-| 3 | **Decide, run, draft** | Agents 3-7 specialists | Decide which bounty to do, vet source, draft a real PoC or honest NO REAL POC (UNSURE) |
-| 4 | **Asset security + sandbox** | Agent 8 (Watchdog) | Hardcore asset/fleet-wallet security: no keys/network in sim, scope containment fail-closed (address scope, or repo scope at a pinned commit with in-scope paths — no addresses required), security-validates drafts, runs PoC x3. On EVM source Foundry is the primary gate; a verified Foundry proof makes the Python simulation optional |
-| 5 | **Math + consensus** | Agent 2 (Accountant) + Agent 10 (Boss) | Math verified on real trial logs; 3-trial deterministic consensus (PASS/POSSIBLE/UNSURE) |
-| 6 | **Format + status** | Agent 9 (Broadcaster) | Formats PASS package; posts Fleet 2 status/findings summaries to Neon/dashboard only, never external platforms |
-| 7 | **Verify x3 + Neon** | Boss (10), Accountant (2), Closer (11) | Three distinct chained-hash verifications; Closer submits final result to Neon for Fleet 1 approval/denial |
+| 1 | **The Hunt** | Agent 1 (Scanner) | Checks all bounty sites, builds whole dataset |
+| 1b | **Verify sources** | Agent 9 (Broadcaster) | Verifies sources / finds more sources |
+| 2 | **Verify + pick** | Agents 3-8 specialists | Receive whole dataset, verify every program, pick own work (repo OR verified source) |
+| 3 | **Work dataset** | Agents 3-7 specialists | Find bugs, draft real PoC or honest NO REAL POC (UNSURE) |
+| 4 | **Leak security + sandbox** | Agent 8 (Watchdog) | No data leak running PoC, no public-info leak from specialist; scope containment, runs PoC x3 |
+| 5 | **Math/work/sealed** | Accountant (2) + Boss (10) + Watchdog (8) | Check math, verify work, make sure sealed |
+| 6 | **Format + status** | Agent 9 (Broadcaster) | Formats PASS package; Neon/dashboard only, never external |
+| 7 | **Completion + Neon** | Closer (11) + Watchdog (8) | Verify submittable-info completion; all of it to Neon console for Fleet 1 |
 
 ---
 
@@ -55,16 +59,16 @@ Bounded hourly runs, driven by `.github/workflows/deploy-v3.yml`:
 | ID | Codename | Specialty & Architectural Role |
 |----|----------|--------------------------------|
 | 1 | Scanner | Checks all 12 bounty sites; ranks with Fleet 1 real-world market data |
-| 2 | Accountant | Verifies math, hands out bounties to agents 3-8, seals hashes, 2nd verification |
-| 3 | Bridge | Cross-chain specialist — decides, runs, drafts PoC |
-| 4 | Lender | DeFi/lending specialist — decides, runs, drafts PoC |
-| 5 | Gas Requester | Gas/DoS specialist — decides, runs, drafts PoC |
-| 6 | Solana Ghost | Solana/Rust specialist — decides, runs, drafts PoC |
-| 7 | Minter | EVM specialist — decides, runs, drafts PoC |
-| 8 | Watchdog | Hardcore asset/fleet-wallet security + sandbox/scope containment; security-validates drafts; seals hashes |
-| 9 | Broadcaster | Helps Scanner discover/enrich; posts status/findings summaries to Neon/dashboard only |
-| 10 | Boss | Consensus verifier; seals hashes; 1st of 3 verifications |
-| 11 | Closer | Helps Scanner verify scope; 3rd verification; submits final result to Neon |
+| 2 | Accountant | Does NOT get dataset, assigns nothing; checks math/work/sealed with Boss+Watchdog |
+| 3 | Bridge | Whole dataset: verify/pick/work; cross-chain specialist, drafts PoC |
+| 4 | Lender | Whole dataset: verify/pick/work; DeFi/lending specialist, drafts PoC |
+| 5 | Gas Requester | Whole dataset: verify/pick/work; gas/DoS specialist, drafts PoC |
+| 6 | Solana Ghost | Whole dataset: verify/pick/work; Solana/Rust specialist, drafts PoC |
+| 7 | Minter | Whole dataset: verify/pick/work; EVM specialist, drafts PoC |
+| 8 | Watchdog | Whole dataset for security; no data/public-info leak; sealing trio; completion with Closer |
+| 9 | Broadcaster | Verifies sources / finds more sources; Neon/dashboard only |
+| 10 | Boss | Checks math/work/sealed with Accountant+Watchdog; consensus verifier |
+| 11 | Closer | With Watchdog verifies submittable completion; submits all to Neon for Fleet 1 |
 
 There is no Agent 12 and no Agent 99. Fleet 2 outcomes: PASS / POSSIBLE / UNSURE / MORE_RESEARCH_REQUIRED — never denied. Fleet 1 approves/denies.
 
