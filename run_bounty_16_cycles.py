@@ -169,32 +169,202 @@ def _chain_for(bounty: dict) -> AgentHashChain:
     return chain
 
 
-def _wp(bounty, agent_id, action, inputs=None, work=None, output=None,
-        status="ran"):
-    """Record one agent's readable work-proof (Blade Dec 25: show
-    work + outcome; a hash alone verifies nothing)."""
+def _wp(bounty, agent_id, action, sources=None,
+        verification_method=None, records=None, checks=None,
+        outcome=None):
+    """Record one agent's shown work (Blade Dec 25: sources,
+    verification_method, actual records, checks with results,
+    outcome -- like his bounties_onchain_data dataset. No
+    run/not_run filler, a hash alone verifies nothing)."""
     if agent_id not in AGENT_NAMES:
         return None
-    entry = make_work_proof(agent_id, action, inputs=inputs, work=work,
-                            output=output, status=status)
+    entry = make_work_proof(
+        agent_id, action, sources=sources,
+        verification_method=verification_method, records=records,
+        checks=checks, outcome=outcome)
     bounty.setdefault("_work_proofs", []).append(entry)
     return entry
 
 
+def _scanner_work(bounty, target):
+    """Scanner's shown work, mirroring Blade's example dataset:
+    sources, verification_method, programs[] with contracts[] and
+    per-contract onchain_verification, summary counts."""
+    target = target or {}
+    contracts = []
+    for entry in target.get("structured_scope") or []:
+        if not isinstance(entry, dict):
+            continue
+        contracts.append({
+            "name": entry.get("name") or "",
+            "chain": entry.get("chain") or target.get("chain") or "",
+            "chain_id": entry.get("chain_id"),
+            "address": entry.get("address") or "",
+            "explorer_url": entry.get("explorer_url") or "",
+            "listed_in_official_scope": True,
+            "onchain_verification":
+                entry.get("onchain_verification") or {},
+        })
+    if not contracts:
+        code_on_chain = target.get("code_on_chain") or {}
+        for addr in target.get("in_scope_addresses") or []:
+            contracts.append({
+                "name": "",
+                "chain": (target.get("address_chains") or {}).get(
+                    str(addr).lower()) or target.get("chain") or "",
+                "chain_id": target.get("chain_id"),
+                "address": addr,
+                "explorer_url": "",
+                "listed_in_official_scope": True,
+                "onchain_verification": {
+                    "rpc_endpoint": target.get("rpc_url") or "",
+                    "has_bytecode": code_on_chain.get(addr),
+                },
+            })
+    source_files = target.get("source_files") or []
+    program = {
+        "program_name": bounty.get("bounty_title")
+        or bounty.get("bounty_id"),
+        "platform": bounty.get("bounty_platform"),
+        "program_slug": bounty.get("program_slug") or "",
+        "program_url": bounty.get("platform_url")
+        or bounty.get("program_url") or "",
+        "scope_url": bounty.get("scope_url") or "",
+        "max_bounty_usd": bounty.get("program_max_payout_usd"),
+        "vulnerability_type": bounty.get("vulnerability_type") or "",
+        "repo_url": target.get("repo_url")
+        or bounty.get("repo_url") or "",
+        "repo_commit": target.get("repo_commit") or "",
+        "repo_source": target.get("repo_source") or "",
+        "chain": target.get("chain") or "",
+        "chain_id": target.get("chain_id"),
+        "asset_class": target.get("asset_class") or "",
+        "assets_in_scope_count": len(contracts),
+        "contracts": contracts,
+        "source_files_fetched": len(source_files),
+        "source_file_paths": [
+            f.get("path") for f in source_files
+            if isinstance(f, dict) and f.get("path")][:50],
+        "source_fetch_status": target.get("source_fetch_status") or "",
+        "source_fetch_reason": target.get("source_fetch_reason") or "",
+        "onchain_verified_count":
+            target.get("onchain_verified_count") or 0,
+        "onchain_verification_error":
+            target.get("onchain_verification_error") or "",
+    }
+    return {
+        "sources": {
+            "program_listing": program["program_url"],
+            "program_scope": program["scope_url"]
+            or program["program_url"],
+            "repo": program["repo_url"],
+            "onchain_rpc": target.get("rpc_url") or "",
+            "fleet1_market_data":
+                bounty.get("fleet1_market_data") or {},
+            "discovery_help_broadcaster_closer":
+                bool(bounty.get("discovery_help")),
+        },
+        "verification_method": {
+            "bytecode": "eth_getCode at the recorded block; "
+                        "has_bytecode true when result != 0x",
+            "balance": "eth_getBalance at the recorded block "
+                       "(native token only)",
+            "proxy": "eth_getStorageAt of EIP-1967 implementation "
+                     "slot; non-zero means proxy",
+            "chain_check": "eth_chainId on the RPC must equal the "
+                           "expected chain_id",
+            "scope": "contract listed in the program's published "
+                     "scope; explorer host checked",
+            "source": "repo tree fetched at pinned commit; "
+                      "supported source files inventoried",
+        },
+        "records": {
+            "dataset": "Fleet 2 Scanner pick: program, published "
+                       "scope contracts with on-chain verification, "
+                       "fetched source inventory",
+            "generated_at_utc":
+                datetime.now(timezone.utc).isoformat(),
+            "purpose": "Show Scanner's actual acquired data and "
+                       "checks for this attempt; no exploit data.",
+            "programs": [program],
+            "summary": {
+                "program_count": 1,
+                "platform": program["platform"],
+                "contract_count": len(contracts),
+                "onchain_verified_count":
+                    program["onchain_verified_count"],
+                "source_files_fetched": len(source_files),
+            },
+        },
+        "checks": [{
+            "check": "in-scope contracts verified on-chain",
+            "result": (f"{program['onchain_verified_count']}/"
+                       f"{len(contracts)} with bytecode confirmed"),
+            "error": program["onchain_verification_error"],
+        }, {
+            "check": "supported source fetched at pinned commit",
+            "result": (f"{len(source_files)} file(s), commit "
+                       f"{program['repo_commit'] or 'unpinned'}"),
+            "source_fetch_status": program["source_fetch_status"],
+        }],
+        "outcome": {
+            "bounty_id": bounty.get("bounty_id"),
+            "platform": program["platform"],
+            "passed_downstream":
+                "program + scope contracts + source inventory "
+                "to Accountant/specialist",
+        },
+    }
+
+
 def _wp_block(bounty, target=None, analysis=None, poc_code="",
-              reason="", routed_specialist_id=None):
-    """Completeness gate: all agents 1-11 ran or explicit not_run,
-    each verified against inputs/context before Neon staging."""
+              reason="", routed_specialist_id=None, trials=None,
+              formatted_submission="", fleet2_outcome="",
+              math_verified=None, math_reason="",
+              sandbox_build_hash=None,
+              sandbox_destruction_hash=None):
+    """Assemble shown work for agents 1-11 before Neon staging:
+    recorded entries, specialist domain checks, staging checks
+    over actual outcome data; no fake filler entries."""
     analysis = analysis or {}
+    target = target or {}
     context = {
-        "source_inventory": (target or {}).get("source_inventory")
-        or _source_inventory(target or {}),
+        "source_inventory": target.get("source_inventory")
+        or _source_inventory(target),
         "excerpt_files": analysis.get("excerpt_files") or [],
         "excerpt_functions": analysis.get("excerpt_functions") or [],
         "target_file": analysis.get("target_file") or "",
         "target_function": analysis.get("target_function") or "",
         "poc_code": poc_code or "",
         "poc_hash": _poc_hash(poc_code) if poc_code else None,
+        "staging": {
+            "bounty_id": bounty.get("bounty_id"),
+            "program_name": bounty.get("bounty_title"),
+            "platform": bounty.get("bounty_platform"),
+            "program_url": bounty.get("platform_url")
+            or bounty.get("program_url") or "",
+            "program_max_payout_usd":
+                bounty.get("program_max_payout_usd"),
+            "estimated_payout": bounty.get("estimated_payout"),
+            "in_scope_addresses":
+                target.get("in_scope_addresses") or [],
+            "target_address": analysis.get("target_address")
+            or target.get("contract_address") or "",
+            "repo_url": target.get("repo_url")
+            or bounty.get("repo_url") or "",
+            "source_files_fetched":
+                len(target.get("source_files") or []),
+            "poc_code": poc_code or "",
+            "poc_hash": _poc_hash(poc_code) if poc_code else "",
+            "trials": trials or [],
+            "formatted_submission": formatted_submission or "",
+            "fleet2_outcome": fleet2_outcome,
+            "outcome_reason": reason,
+            "math_verified": math_verified,
+            "math_reason": math_reason,
+            "sandbox_build_hash": sandbox_build_hash,
+            "sandbox_destruction_hash": sandbox_destruction_hash,
+        },
     }
     return finalize_work_proofs(
         bounty.get("_work_proofs") or [], context=context,
@@ -1085,16 +1255,17 @@ async def _stage_outcome(comms: BountyComms, bounty: dict, target: dict, reason:
         chain.record(1, "scan_pick",
                      {"bounty_id": bounty_id,
                       "platform": bounty.get("bounty_platform")})
-        _wp(bounty, 1, "scan_pick",
-            inputs={"bounty_id": bounty_id,
-                    "platform": bounty.get("bounty_platform")},
-            work=["picked bounty for this attempt"],
-            output={"bounty_id": bounty_id, "fleet2_outcome": fleet2_outcome})
+        _wp(bounty, 1, "scan_pick", **_scanner_work(bounty, target))
     # Work-proof completeness gate (all agents 1-11) BEFORE sealing:
     # triple verification now records the ACTUAL verification state,
     # not canned check strings.
-    work_proof = _wp_block(bounty, target, src_analysis,
-                           poc_code=stored_poc, reason=gate_reason)
+    work_proof = _wp_block(
+        bounty, target, src_analysis, poc_code=stored_poc,
+        reason=gate_reason, trials=trials,
+        formatted_submission=formatted,
+        fleet2_outcome=fleet2_outcome,
+        sandbox_build_hash=sandbox_build_hash,
+        sandbox_destruction_hash=sandbox_destruction_hash)
     _wp_summary = (
         f"work-proof {work_proof['verification_status']}: "
         f"{work_proof['verified_count']} verified, "
@@ -1317,10 +1488,7 @@ async def run_practice_cycle(comms: BountyComms) -> None:
         target = resolve_target(bounty)
         bounty["_work_proofs"] = []
         _wp(bounty, 1, "practice_scan_pick",
-            inputs={"bounty_id": bounty["bounty_id"],
-                    "repo_url": bounty.get("repo_url")},
-            work=["Scanner picked daily practice target"],
-            output={"bounty_id": bounty["bounty_id"]})
+            **_scanner_work(bounty, target))
         intel = {
             "repo_data": {
                 "source_files": target.get("source_files", []),
@@ -1363,23 +1531,67 @@ async def run_practice_cycle(comms: BountyComms) -> None:
         )
         _analysis = target.get("analysis") or {}
         _wp(bounty, agent_id, "practice_author_attempt",
-            inputs={"repo_url": bounty.get("repo_url"),
-                    "excerpt_files": _analysis.get("excerpt_files") or []},
-            work=["practice specialist authored attempt"],
-            output={"grounded": bool(_analysis.get("grounded")),
-                    "confidence": _analysis.get("confidence", 0.0),
-                    "confidence_basis": _analysis.get("confidence_basis") or {},
-                    "hypothesis": _analysis.get("hypothesis") or "",
-                    "target_file": _analysis.get("target_file") or "",
-                    "target_function": _analysis.get("target_function") or ""})
+            sources={"repo": target.get("repo_url")
+                     or bounty.get("repo_url") or "",
+                     "repo_commit": target.get("repo_commit") or ""},
+            verification_method={
+                "grounding": "hypothesis target file/function must "
+                             "exist in fetched source excerpts",
+                "confidence": "score recorded with basis: evidence "
+                              "seen, excerpts checked, why"},
+            records={
+                "excerpt_files": _analysis.get("excerpt_files") or [],
+                "excerpt_functions":
+                    _analysis.get("excerpt_functions") or [],
+                "excerpt_bytes": _analysis.get("excerpt_bytes") or 0,
+                "source_files_fetched":
+                    len(target.get("source_files") or []),
+                "validation_notes":
+                    _analysis.get("validation_notes") or [],
+                "findings_bytes": len(str(findings).encode("utf-8")),
+            },
+            checks=[{
+                "check": "hypothesis grounded in fetched excerpts",
+                "result": str(bool(_analysis.get("grounded"))),
+                "target_file": _analysis.get("target_file") or "",
+                "target_function":
+                    _analysis.get("target_function") or "",
+            }],
+            outcome={"grounded": bool(_analysis.get("grounded")),
+                     "confidence": _analysis.get("confidence", 0.0),
+                     "confidence_basis":
+                         _analysis.get("confidence_basis") or {},
+                     "hypothesis": _analysis.get("hypothesis") or "",
+                     "target_file": _analysis.get("target_file") or "",
+                     "target_function":
+                         _analysis.get("target_function") or ""})
         _wp(bounty, 10, "practice_boss_evaluation",
-            inputs={"agent_id": agent_id},
-            work=["Boss evaluates practice findings (in review engine)"],
-            output={"evaluated_in_review_engine": True})
+            sources={"specialist_findings":
+                     f"{len(str(findings).encode('utf-8'))} bytes "
+                     f"from agent {agent_id}"},
+            verification_method={
+                "evaluation": "practice review engine evaluates "
+                              "findings against the practice target"},
+            records={"author_agent_id": agent_id,
+                     "grounded": bool(_analysis.get("grounded")),
+                     "confidence": _analysis.get("confidence", 0.0),
+                     "target_file": _analysis.get("target_file") or "",
+                     "target_function":
+                         _analysis.get("target_function") or ""},
+            checks=[{"check": "findings present for evaluation",
+                     "result": f"{len(str(findings).encode('utf-8'))} bytes"}],
+            outcome={"evaluated_in_review_engine": True})
         _wp(bounty, 11, "practice_neon_submit",
-            inputs={"bounty_id": bounty["bounty_id"]},
-            work=["Closer submits practice row to Neon"],
-            output={"submitted_to_neon_by_agent_id": 11})
+            sources={"bounty_id": bounty["bounty_id"],
+                     "platform": "practice_arena"},
+            verification_method={
+                "destination": "Neon practice row only; never a platform"},
+            records={"bounty_id": bounty["bounty_id"],
+                     "repo_url": bounty.get("repo_url") or "",
+                     "author_agent_id": agent_id},
+            checks=[{"check": "submission destination",
+                     "result": "Neon for Fleet 1 only"}],
+            outcome={"submitted_to_neon_by_agent_id": 11})
         result = await review_and_file_practice_submission(
             agent_id=agent_id,
             agent_name=f"B2 {specialist_name.title()}",
@@ -1436,19 +1648,26 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "fleet1_market_data": bounty.get("fleet1_market_data") or {},
         "discovery_help": bool(bounty.get("discovery_help"))})
     bounty["_work_proofs"] = []
-    _wp(bounty, 1, "scan_pick",
-        inputs={"bounty_id": bounty_id, "platform": platform,
-                "fleet1_market_data": bounty.get("fleet1_market_data") or {},
-                "discovery_help": bool(bounty.get("discovery_help"))},
-        work=["Scanner picked bounty; discovery help from "
-              "Broadcaster/Closer recorded in inputs"],
-        output={"bounty_id": bounty_id, "platform": platform})
     assignment = bounty.get("accountant_assignment") or {}
     if assignment:
         chain.record(2, "assign_bounty", assignment)
-        _wp(bounty, 2, "assign_bounty", inputs={"bounty_id": bounty_id},
-            work=["Accountant handed bounty to routed specialist"],
-            output=assignment)
+        _wp(bounty, 2, "assign_bounty",
+            sources={"program_url": bounty.get("platform_url")
+                     or bounty.get("program_url") or "",
+                     "platform": platform},
+            verification_method={
+                "assignment": "Accountant math/routing inputs below; "
+                              "program max is a ceiling, not an "
+                              "estimate"},
+            records={"bounty_id": bounty_id,
+                     "program_max_payout_usd":
+                         bounty.get("program_max_payout_usd"),
+                     "assignment": assignment},
+            checks=[{"check": "routed specialist assigned",
+                     "result": str(assignment.get("agent_id")
+                                   or assignment.get("specialist")
+                                   or assignment)}],
+            outcome=assignment)
 
     print(f"[PIPELINE] Cycle {cycle_index} :: Processing bounty {bounty_id} :: {bounty_title} :: {platform}")
 
@@ -1462,6 +1681,9 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     target = resolve_target(bounty)
     if target.get("repo_url"):
         bounty["repo_url"] = target["repo_url"]
+    # Scanner shown work AFTER intake: program, scope contracts
+    # with on-chain verification, fetched source inventory.
+    _wp(bounty, 1, "scan_pick", **_scanner_work(bounty, target))
     if not target.get("source_files"):
         # No source fetched => NO specialist is assigned or recorded
         # as routed (the Grafana row named the Minter for a 4-file
@@ -1783,21 +2005,60 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         if prior_attempts else [])
 
     _wp(bounty, agent_id, "author_attempt",
-        inputs={"repo_url": bounty.get("repo_url") or target.get("repo_url"),
-                "repo_commit": target.get("repo_commit") or "",
-                "excerpt_files": analysis.get("excerpt_files") or [],
-                "excerpt_bytes": analysis.get("excerpt_bytes") or 0,
-                "source_files_fetched": len(target.get("source_files") or [])},
-        work=list(analysis_tried),
-        output={"grounded": bool(analysis.get("grounded")),
-                "confidence": analysis.get("confidence", 0.0),
-                "confidence_basis": analysis.get("confidence_basis") or {},
-                "hypothesis": analysis.get("hypothesis") or "",
-                "target_file": analysis.get("target_file") or "",
-                "target_function": analysis.get("target_function") or "",
-                "poc_hash": _poc_hash(analysis.get("simulation_poc") or ""),
-                "llm_provider": analysis.get("llm_provider") or "",
-                "llm_model": analysis.get("llm_model") or ""})
+        sources={"repo": bounty.get("repo_url")
+                 or target.get("repo_url") or "",
+                 "repo_commit": target.get("repo_commit") or "",
+                 "program_url": bounty.get("platform_url") or "",
+                 "llm_provider": analysis.get("llm_provider") or "",
+                 "llm_model": analysis.get("llm_model") or ""},
+        verification_method={
+            "grounding": "hypothesis target file/function/line "
+                         "range verified against fetched source "
+                         "excerpts at pinned commit",
+            "confidence": "score recorded with basis: evidence "
+                          "seen, excerpts checked, why",
+            "poc": "simulation PoC must demonstrate the hypothesis; "
+                   "no template substitution"},
+        records={
+            "excerpt_files": analysis.get("excerpt_files") or [],
+            "excerpt_functions":
+                analysis.get("excerpt_functions") or [],
+            "excerpt_bytes": analysis.get("excerpt_bytes") or 0,
+            "source_files_fetched":
+                len(target.get("source_files") or []),
+            "in_scope_addresses":
+                target.get("in_scope_addresses") or [],
+            "target_address": analysis.get("target_address") or "",
+            "validation_notes":
+                analysis.get("validation_notes") or [],
+            "what_tried": list(analysis_tried),
+            "prior_attempts": len(prior_attempts or []),
+            "simulation_poc_bytes": len(
+                str(analysis.get("simulation_poc") or "")
+                .encode("utf-8")),
+        },
+        checks=[{
+            "check": "hypothesis grounded in fetched excerpts",
+            "result": str(bool(analysis.get("grounded"))),
+            "target_file": analysis.get("target_file") or "",
+            "target_function": analysis.get("target_function") or "",
+        }, {
+            "check": "confidence basis shown",
+            "result": str(bool(analysis.get("confidence_basis"))),
+            "confidence": analysis.get("confidence", 0.0),
+        }],
+        outcome={"grounded": bool(analysis.get("grounded")),
+                 "confidence": analysis.get("confidence", 0.0),
+                 "confidence_basis":
+                     analysis.get("confidence_basis") or {},
+                 "hypothesis": analysis.get("hypothesis") or "",
+                 "target_file": analysis.get("target_file") or "",
+                 "target_function":
+                     analysis.get("target_function") or "",
+                 "poc_hash": _poc_hash(
+                     analysis.get("simulation_poc") or ""),
+                 "llm_provider": analysis.get("llm_provider") or "",
+                 "llm_model": analysis.get("llm_model") or ""})
     # Fix29: Foundry PRIMARY EVM gate, evaluated before the
     # Python-simulation gates below (Fix27 had it last, after sim
     # trials/math/Boss, so a grounded EVM hypothesis with no valid
@@ -1821,14 +2082,31 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             "test_hash": foundry_res.get("test_hash") or "",
             "python_sim_optional": _python_sim_optional(foundry_res)})
         _wp(bounty, 8, "foundry_primary_gate",
-            inputs={"target_file": analysis.get("target_file") or "",
-                    "target_function": analysis.get("target_function") or "",
-                    "commit": target.get("repo_commit") or ""},
-            work=["ran Foundry test against real source at pinned commit"],
-            output={"verified": bool(foundry_res.get("verified")),
-                    "stage": foundry_res.get("stage"),
-                    "reason": foundry_res.get("reason") or "",
-                    "test_hash": foundry_res.get("test_hash") or ""})
+            sources={"repo": target.get("repo_url") or "",
+                     "repo_commit": target.get("repo_commit") or ""},
+            verification_method={
+                "foundry": "real Solidity test executed against "
+                           "fetched source at pinned commit; "
+                           "identical reruns required"},
+            records={
+                "target_file": analysis.get("target_file") or "",
+                "target_function":
+                    analysis.get("target_function") or "",
+                "commit": foundry_res.get("commit")
+                or target.get("repo_commit") or "",
+                "stage": foundry_res.get("stage"),
+                "runs": foundry_res.get("runs") or [],
+                "test_hash": foundry_res.get("test_hash") or "",
+            },
+            checks=[{
+                "check": "Foundry test verifies hypothesis",
+                "result": str(bool(foundry_res.get("verified"))),
+                "reason": foundry_res.get("reason") or "",
+            }],
+            outcome={"verified": bool(foundry_res.get("verified")),
+                     "stage": foundry_res.get("stage"),
+                     "reason": foundry_res.get("reason") or "",
+                     "test_hash": foundry_res.get("test_hash") or ""})
         print(f"[PIPELINE] Foundry primary gate {bounty_id}: verified="
               f"{foundry_res.get('verified')} stage={foundry_res.get('stage')} "
               f"- {foundry_res.get('reason')}")
@@ -1920,12 +2198,30 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     accountant_res = await run_b2_accountant(
         comms_for(comms, 2), accountant_payload)
     _wp(bounty, 2, "accountant_math_roi",
-        inputs={"bounty_id": bounty_id, "platform": platform,
-                "repo_url": bounty.get("repo_url")},
-        work=["Accountant math/ROI check on specialist output"],
-        output={k: accountant_res.get(k) for k in
-                ("error", "math_verified", "roi", "estimated_payout")
-                if isinstance(accountant_res, dict)})
+        sources={"program_url": bounty.get("platform_url") or "",
+                 "platform": platform,
+                 "repo": bounty.get("repo_url") or ""},
+        verification_method={
+            "payout": "program maximum is a ceiling, never a "
+                      "finding estimate (fix #10)",
+            "roi": "Accountant math over specialist output values"},
+        records={
+            "bounty_id": bounty_id,
+            "program_max_payout_usd":
+                bounty.get("program_max_payout_usd"),
+            "accountant_result": accountant_res
+            if isinstance(accountant_res, dict) else {},
+        },
+        checks=[{
+            "check": "math/ROI on specialist output",
+            "result": str((accountant_res or {}).get("math_verified")
+                          if isinstance(accountant_res, dict) else None),
+            "error": (accountant_res or {}).get("error") or ""
+            if isinstance(accountant_res, dict) else "",
+        }],
+        outcome={k: accountant_res.get(k) for k in
+                 ("error", "math_verified", "roi", "estimated_payout")
+                 if isinstance(accountant_res, dict)})
 
     # Phase 3 Fix19: specialist output is the authored result itself.
     specialist_res = dict(authored_res)
@@ -2040,16 +2336,41 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     watchdog_res = await run_b2_watchdog(
         comms_for(comms, 8), watchdog_payload)
     _wp(bounty, 8, "security_validate_and_trials",
-        inputs={"poc_hash": _poc_hash(poc_code),
-                "execution_mode": watchdog_payload["execution_mode"],
-                "draft_security": draft_security},
-        work=["security-validated draft (no keys/network)",
-              "ran sandbox trials / scope gate"],
-        output={"trials_passed": watchdog_res.get("trials_passed"),
-                "executed_trials": watchdog_res.get("executed_trials"),
-                "sandbox_build_hash": watchdog_res.get("sandbox_build_hash"),
-                "error": watchdog_res.get("error") or ""},
-        status="error" if watchdog_res.get("error") else "ran")
+        sources={"poc_artifact": "specialist draft for this attempt",
+                 "repo": target.get("repo_url") or "",
+                 "repo_commit": target.get("repo_commit") or ""},
+        verification_method={
+            "draft_security": "no key material, no network in sim",
+            "trials": "sandbox execution, identical reruns; "
+                      "scope gate on repo/address"},
+        records={
+            "poc_hash": _poc_hash(poc_code),
+            "poc_bytes": len(str(poc_code).encode("utf-8")),
+            "execution_mode": watchdog_payload["execution_mode"],
+            "draft_security": draft_security,
+            "trials": watchdog_res.get("triple_run_results") or [],
+            "scope_basis": watchdog_res.get("scope_basis"),
+            "sandbox_build_hash":
+                watchdog_res.get("sandbox_build_hash"),
+            "sandbox_destruction_hash":
+                watchdog_res.get("sandbox_destruction_hash"),
+        },
+        checks=[{
+            "check": "draft security validated",
+            "result": str(draft_security.get("security_validated")),
+            "reason": draft_security.get("reason") or "",
+        }, {
+            "check": "sandbox trials passed",
+            "result": (f"{watchdog_res.get('trials_passed')}/"
+                       f"{watchdog_res.get('executed_trials')}"),
+            "error": watchdog_res.get("error") or "",
+        }],
+        outcome={"trials_passed": watchdog_res.get("trials_passed"),
+                 "executed_trials":
+                     watchdog_res.get("executed_trials"),
+                 "sandbox_build_hash":
+                     watchdog_res.get("sandbox_build_hash"),
+                 "error": watchdog_res.get("error") or ""})
     chain.record(8, "sandbox_trials", {
         "trials_passed": watchdog_res.get("trials_passed"),
         "executed_trials": watchdog_res.get("executed_trials"),
@@ -2105,9 +2426,26 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     chain.record(2, "verify_math", {"math_verified": math_verified,
                                     "math_reason": math_reason})
     _wp(bounty, 2, "verify_math",
-        inputs={"trial_count": len(triple_run_results)},
-        work=["re-derived EVM math from real trial logs"],
-        output={"math_verified": math_verified, "math_reason": math_reason})
+        sources={"trial_logs":
+                 f"{len(triple_run_results)} Watchdog trial log(s)"},
+        verification_method={
+            "math": "amounts re-derived from real trial stdout; "
+                    "log with no verifiable amounts fails closed"},
+        records={
+            "trial_count": len(triple_run_results),
+            "trials": [{"passed": t.get("passed"),
+                        "stdout_bytes": len(
+                            str(t.get("stdout") or "")
+                            .encode("utf-8"))}
+                       for t in triple_run_results
+                       if isinstance(t, dict)],
+            "execution_log_excerpt": execution_log[:2000],
+        },
+        checks=[{"check": "EVM math re-derived from trial logs",
+                 "result": str(math_verified),
+                 "reason": math_reason}],
+        outcome={"math_verified": math_verified,
+                 "math_reason": math_reason})
     if not math_verified and _foundry_ok:
         # Sim-log math is part of the optional Python simulation;
         # record it unverified, do not block the Foundry proof.
@@ -2144,15 +2482,34 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     }
     boss_res = await run_b2_boss(comms_for(comms, 10), boss_payload)
     _wp(bounty, 10, "consensus",
-        inputs={"poc_hash": _poc_hash(poc_code),
-                "trial_count": len(triple_run_results),
-                "math_verified": math_verified},
-        work=["Boss consensus over real trial results"],
-        output={"verdict": boss_res.get("verdict"),
-                "consensus_passed": boss_res.get("consensus_passed"),
-                "trials_passed": boss_res.get("trials_passed"),
-                "error": boss_res.get("error") or ""},
-        status="error" if boss_res.get("error") else "ran")
+        sources={"trial_results":
+                 f"{len(triple_run_results)} Watchdog trial(s)",
+                 "accountant_math": math_reason,
+                 "foundry": (foundry_res or {}).get("stage")},
+        verification_method={
+            "consensus": "real trial results only; no fabricated "
+                         "runs; verified consensus hash required"},
+        records={
+            "poc_hash": _poc_hash(poc_code),
+            "trials": triple_run_results,
+            "math_verified": math_verified,
+            "accountant": accountant_res,
+            "watchdog_trials_passed":
+                watchdog_res.get("trials_passed"),
+        },
+        checks=[{
+            "check": "consensus over recorded trials",
+            "result": (f"{boss_res.get('trials_passed')}/"
+                       f"{boss_res.get('consensus_trials')}"),
+            "error": boss_res.get("error") or "",
+        }],
+        outcome={"verdict": boss_res.get("verdict"),
+                 "consensus_passed":
+                     boss_res.get("consensus_passed"),
+                 "trials_passed": boss_res.get("trials_passed"),
+                 "verified_consensus_hash":
+                     boss_res.get("verified_consensus_hash"),
+                 "error": boss_res.get("error") or ""})
     chain.record(10, "consensus", {
         "verdict": boss_res.get("verdict"),
         "trials_passed": boss_res.get("trials_passed"),
@@ -2364,12 +2721,36 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         chain.record(9, "format_package", {
             "submission_ready": broadcaster_res.get("submission_ready")})
         _wp(bounty, 9, "format_package",
-            inputs={"poc_hash": _poc_hash(poc_code),
-                    "severity": bounty.get("severity")},
-            work=["formatted PASS package for Fleet 1 (internal only)"],
-            output={"submission_ready": broadcaster_res.get("submission_ready"),
-                    "formatted_submission_hash": _poc_hash(
-                        broadcaster_res.get("formatted_submission") or "")})
+            sources={"draft": "specialist draft + Boss verdict",
+                     "program_url": header["program_url"]},
+            verification_method={
+                "format": "PASS package rendered from header fields "
+                          "(real program URL/date/target/chain); "
+                          "internal only, never a platform"},
+            records={
+                "poc_hash": _poc_hash(poc_code),
+                "severity": bounty.get("severity"),
+                "finding_severity_basis":
+                    bounty.get("finding_severity_basis"),
+                "program_max_payout_usd":
+                    bounty.get("program_max_payout_usd"),
+                "estimated_payout": None,
+                "target_address": header["target_address"],
+                "chain": chain_label(target, analysis),
+                "chain_id": target.get("chain_id"),
+                "formatted_submission_bytes": len(
+                    str(broadcaster_res.get("formatted_submission")
+                        or "").encode("utf-8")),
+            },
+            checks=[{
+                "check": "package submission-ready for Fleet 1",
+                "result": str(broadcaster_res.get("submission_ready")),
+            }],
+            outcome={
+                "submission_ready":
+                    broadcaster_res.get("submission_ready"),
+                "formatted_submission_hash": _poc_hash(
+                    broadcaster_res.get("formatted_submission") or "")})
     except Exception as e:
         return await _stage_outcome(
             comms, bounty, target,
@@ -2419,13 +2800,30 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "status": closer_res.get("status"),
         "error": closer_res.get("error")})
     _wp(bounty, 11, "scope_gate",
-        inputs={"poc_hash": _poc_hash(poc_code),
-                "state_history": list(state_history)},
-        work=["Closer program-guideline/scope check before Neon"],
-        output={"status": closer_res.get("status"),
-                "error": closer_res.get("error") or "",
-                "guideline_check": closer_res.get("guideline_check")},
-        status="error" if closer_res.get("error") else "ran")
+        sources={"program_url": bounty.get("platform_url") or "",
+                 "scope": "program-published in-scope addresses"},
+        verification_method={
+            "guideline_check": "program guidelines + scope "
+                               "membership before Neon staging",
+            "destination": "Neon for Fleet 1 only; never a platform"},
+        records={
+            "poc_hash": _poc_hash(poc_code),
+            "state_history": list(state_history),
+            "in_scope_addresses":
+                target.get("in_scope_addresses") or [],
+            "target_address": analysis.get("target_address")
+            or target.get("contract_address") or "",
+            "guideline_check": closer_res.get("guideline_check"),
+        },
+        checks=[{
+            "check": "program guideline/scope gate",
+            "result": str(closer_res.get("status")),
+            "error": closer_res.get("error") or "",
+        }],
+        outcome={"status": closer_res.get("status"),
+                 "error": closer_res.get("error") or "",
+                 "guideline_check":
+                     closer_res.get("guideline_check")})
     if closer_res.get("error") or closer_res.get("status") != "PENDING_FLEET1_REVIEW":
         return await _stage_outcome(
             comms, bounty, target,
@@ -2440,8 +2838,17 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         )
 
     # Work-proof completeness gate before final seal (all 1-11).
-    work_proof = _wp_block(bounty, target, analysis, poc_code=poc_code,
-                           reason="PASS path", routed_specialist_id=agent_id)
+    work_proof = _wp_block(
+        bounty, target, analysis, poc_code=poc_code,
+        reason="PASS path", routed_specialist_id=agent_id,
+        trials=triple_run_results,
+        formatted_submission=broadcaster_res.get(
+            "formatted_submission") or "",
+        fleet2_outcome=PASS, math_verified=math_verified,
+        math_reason=math_reason,
+        sandbox_build_hash=watchdog_res.get("sandbox_build_hash"),
+        sandbox_destruction_hash=watchdog_res.get(
+            "sandbox_destruction_hash"))
     _wp_summary = (
         f"work-proof {work_proof['verification_status']}: "
         f"{work_proof['verified_count']} verified, "
