@@ -249,6 +249,21 @@ def verified_structured_scope(obj):
             is True and e.get("address") and e.get("chain_id")]
 
 
+def verified_source_scope(obj):
+    """Entries with verified source (Sourcify/Routescan/Blockscout,
+    Fix31). Repo OR verified source = eligible; unknown (e.g.
+    Blockscout 403) never counts, and never reads as unverified."""
+    seen, out = set(), []
+    for e in structured_scope_of(obj):
+        if (e.get("source_verification") or {}).get("status") != "verified":
+            continue
+        key = (e.get("chain_id"), str(e.get("address")).lower())
+        if key in seen or not e.get("address") or not e.get("chain_id"):
+            continue
+        seen.add(key); out.append(e)
+    return out
+
+
 def match_specialist(bounty):
     """Scanner-side capability match from what the program asks for.
 
@@ -290,6 +305,7 @@ def match_specialist(bounty):
                     "reason": (f"scope/type matches Agent {agent_id} "
                                f"{cap['label']} ({', '.join(distinctive[:3])})")}
     if verified_structured_scope(bounty) or \
+            verified_source_scope(bounty) or \
             vuln == "smart_contract_audit" or \
             _contains_any(text, _EVM_MARKERS):
         return {"agent_id": 7, "specialist": "minter",
@@ -386,7 +402,9 @@ def preflight_doability(bounty, target, match=None):
         # a real target surface with no repo/source files required
         # at intake. Unverified addresses do not qualify.
         verified = verified_structured_scope(bounty) or \
-            verified_structured_scope(target)
+            verified_structured_scope(target) or \
+            verified_source_scope(bounty) or \
+            verified_source_scope(target)
         if verified:
             names = ", ".join(
                 f"{e.get('name') or 'contract'} {e['address']} "

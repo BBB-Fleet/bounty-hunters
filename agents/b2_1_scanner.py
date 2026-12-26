@@ -65,7 +65,8 @@ from core.target_intake import (
     _extract_addresses, match_org_repo, scope_repo_candidates,
     verify_repo_source)
 from core.doability import (
-    match_specialist, route_by_source, verified_structured_scope)
+    match_specialist, route_by_source, verified_source_scope,
+    verified_structured_scope)
 from core.scanner_scope import (
     normalize_structured_scope, structured_scope as _structured_scope)
 from core.bounty_issue import parse_issue_url, pick_bounty_issue
@@ -209,6 +210,18 @@ def solvability_score(bounty: dict) -> float:
 def attemptable_reason(bounty: dict) -> str:
     """Why a listing is/isn't attemptable (for skip logs + payloads)."""
     bounty = bounty or {}
+    vsrc = verified_source_scope(bounty)
+    if vsrc and (bounty.get("platform_url")
+                 or bounty.get("program_url") or bounty.get("bounty_url")):
+        match = bounty.get("specialist_match") or match_specialist(bounty)
+        if match.get("agent_id"):
+            providers = ", ".join(sorted({
+                str((e.get("source_verification") or {}).get("provider"))
+                for e in vsrc}))
+            return (f"attemptable verified-source: {len(vsrc)} "
+                    f"in-scope contract(s) with verified source "
+                    f"({providers}; repo not required) + "
+                    f"{match.get('reason') or 'specialist matched'}")
     if not _github_repo_url(bounty.get("repo_url") or ""):
         verified = verified_structured_scope(bounty)
         if verified and (bounty.get("platform_url")
@@ -294,7 +307,10 @@ def is_attemptable(bounty: dict) -> bool:
             bounty.get("repo_source_verified"):
         return True
     # Fix29 address-only: verified structured scope, no repo.
-    return bool(verified_structured_scope(bounty))
+    # Fix31: verified source (Sourcify/Routescan/Blockscout) also
+    # qualifies — repo OR verified source, no contradiction.
+    return bool(verified_structured_scope(bounty)
+                or verified_source_scope(bounty))
 
 
 def apply_source_verification(bounty: dict, verification: dict,
@@ -357,7 +373,8 @@ def apply_source_verification(bounty: dict, verification: dict,
         bounty["specialist_route_note"] = route_note
     bounty["specialist_match"] = match
     if bounty["repo_source_verified"] or \
-            verified_structured_scope(bounty):
+            verified_structured_scope(bounty) or \
+            verified_source_scope(bounty):
         bounty["assigned_specialist"] = match.get("specialist")
         bounty["assigned_agent_id"] = match.get("agent_id")
     else:
@@ -1478,6 +1495,39 @@ async def _fetch_hackenproof(session, api_url, tier_name, reason, platform_key):
     return programs
 
 
+async def _enrich_verified_source_and_dataset(bounties):
+    """Fix31: verified-source checks + dataset shown work."""
+    from core.scanner_dataset import (build_dataset,
+                                      enrich_verified_source)
+    try:
+        checked = await asyncio.to_thread(
+            enrich_verified_source, bounties)
+    except Exception as e:
+        _log(f"verified-source enrichment failed ({type(e).__name__})")
+        checked = 0
+    for b in bounties:
+        b["specialist_match"] = match_specialist(b)
+        if b.get("repo_source_verified") or \
+                verified_structured_scope(b) or \
+                verified_source_scope(b):
+            b["assigned_specialist"] = \
+                b["specialist_match"].get("specialist")
+            b["assigned_agent_id"] = \
+                b["specialist_match"].get("agent_id")
+        b["attemptable"] = is_attemptable(b)
+        b["attemptable_reason"] = attemptable_reason(b)
+        b["picked"] = b["attemptable"]
+    dataset = build_dataset(bounties, SOURCE_HEALTH)
+    LAST_SCAN_REPORT["bounties_onchain_data"] = dataset
+    LAST_SCAN_REPORT["platform_totals"] = dataset["platform_totals"]
+    _log(f"verified-source: {checked} contract(s) checked; dataset "
+         f"{dataset['summary']['program_count']} programs / "
+         f"{dataset['summary']['contract_count']} contracts; "
+         f"repo-or-verified-source programs "
+         f"{dataset['summary']['repo_or_verified_source']['programs_repo_or_verified_source']}")
+    return dataset
+
+
 async def _enrich_scope_onchain(bounties):
     """Fix28: picked bounties get FULL scope+onchain handoff record.
 
@@ -1525,7 +1575,8 @@ async def _enrich_scope_onchain(bounties):
             # scope is known (address-only path included).
             b["specialist_match"] = match_specialist(b)
             if b.get("repo_source_verified") or \
-                    verified_structured_scope(b):
+                    verified_structured_scope(b) or \
+                    verified_source_scope(b):
                 b["assigned_specialist"] = \
                     b["specialist_match"].get("specialist")
                 b["assigned_agent_id"] = \
@@ -1732,7 +1783,8 @@ def normalize_bounty(raw, platform_key, url):
     bounty["repo_source_reason"] = str(raw.get("repo_source_reason") or "")
     bounty["rejected_repos"] = list(raw.get("rejected_repos") or [])
     if bounty["repo_source_verified"] or \
-            verified_structured_scope(bounty):
+            verified_structured_scope(bounty) or \
+            verified_source_scope(bounty):
         bounty["assigned_specialist"] = \
             bounty["specialist_match"].get("specialist")
         bounty["assigned_agent_id"] = \
@@ -2008,6 +2060,7 @@ async def scrape_master_sources(market_summary=None):
         normalized.append(bounty)
 
     await _enrich_scope_onchain(normalized)
+    await _enrich_verified_source_and_dataset(normalized)
     # Tree-verify candidate repos before assignment/ordering: a
     # policy/docs-only repo never becomes attemptable (Grafana).
     await _verify_attemptable_repos(normalized)
@@ -2075,6 +2128,7 @@ async def run(comms=None, context=None):
                 seen.add(b["bounty_id"])
                 deduped.append(b)
             await _enrich_scope_onchain(deduped)
+            await _enrich_verified_source_and_dataset(deduped)
             await _verify_attemptable_repos(deduped)
             bounties = order_attemptable_pool(deduped, MAX_SCAN_RESULTS)
         else:

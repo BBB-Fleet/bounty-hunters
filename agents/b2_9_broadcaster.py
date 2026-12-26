@@ -1,11 +1,11 @@
 """
 BBB Fleet 2: Bounty Hunters — Agent 9: Broadcaster
 ==================================================================================
-Fix25 (Blade Dec 20 2026): what the Broadcaster posts is Fleet 2
-status/findings summaries to Neon / the dashboard payload ONLY —
-never to any external platform. It also helps the Scanner during
-discovery (enrichment summaries per listing) and formats the
-PASS package markdown for Fleet 1 / Blade (who submits by hand).
+Fix32 (Blade Dec 26 2026): the Broadcaster helps verify
+sources / find more sources for specialists 3-8, and what it
+posts is Fleet 2 status/findings summaries to Neon / dashboard
+ONLY — never external. It also formats the PASS package
+markdown for Fleet 1 / Blade (who submits by hand).
 Ensures report layout strictly matches official platform submission standards:
 - Immunefi Standard Layout (Title, Target, Severity, Impact, Vulnerability Description, Steps to Reproduce, PoC, Remediation)
 - Code4rena / Sherlock Contest Format (Griefing/Exploit Proof, Vulnerability Detail, Executable PoC, Mitigation)
@@ -465,6 +465,12 @@ def discovery_enrichment(bounty: dict) -> dict:
     }
 
 
+def verify_sources(bounties: list, dataset: dict = None) -> dict:
+    """Broadcaster role: verify sources / find more sources."""
+    from core.role_pipeline import broadcaster_verify_sources
+    return broadcaster_verify_sources(bounties, dataset)
+
+
 def status_summary(outcomes: list) -> dict:
     """Fleet 2 status/findings summary for Neon/dashboard only.
     Counts the four Fleet 2 outcomes; never an external post."""
@@ -494,6 +500,9 @@ async def run(comms=None, context: dict = None) -> dict:
     print(f"[{AGENT_NAME}] Phase 6: PLATFORM SUBMISSION FORMATTING started...")
 
     payload = context or {}
+    if payload.get("phase") in ("verify_sources", "find_sources"):
+        return verify_sources(payload.get("bounties") or [],
+                              payload.get("dataset"))
     if payload.get("phase") == "discovery":
         return {"agent_id": AGENT_ID, "agent_name": AGENT_NAME,
                 "enrichment": [discovery_enrichment(b)

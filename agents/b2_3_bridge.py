@@ -1045,3 +1045,23 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
+
+
+def pick_from_dataset(bounties, dataset=None):
+    """Specialist role (Blade Dec 26): receives the WHOLE Scanner
+    dataset (agents 3-8), verifies every program, picks its own
+    work. Accountant gets no dataset and assigns nothing."""
+    from core.role_pipeline import specialist_verify_and_pick
+    result = specialist_verify_and_pick(bounties, dataset)
+    mine = [p for p in result["picks"]
+            if p.get("picked_by_agent_id") == AGENT_ID]
+    return {"agent_id": AGENT_ID, "agent_name": AGENT_NAME,
+            "dataset_hash": result["dataset_hash"],
+            "dataset_program_count": len(
+                result["dataset"].get("programs") or []),
+            "recipient_agent_ids": result["recipient_agent_ids"],
+            "accountant_recipient": False,
+            "verified_program_ids": [
+                v["bounty_id"] for v in result["picks"]],
+            "picked": mine,
+            "all_picks": result["picks"]}

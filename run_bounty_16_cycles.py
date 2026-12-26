@@ -9,35 +9,29 @@ schedules these runs; each run picks up where the last left off via
 the ledger-tracked 5-try cap, and rows are written per attempt as
 each completes):
 
-Fix25 (Blade Dec 20 2026) — 11 agents, no Agent 12, no Agent 99.
-Each agent does its own SHA-256 after each move, chained
-(core/agent_chain.py). Hashing/sealing = Accountant + Boss +
-Watchdog. Verified 3 times by Boss, Accountant, Closer; the Closer
-submits the final result to Neon. Fleet 2 NEVER denies: outcomes
-are PASS / POSSIBLE / UNSURE / MORE_RESEARCH_REQUIRED only.
-Fleet 1 is the approval and denial side.
+Fix32 (Blade Dec 26 2026) — 11 agents, no Agent 12, no Agent 99.
+Accountant does NOT get the dataset and assigns nothing.
+Specialists 3-8 get the WHOLE Scanner dataset; specialists
+verify, pick, and work it to find bugs. Watchdog is security:
+no data leak when running the PoC, no public-info leak from the
+specialist. Broadcaster helps verify sources / find more.
+Accountant + Boss + Watchdog check math, verify work, sealed.
+Closer + Watchdog verify submittable-info completion and make
+sure it all gets to Neon for Fleet 1. Fleet 2 NEVER denies.
 
 Phase 0: Practice cycle (real Damn Vulnerable DeFi target, real specialist run)
-Phase 1: Scanner (Agent 1) checks all 12 bounty sites, ranks with
-  Fleet 1 real-world market data; Broadcaster (9) + Closer (11) help
-Phase 2: Accountant (Agent 2) hands out/assigns bounties to agents
-  3-8; specialists 3-7 decide which to do, run them, draft the PoC
+Phase 1: Scanner (1) checks all 12 bounty sites, builds dataset
+Phase 1b: Broadcaster (9) verifies sources / finds more sources
+Phase 2: Specialists 3-8 receive WHOLE dataset, verify + pick
 Phase 3: Specialist authoring (3 Bridge / 4 Lender / 5 Gas /
-  6 Solana / 7 Minter)
-Phase 4: Watchdog (Agent 8) — hardcore asset/fleet-wallet security,
-  sandbox/scope containment (address scope, or repo scope: pinned
-  commit + in-scope target path, no addresses required),
-  security-validates drafts, runs PoC x3
-Phase 4b: Accountant verifies math on the real trial logs
-Phase 5: Boss (Agent 10) — triple-run consensus, no fabricated defaults
-Fix29: on EVM source Foundry is the PRIMARY gate and runs before the
-  Python-simulation gates; a verified Foundry proof (3/3 on real
-  source at the pinned commit) makes the Python simulation optional.
-  Required-but-unverified Foundry cannot be passed by sim alone.
-Phase 6: Broadcaster (Agent 9) — formats PASS package; posts Fleet 2
-  status/findings summaries to Neon/dashboard only, never external
-Phase 7: Closer (Agent 11) — final scope gate, 3rd verification,
-  submits final result to Neon (fail-closed on missing hash)
+  6 Solana / 7 Minter); Watchdog (8) leak-security on output
+Phase 4: Watchdog sandbox/scope containment, runs PoC x3
+Phase 4b: Accountant verifies math on real trial logs
+Phase 5: Boss (10) triple-run consensus, no fabricated defaults
+Fix29: Foundry is PRIMARY EVM gate before Python-sim gates.
+Phase 6: Broadcaster formats PASS package, Neon/dashboard only
+Phase 7: Accountant+Boss+Watchdog math/work/sealed check;
+  Closer+Watchdog completion check; Closer submits to Neon
 
 Fail-closed for PASS: PENDING_FLEET1_REVIEW only when Boss 3-trial
 consensus, Accountant math, Watchdog containment and Closer scope
@@ -64,19 +58,23 @@ from agents.b2_1_scanner import (
     LAST_SCAN_REPORT,
                                  run as run_b2_scanner)  # Agent 1:  Scanner
 from agents.b2_2_accountant import (
-    run as run_b2_accountant, validate_evm_math,
-    assign_bounties)  # Agent 2: Accountant
+    run as run_b2_accountant, validate_evm_math)  # Agent 2: Accountant (no dataset)
 from agents.b2_3_bridge import run as run_b2_bridge             # Agent 3:  Bridge Specialist
 from agents.b2_4_lender import run as run_b2_lender             # Agent 4:  Lender Specialist
 from agents.b2_5_gas_requester import run as run_b2_gas         # Agent 5:  Gas Requester
 from agents.b2_6_solana_ghost import run as run_b2_solana       # Agent 6:  Solana Ghost
 from agents.b2_7_minter import run as run_b2_minter             # Agent 7:  Minter Specialist
 from agents.b2_8_watchdog import (
-    run as run_b2_watchdog, security_validate_draft)  # Agent 8: Watchdog
+    security_gate as watchdog_security_gate,
+    security_validate_draft,
+    leak_validate_package)  # Agent 8: Watchdog security gate only
 from agents.b2_9_broadcaster import (
-    run as run_b2_broadcaster, status_summary)  # Agent 9: Broadcaster
+    run as run_b2_broadcaster, status_summary,
+    verify_sources as broadcaster_verify_sources)  # Agent 9
 from agents.b2_10_boss import run as run_b2_boss                # Agent 10: Boss
-from agents.b2_11_closer import run as run_b2_closer            # Agent 11: Closer (submits to Neon)
+from agents.b2_11_closer import (
+    run as run_b2_closer,
+    verify_completion as closer_watchdog_verify_completion)  # Agent 11
 
 from core.bounty_comms import BountyComms
 from core.bounty_shared_config import SPECIALIST_MAPPING, ATTEMPT_EPOCH
@@ -100,6 +98,10 @@ from core.agent_chain import (
     AGENT_NAMES, AgentHashChain, seal_package, triple_verify,
     verify_chain)
 from core.work_proof import make_work_proof, finalize_work_proofs
+from core.role_pipeline import (
+    ROLE_DESIGN, handoff_dataset_to_specialists,
+    specialist_execute_poc, specialist_verify_and_pick,
+    specialist_verify_foundry, trio_check_math_work_seal)
 from core.fleet2_outcome import (
     PASS, POSSIBLE, UNSURE, MORE_RESEARCH_REQUIRED,
     classify_fleet2_outcome, pass_outcome, OUTCOME_FIELD_KEYS)
@@ -204,6 +206,8 @@ def _scanner_work(bounty, target):
             "listed_in_official_scope": True,
             "onchain_verification":
                 entry.get("onchain_verification") or {},
+            "source_verification":
+                entry.get("source_verification") or {},
         })
     if not contracts:
         code_on_chain = target.get("code_on_chain") or {}
@@ -277,6 +281,9 @@ def _scanner_work(bounty, target):
                      "scope; explorer host checked",
             "source": "repo tree fetched at pinned commit; "
                       "supported source files inventoried",
+            "verified_source": "Sourcify v2 (all chains), Routescan "
+                               "(ETH/AVAX), Blockscout; 403 = "
+                               "unknown, not unverified",
         },
         "records": {
             "dataset": "Fleet 2 Scanner pick: program, published "
@@ -287,6 +294,12 @@ def _scanner_work(bounty, target):
             "purpose": "Show Scanner's actual acquired data and "
                        "checks for this attempt; no exploit data.",
             "programs": [program],
+            "platform_totals":
+                (LAST_SCAN_REPORT.get("bounties_onchain_data") or {})
+                .get("platform_totals") or {},
+            "bounties_onchain_data_summary":
+                (LAST_SCAN_REPORT.get("bounties_onchain_data") or {})
+                .get("summary") or {},
             "summary": {
                 "program_count": 1,
                 "platform": program["platform"],
@@ -312,7 +325,8 @@ def _scanner_work(bounty, target):
             "platform": program["platform"],
             "passed_downstream":
                 "program + scope contracts + source inventory "
-                "to Accountant/specialist",
+                "whole dataset to specialists 3-8 (Accountant "
+                "does not get the dataset)",
         },
     }
 
@@ -371,6 +385,98 @@ def _wp_block(bounty, target=None, analysis=None, poc_code="",
         not_run_reason=reason,
         routed_specialist_id=routed_specialist_id
         or bounty.get("assigned_agent_id"))
+
+
+def _record_role_work(bounty, pool=None, dataset=None):
+    """Fix32 shown work: Broadcaster source verification, then
+    specialists 3-8 verify/pick from the WHOLE dataset.
+    Accountant receives no dataset and assigns nothing.
+    Idempotent per attempt via bounty flags."""
+    if bounty.get("_role_work_recorded"):
+        return bounty.get("_role_handoff") or {}
+    pool = pool or bounty.get("_scanner_pool") or [bounty]
+    dataset = (dataset or bounty.get("_scanner_dataset")
+               or LAST_SCAN_REPORT.get("bounties_onchain_data"))
+    broadcaster = broadcaster_verify_sources(pool, dataset)
+    handoff = handoff_dataset_to_specialists(pool, dataset)
+    picked = specialist_verify_and_pick(pool, handoff["dataset"])
+    # specialist_verify_and_pick annotates the pool bounty objects;
+    # if this bounty is a normalized copy, carry its pick across.
+    for item in pool:
+        if isinstance(item, dict) and item.get("bounty_id") == \
+                bounty.get("bounty_id"):
+            for key in ("broadcaster_source_check", "specialist_pick",
+                        "specialist_dataset_hash",
+                        "specialist_dataset_recipients",
+                        "assigned_agent_id", "assigned_specialist",
+                        "specialist_match"):
+                if item.get(key) not in (None, "", {}, []):
+                    bounty[key] = item[key]
+            break
+    bounty["accountant_gets_dataset"] = False
+    bounty.pop("accountant_assignment", None)
+    bounty["_scanner_dataset"] = handoff["dataset"]
+    bounty["_role_handoff"] = {
+        "broadcaster": broadcaster, "handoff": handoff,
+        "specialist_picks": picked}
+    bounty["_role_work_recorded"] = True
+    check = bounty.get("broadcaster_source_check") or {}
+    _wp(bounty, 9, "verify_sources_find_more",
+        sources={"dataset_hash": handoff["dataset_hash"],
+                 "source_urls": check.get("source_urls") or []},
+        verification_method={
+            "sources": "every source URL in Scanner records; "
+                       "repo OR verified-source eligibility; "
+                       "additional repo/explorer/scope/provider "
+                       "sources named, missing named"},
+        records=check,
+        checks=[{
+            "check": "sources verified / more sources found",
+            "result": (f"{check.get('source_url_count', 0)} source "
+                       f"URL(s), {len(check.get('additional_sources_found') or [])} "
+                       "additional, eligible="
+                       f"{check.get('eligible_repo_or_verified_source')}"),
+            "missing_sources": check.get("missing_sources") or [],
+        }],
+        outcome=broadcaster["outcome"])
+    pick = bounty.get("specialist_pick") or {}
+    for agent_id in range(3, 9):
+        mine = [x for x in picked["picks"]
+                if x.get("picked_by_agent_id") == agent_id]
+        verification = next(
+            (v for v in pick.get("specialist_verifications") or []
+             if v.get("agent_id") == agent_id), {})
+        _wp(bounty, agent_id, "verify_pick_whole_dataset",
+            sources={"dataset_hash": handoff["dataset_hash"],
+                     "dataset_recipients":
+                         handoff["recipient_agent_ids"],
+                     "accountant_recipient": False},
+            verification_method={
+                "dataset": "specialist received WHOLE Scanner "
+                           "dataset; verified every program; "
+                           "eligibility repo OR verified source; "
+                           "picked own work (Watchdog security)"},
+            records={
+                "dataset_program_count": handoff["program_count"],
+                "dataset_contract_count": handoff["contract_count"],
+                "this_bounty_verification": verification,
+                "picked_bounty_ids": [x.get("bounty_id") for x in mine],
+                "this_bounty_pick": pick,
+            },
+            checks=[{
+                "check": "whole dataset verified; own pick made",
+                "result": (f"verified {handoff['program_count']} "
+                           f"program(s); picked {len(mine)}; "
+                           "this bounty picked_by="
+                           f"{pick.get('picked_by_agent_id')}"),
+            }],
+            outcome={
+                "picked_bounty_ids": [x.get("bounty_id") for x in mine],
+                "author_agent_id": pick.get("author_agent_id"),
+                "passed_downstream": (
+                    "specialist works picked dataset program; "
+                    "Accountant assigned nothing")})
+    return bounty["_role_handoff"]
 
 
 # ─── Helper: Step summary (GitHub Actions) ──────────────────────────────
@@ -652,7 +758,23 @@ def normalize_scanner_output(scanner_result) -> list[dict]:
             "rejected_repos": list(b.get("rejected_repos") or []),
             "fleet1_market_data": b.get("fleet1_market_data") or {},
             "discovery_help": b.get("discovery_help") or {},
-            "accountant_assignment": b.get("accountant_assignment") or {},
+            # Fix32 role records survive normalization.
+            "broadcaster_source_check":
+                b.get("broadcaster_source_check") or {},
+            "specialist_pick": b.get("specialist_pick") or {},
+            "specialist_dataset_hash":
+                b.get("specialist_dataset_hash") or "",
+            "specialist_dataset_recipients":
+                list(b.get("specialist_dataset_recipients") or []),
+            "accountant_gets_dataset": False,
+            # Fix31: structured scope + dataset record must survive
+            # normalization or the loop gate re-check loses the
+            # verified-source/address-only verdict Scanner made.
+            "platform": b.get("platform") or "",
+            "program_slug": b.get("program_slug") or "",
+            "scope_url": b.get("scope_url") or "",
+            "structured_scope": list(b.get("structured_scope") or []),
+            "scope_onchain": b.get("scope_onchain"),
             "raw": b,
         }
         normalized.append(norm)
@@ -1180,12 +1302,9 @@ async def _stage_outcome(comms: BountyComms, bounty: dict, target: dict, reason:
                         scope_check: dict = None) -> dict:
     """Stage a complete non-PASS Fleet 2 outcome row for one attempt.
 
-    Fix25: Fleet 2 NEVER denies. The outcome is POSSIBLE / UNSURE /
-    MORE_RESEARCH_REQUIRED (theory with no PoC = UNSURE; scope
-    unverifiable / cap kill = MORE_RESEARCH_REQUIRED), verified 3
-    times by Boss, Accountant and Closer (each own chained SHA-256),
-    and submitted to Neon by the Closer for Fleet 1 — the approval/
-    denial side — to decide. Never submitted to a platform.
+    Fix32: Fleet 2 NEVER denies. Accountant+Boss+Watchdog check
+    math/work/sealed; Closer+Watchdog verify completion; Closer
+    submits all of it to Neon for Fleet 1. Never a platform.
     """
     bounty_id = bounty.get("bounty_id") or "UNKNOWN"
     gate_reason = reason
@@ -1247,9 +1366,7 @@ async def _stage_outcome(comms: BountyComms, bounty: dict, target: dict, reason:
         fleet2_outcome=fleet2_outcome)
     repo_url = bounty.get("repo_url") or (target or {}).get("repo_url") or ""
     program_max = bounty.get("program_max_payout_usd")
-    # Fix25: per-agent hash chain + verified 3 times (Boss,
-    # Accountant, Closer — three distinct chained hashes), then the
-    # Closer submits the final result to Neon.
+    # Per-agent hash chain; trio + completion below.
     chain = _chain_for(bounty)
     if not chain.entries:
         chain.record(1, "scan_pick",
@@ -1259,6 +1376,21 @@ async def _stage_outcome(comms: BountyComms, bounty: dict, target: dict, reason:
     # Work-proof completeness gate (all agents 1-11) BEFORE sealing:
     # triple verification now records the ACTUAL verification state,
     # not canned check strings.
+    _record_role_work(bounty)
+    leak_check = leak_validate_package({
+        "poc_code": stored_poc, "formatted_submission": formatted,
+        "specialist_output": str(specialist_summary)})
+    _wp(bounty, 8, "leak_security_check",
+        sources={"fields": [c["field"] for c in leak_check["checked_fields"]]},
+        verification_method={
+            "leak_scan": "Watchdog security: secret/env/network/"
+                         "public-disclosure/platform-submission "
+                         "patterns; values redacted, hash only"},
+        records=leak_check,
+        checks=[{"check": "no data/public-info leak",
+                 "result": str(leak_check["clean"]),
+                 "findings": leak_check["findings"]}],
+        outcome=leak_check["outcome"])
     work_proof = _wp_block(
         bounty, target, src_analysis, poc_code=stored_poc,
         reason=gate_reason, trials=trials,
@@ -1273,13 +1405,25 @@ async def _stage_outcome(comms: BountyComms, bounty: dict, target: dict, reason:
         f"{work_proof['mismatch_count']} mismatch of "
         f"{len(work_proof['agents'])} agent records; "
         f"{len(trials)} trial(s) recorded")
+    trio = trio_check_math_work_seal(
+        math_verified=None,
+        math_reason="non-PASS staging: no PASS math gate claimed",
+        work_proof=work_proof, seal={}, chain_entries=chain.entries,
+        leak_check=leak_check)
+    completion = closer_watchdog_verify_completion(
+        bounty=bounty, target=target, analysis=src_analysis,
+        poc_code=stored_poc, formatted_submission=formatted,
+        trial_results=trials, severity="UNKNOWN",
+        work_proof=work_proof, seal={}, leak_check=leak_check,
+        guideline_check=scope_check)
     verifications = triple_verify(chain, {
         "bounty_id": bounty_id, "fleet2_outcome": fleet2_outcome,
         "poc_hash": _poc_hash(stored_poc), "reason": gate_reason,
         "attempt_count": attempt_count,
         "work_proof_hash": work_proof["work_proof_hash"],
         "verification_status": work_proof["verification_status"],
-    }, checks={10: _wp_summary, 2: _wp_summary, 11: _wp_summary})
+        "trio": trio, "completion": completion,
+    }, checks={2: _wp_summary, 10: _wp_summary, 8: _wp_summary})
     payload = {
         "bounty": _payload_bounty(bounty),
         "target": _payload_target(target),
@@ -1348,6 +1492,16 @@ async def _stage_outcome(comms: BountyComms, bounty: dict, target: dict, reason:
         "repeat_of_try": repeat_of_try,
         "formatted_submission": formatted,
         "triple_verification": verifications,
+        "role_design": ROLE_DESIGN,
+        "broadcaster_source_check":
+            bounty.get("broadcaster_source_check") or {},
+        "specialist_pick": bounty.get("specialist_pick") or {},
+        "specialist_dataset_hash":
+            bounty.get("specialist_dataset_hash") or "",
+        "accountant_gets_dataset": False,
+        "watchdog_leak_check": leak_check,
+        "trio_math_work_seal": trio,
+        "closer_watchdog_completion": completion,
         "work_proof": work_proof,
         "work_proof_hash": work_proof["work_proof_hash"],
         "verification_status": work_proof["verification_status"],
@@ -1487,6 +1641,7 @@ async def run_practice_cycle(comms: BountyComms) -> None:
         }
         target = resolve_target(bounty)
         bounty["_work_proofs"] = []
+        _record_role_work(bounty)
         _wp(bounty, 1, "practice_scan_pick",
             **_scanner_work(bounty, target))
         intel = {
@@ -1521,6 +1676,8 @@ async def run_practice_cycle(comms: BountyComms) -> None:
             "bounty": bounty,
             "target": target,
             "intel": intel,
+            "scanner_dataset": bounty.get("_scanner_dataset"),
+            "specialist_pick": bounty.get("specialist_pick"),
         })
         target["analysis"] = specialist_res.get("analysis") or {}
         intel["analysis"] = target["analysis"]
@@ -1565,6 +1722,53 @@ async def run_practice_cycle(comms: BountyComms) -> None:
                      "target_file": _analysis.get("target_file") or "",
                      "target_function":
                          _analysis.get("target_function") or ""})
+        # Blade Dec 26: practice specialist also RUNS the PoC it
+        # picked, after Watchdog leak/security gate. Non-blocking:
+        # gate refusal / no PoC is recorded honestly.
+        _practice_poc = (_analysis.get("simulation_poc")
+                         or specialist_res.get("poc_code") or "")
+        if str(_practice_poc).strip():
+            _practice_payload = {
+                "bounty": bounty, "target": target,
+                "poc": _practice_poc,
+                "draft": specialist_res.get("draft") or "",
+                "hypothesis": _analysis.get("hypothesis") or "",
+                "telemetry": {"repo_url": target.get("repo_url")
+                              or bounty.get("repo_url")}}
+            _practice_gate = watchdog_security_gate(_practice_payload)
+            _wp(bounty, 8, "practice_watchdog_security_gate",
+                sources={"poc_artifact": "practice specialist draft"},
+                verification_method={
+                    "gate": "scope + draft + leak; Watchdog "
+                            "executes no trials"},
+                records=_practice_gate,
+                checks=[{"check": "Watchdog gate passed",
+                         "result": str(_practice_gate["gate_passed"]),
+                         "error": _practice_gate.get("error") or ""}],
+                outcome={"gate_passed": _practice_gate["gate_passed"],
+                         "trials_executed_by_watchdog": 0})
+            _practice_exec = await specialist_execute_poc(
+                agent_id, _practice_payload, _practice_gate)
+            _wp(bounty, agent_id, "practice_execute_poc_trials",
+                sources={"poc_artifact": "practice specialist draft",
+                         "watchdog_gate_passed":
+                             _practice_gate["gate_passed"]},
+                verification_method={
+                    "trials": "picking specialist sandbox execution "
+                              "after Watchdog gate"},
+                records=_practice_exec,
+                checks=[{"check": "specialist practice trials",
+                         "result": (
+                             f"{_practice_exec.get('trials_passed')}/"
+                             f"{_practice_exec.get('executed_trials')}"),
+                         "executor_agent_id": agent_id,
+                         "error": _practice_exec.get("error") or ""}],
+                outcome={"executor_agent_id": agent_id,
+                         "trials_passed":
+                             _practice_exec.get("trials_passed"),
+                         "executed_trials":
+                             _practice_exec.get("executed_trials"),
+                         "error": _practice_exec.get("error") or ""})
         _wp(bounty, 10, "practice_boss_evaluation",
             sources={"specialist_findings":
                      f"{len(str(findings).encode('utf-8'))} bytes "
@@ -1615,12 +1819,13 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
                               prior_attempts: list = None) -> dict:
     """
     Runs full Fleet 2 pipeline for a single bounty (one attempt):
-    Scanner pick -> Accountant handout to agents 3-8 -> specialist
-    decides/runs/drafts PoC -> Watchdog security validation + trials
-    -> Accountant math -> Boss consensus -> Broadcaster format ->
-    Closer scope gate -> triple verification (Boss, Accountant,
-    Closer) -> Closer submits to Neon for Fleet 1 (never a platform
-    submission). Each agent hashes its own moves into the chain.
+    Scanner dataset -> Broadcaster verifies/finds sources ->
+    specialists 3-8 get WHOLE dataset, verify/pick/work it
+    (Accountant gets no dataset, assigns nothing) -> Watchdog
+    leak security + trials -> Accountant math -> Boss consensus
+    -> Broadcaster format -> Accountant+Boss+Watchdog math/work/
+    sealed -> Closer+Watchdog completion -> Closer submits all
+    to Neon for Fleet 1 (never a platform submission).
 
     Returns outcome pass/possible/unsure/more_research_required (or
     cap_exhausted for an LLM rate-limit kill, staged as
@@ -1648,26 +1853,18 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "fleet1_market_data": bounty.get("fleet1_market_data") or {},
         "discovery_help": bool(bounty.get("discovery_help"))})
     bounty["_work_proofs"] = []
-    assignment = bounty.get("accountant_assignment") or {}
-    if assignment:
-        chain.record(2, "assign_bounty", assignment)
-        _wp(bounty, 2, "assign_bounty",
-            sources={"program_url": bounty.get("platform_url")
-                     or bounty.get("program_url") or "",
-                     "platform": platform},
-            verification_method={
-                "assignment": "Accountant math/routing inputs below; "
-                              "program max is a ceiling, not an "
-                              "estimate"},
-            records={"bounty_id": bounty_id,
-                     "program_max_payout_usd":
-                         bounty.get("program_max_payout_usd"),
-                     "assignment": assignment},
-            checks=[{"check": "routed specialist assigned",
-                     "result": str(assignment.get("agent_id")
-                                   or assignment.get("specialist")
-                                   or assignment)}],
-            outcome=assignment)
+    # Fix32: Broadcaster source verification + specialists 3-8
+    # whole-dataset verify/pick. Accountant: no dataset, no assign.
+    _record_role_work(bounty)
+    chain.record(9, "verify_sources_find_more", {
+        "dataset_hash": bounty.get("specialist_dataset_hash"),
+        "source_check": bounty.get("broadcaster_source_check") or {}})
+    chain.record(3, "specialists_verify_pick_whole_dataset", {
+        "dataset_hash": bounty.get("specialist_dataset_hash"),
+        "recipient_agent_ids":
+            bounty.get("specialist_dataset_recipients"),
+        "accountant_recipient": False,
+        "specialist_pick": bounty.get("specialist_pick") or {}})
 
     print(f"[PIPELINE] Cycle {cycle_index} :: Processing bounty {bounty_id} :: {bounty_title} :: {platform}")
 
@@ -1917,6 +2114,11 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             "repo_url": bounty.get("repo_url") or target.get("repo_url"),
             "vulnerability_type": bounty.get("vulnerability_type"),
             "bounty": bounty, "target": target, "intel": intel,
+            "scanner_dataset": bounty.get("_scanner_dataset"),
+            "specialist_dataset": bounty.get("_scanner_dataset"),
+            "specialist_pick": bounty.get("specialist_pick"),
+            "broadcaster_source_check":
+                bounty.get("broadcaster_source_check"),
         })
         analysis = authored_res.get("analysis") or {}
     bounty["_authored_res"] = authored_res
@@ -2059,6 +2261,44 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
                      analysis.get("simulation_poc") or ""),
                  "llm_provider": analysis.get("llm_provider") or "",
                  "llm_model": analysis.get("llm_model") or ""})
+    # Watchdog leak security on specialist output before any
+    # PoC execution / downstream public-info handling.
+    leak_check = leak_validate_package({
+        "poc_code": analysis.get("simulation_poc") or "",
+        "draft": authored_res.get("draft") or "",
+        "specialist_output": str(authored_res.get("what_tried") or ""),
+        "hypothesis": analysis.get("hypothesis") or ""})
+    bounty["_watchdog_leak_check"] = leak_check
+    chain.record(8, "leak_security_check", leak_check)
+    _wp(bounty, 8, "leak_security_check",
+        sources={"fields": [c["field"]
+                            for c in leak_check["checked_fields"]]},
+        verification_method={
+            "leak_scan": "no data leak running PoC; no public-info "
+                         "leak from specialist; values redacted"},
+        records=leak_check,
+        checks=[{"check": "specialist output leak-free",
+                 "result": str(leak_check["clean"]),
+                 "findings": leak_check["findings"]}],
+        outcome=leak_check["outcome"])
+    if not leak_check["clean"]:
+        return await _stage_outcome(
+            comms, bounty, target,
+            "Watchdog leak security blocked specialist output: "
+            + ", ".join(f"{f['field']}:{f['pattern']}"
+                        for f in leak_check["findings"]),
+            poc_code=_honest_no_poc_artifact(
+                "Watchdog leak block; values redacted", bounty,
+                analysis_tried),
+            cycle_index=cycle_index, attempt_count=attempt_count,
+            analysis=analysis, source_analysis=analysis,
+            specialist=specialist_record,
+            attempt_started_at=attempt_started_at,
+            outcome_kind="watchdog_leak_block",
+            what_tried=analysis_tried, trial_results=[],
+            trial_results_reason="no trials ran: Watchdog leak block",
+            root_cause=_root_cause_chain(
+                target, analysis, "watchdog leak block"))
     # Fix29: Foundry PRIMARY EVM gate, evaluated before the
     # Python-simulation gates below (Fix27 had it last, after sim
     # trials/math/Boss, so a grounded EVM hypothesis with no valid
@@ -2070,25 +2310,35 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     foundry_res = None
     if _needs_foundry:
         try:
-            foundry_res = await verify_with_foundry(analysis, target, bounty)
+            # Blade Dec 26: picking specialist runs its own
+            # Foundry verify after Watchdog leak gate above.
+            foundry_res = await specialist_verify_foundry(
+                agent_id, analysis, target, bounty,
+                verify_with_foundry)
         except Exception as e:  # never crash the run; record honestly
             foundry_res = {"attempted": True, "verified": False,
+                           "executor_agent_id": agent_id,
+                           "execution_credit": "picking_specialist",
                            "stage": "error", "reason": f"Foundry step error: {e}"}
         analysis["foundry"] = foundry_res
-        chain.record(8, "foundry_primary_gate", {
+        chain.record(agent_id, "foundry_primary_gate", {
+            "executor_agent_id": agent_id,
             "verified": bool(foundry_res.get("verified")),
             "stage": foundry_res.get("stage"),
             "commit": foundry_res.get("commit") or target.get("repo_commit") or "",
             "test_hash": foundry_res.get("test_hash") or "",
             "python_sim_optional": _python_sim_optional(foundry_res)})
-        _wp(bounty, 8, "foundry_primary_gate",
+        _wp(bounty, agent_id, "foundry_primary_gate",
             sources={"repo": target.get("repo_url") or "",
                      "repo_commit": target.get("repo_commit") or ""},
             verification_method={
-                "foundry": "real Solidity test executed against "
-                           "fetched source at pinned commit; "
-                           "identical reruns required"},
+                "foundry": "picking specialist executed real "
+                           "Solidity test against fetched source "
+                           "at pinned commit after Watchdog leak "
+                           "gate; identical reruns required"},
             records={
+                "executor_agent_id": agent_id,
+                "execution_credit": "picking_specialist",
                 "target_file": analysis.get("target_file") or "",
                 "target_function":
                     analysis.get("target_function") or "",
@@ -2185,9 +2435,13 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
                 or (foundry_res or {}).get("test_code") or ""),
             "target_file": analysis.get("target_file", ""),
             "target_function": analysis.get("target_function", "")})
-    # Phase 2: Accountant (math/ROI; assignment already handed out)
+    # Accountant math/ROI only. It does NOT get the dataset:
+    # payload carries no dataset/bounties and bounty copy strips
+    # the specialist dataset.
     accountant_payload = {
-        "bounty": bounty,
+        "bounty": {k: v for k, v in bounty.items()
+                   if k not in ("_scanner_dataset", "_scanner_pool",
+                                "_role_handoff")},
         "target": target,
         "intel": intel,
         "telemetry": {
@@ -2333,49 +2587,86 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             trial_results=[],
             trial_results_reason="no trials ran: Watchdog refused draft",
         )
-    watchdog_res = await run_b2_watchdog(
-        comms_for(comms, 8), watchdog_payload)
-    _wp(bounty, 8, "security_validate_and_trials",
+    # Blade Dec 26: Watchdog security gate first (scope + draft
+    # + leak, executes nothing), then the PICKING SPECIALIST
+    # executes its own PoC simulation trials. Trial records and
+    # execution credit are under the specialist id.
+    gate = watchdog_security_gate(watchdog_payload)
+    chain.record(8, "watchdog_security_gate", {
+        "gate_passed": gate["gate_passed"],
+        "scope_basis": gate.get("scope_basis"),
+        "leak_clean": (gate.get("leak_check") or {}).get("clean"),
+        "trials_executed_by_watchdog": 0,
+        "error": gate.get("error")})
+    _wp(bounty, 8, "watchdog_security_gate",
         sources={"poc_artifact": "specialist draft for this attempt",
                  "repo": target.get("repo_url") or "",
                  "repo_commit": target.get("repo_commit") or ""},
         verification_method={
-            "draft_security": "no key material, no network in sim",
-            "trials": "sandbox execution, identical reruns; "
-                      "scope gate on repo/address"},
+            "gate": "scope fail-closed + draft security + leak "
+                    "check; Watchdog executes no trials"},
+        records=gate,
+        checks=[{
+            "check": "Watchdog security gate passed",
+            "result": str(gate["gate_passed"]),
+            "scope_basis": gate.get("scope_basis"),
+            "error": gate.get("error") or "",
+        }],
+        outcome={"gate_passed": gate["gate_passed"],
+                 "trials_executed_by_watchdog": 0,
+                 "execution_credit": "picking_specialist"})
+    execution_res = await specialist_execute_poc(
+        agent_id, watchdog_payload, gate)
+    _wp(bounty, agent_id, "execute_poc_trials",
+        sources={"poc_artifact": "specialist draft for this attempt",
+                 "repo": target.get("repo_url") or "",
+                 "repo_commit": target.get("repo_commit") or "",
+                 "watchdog_gate_passed": gate["gate_passed"]},
+        verification_method={
+            "trials": "picking specialist sandbox execution after "
+                      "Watchdog gate, identical reruns; scope "
+                      "gate on repo/address"},
         records={
+            "executor_agent_id": agent_id,
+            "execution_credit": "picking_specialist",
             "poc_hash": _poc_hash(poc_code),
             "poc_bytes": len(str(poc_code).encode("utf-8")),
             "execution_mode": watchdog_payload["execution_mode"],
-            "draft_security": draft_security,
-            "trials": watchdog_res.get("triple_run_results") or [],
-            "scope_basis": watchdog_res.get("scope_basis"),
+            "trials": execution_res.get("triple_run_results") or [],
+            "scope_basis": execution_res.get("scope_basis"),
             "sandbox_build_hash":
-                watchdog_res.get("sandbox_build_hash"),
+                execution_res.get("sandbox_build_hash"),
             "sandbox_destruction_hash":
-                watchdog_res.get("sandbox_destruction_hash"),
+                execution_res.get("sandbox_destruction_hash"),
         },
         checks=[{
-            "check": "draft security validated",
-            "result": str(draft_security.get("security_validated")),
-            "reason": draft_security.get("reason") or "",
-        }, {
-            "check": "sandbox trials passed",
-            "result": (f"{watchdog_res.get('trials_passed')}/"
-                       f"{watchdog_res.get('executed_trials')}"),
-            "error": watchdog_res.get("error") or "",
+            "check": "specialist sandbox trials passed",
+            "result": (f"{execution_res.get('trials_passed')}/"
+                       f"{execution_res.get('executed_trials')}"),
+            "executor_agent_id": agent_id,
+            "error": execution_res.get("error") or "",
         }],
-        outcome={"trials_passed": watchdog_res.get("trials_passed"),
+        outcome={"executor_agent_id": agent_id,
+                 "trials_passed": execution_res.get("trials_passed"),
                  "executed_trials":
-                     watchdog_res.get("executed_trials"),
+                     execution_res.get("executed_trials"),
                  "sandbox_build_hash":
-                     watchdog_res.get("sandbox_build_hash"),
-                 "error": watchdog_res.get("error") or ""})
-    chain.record(8, "sandbox_trials", {
-        "trials_passed": watchdog_res.get("trials_passed"),
-        "executed_trials": watchdog_res.get("executed_trials"),
-        "sandbox_build_hash": watchdog_res.get("sandbox_build_hash"),
-        "error": watchdog_res.get("error")})
+                     execution_res.get("sandbox_build_hash"),
+                 "error": execution_res.get("error") or ""})
+    chain.record(agent_id, "poc_trials", {
+        "executor_agent_id": agent_id,
+        "trials_passed": execution_res.get("trials_passed"),
+        "executed_trials": execution_res.get("executed_trials"),
+        "sandbox_build_hash": execution_res.get("sandbox_build_hash"),
+        "error": execution_res.get("error")})
+    # Downstream keys keep working; credit stays specialist.
+    watchdog_res = {**gate, **execution_res,
+                    "watchdog_gate": gate,
+                    "specialist_execution": execution_res}
+    specialist_res["poc_execution"] = execution_res
+    specialist_res["executor_agent_id"] = agent_id
+    bounty["_specialist_execution"] = execution_res
+    bounty["_watchdog_gate"] = gate
     # Capture trials + sandbox hashes before any non-PASS staging.
     triple_run_results = watchdog_res.get("triple_run_results") or []
     sandbox_build_hash = watchdog_res.get("sandbox_build_hash")
@@ -2383,34 +2674,42 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     if watchdog_res.get("error") and _foundry_ok \
             and watchdog_payload["execution_mode"] != "foundry_primary":
         # Python sim failed/refused but Foundry already verified:
-        # sim is optional. Re-run Watchdog in foundry_primary mode
-        # so scope (repo/address) + sandbox lifecycle still gate;
-        # a scope failure there still blocks below.
-        _fallback = await run_b2_watchdog(
-            comms_for(comms, 8),
-            {**watchdog_payload,
-             "poc": foundry_res["test_code"],
-             "execution_mode": "foundry_primary",
-             "python_sim_optional": True})
+        # sim is optional. Specialist re-executes in
+        # foundry_primary mode after Watchdog gate so scope
+        # (repo/address) + sandbox lifecycle still gate; a scope
+        # failure there still blocks below.
+        _fb_payload = {**watchdog_payload,
+                       "poc": foundry_res["test_code"],
+                       "execution_mode": "foundry_primary",
+                       "python_sim_optional": True}
+        _fb_gate = watchdog_security_gate(_fb_payload)
+        _fallback_exec = await specialist_execute_poc(
+            agent_id, _fb_payload, _fb_gate)
+        _fallback = {**_fb_gate, **_fallback_exec,
+                     "watchdog_gate": _fb_gate,
+                     "specialist_execution": _fallback_exec}
         if not _fallback.get("error"):
             _fallback["python_sim_error"] = watchdog_res.get("error")
             watchdog_res = _fallback
             sandbox_build_hash = watchdog_res.get("sandbox_build_hash")
             sandbox_destruction_hash = watchdog_res.get(
                 "sandbox_destruction_hash")
-            chain.record(8, "foundry_primary_watchdog", {
+            chain.record(agent_id, "foundry_primary_specialist", {
+                "executor_agent_id": agent_id,
                 "scope_basis": watchdog_res.get("scope_basis"),
                 "python_sim_error": _fallback["python_sim_error"]})
     if watchdog_res.get("error"):
         return await _stage_outcome(
             comms, bounty, target,
-            f"Watchdog failed: {watchdog_res.get('error')}",
+            f"Specialist PoC execution failed after Watchdog "
+            f"gate: {watchdog_res.get('error')}",
             poc_code=poc_code, cycle_index=cycle_index,
             attempt_count=attempt_count,
             analysis=analysis, source_analysis=analysis,
             trial_results=triple_run_results,
-            trial_results_reason=("no trials ran: Watchdog failed "
-                                  "before completing trials"
+            trial_results_reason=("no trials ran: specialist "
+                                  "execution failed before "
+                                  "completing trials"
                                   if not triple_run_results else None),
             sandbox_build_hash=sandbox_build_hash,
             sandbox_destruction_hash=sandbox_destruction_hash,
@@ -2418,7 +2717,7 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     execution_log = "\n".join(
         str(t.get("stdout") or "") for t in triple_run_results if isinstance(t, dict)
     )
-    state_history.append("SANDBOX_VALIDATED")  # Watchdog trials ran
+    state_history.append("SANDBOX_VALIDATED")  # specialist trials ran
 
     # Phase 4b: EVM math on the REAL trial logs (fix #6). The Boss also
     # gates on this; a log with no verifiable amounts fails closed.
@@ -2427,7 +2726,7 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
                                     "math_reason": math_reason})
     _wp(bounty, 2, "verify_math",
         sources={"trial_logs":
-                 f"{len(triple_run_results)} Watchdog trial log(s)"},
+                 f"{len(triple_run_results)} specialist trial log(s)"},
         verification_method={
             "math": "amounts re-derived from real trial stdout; "
                     "log with no verifiable amounts fails closed"},
@@ -2478,12 +2777,13 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "require_foundry": _needs_foundry,
         "accountant": accountant_res,
         "specialist": specialist_res,
-        "watchdog": watchdog_res,
+        "watchdog": watchdog_res.get("watchdog_gate") or {},
+        "specialist_execution": execution_res,
     }
     boss_res = await run_b2_boss(comms_for(comms, 10), boss_payload)
     _wp(bounty, 10, "consensus",
         sources={"trial_results":
-                 f"{len(triple_run_results)} Watchdog trial(s)",
+                 f"{len(triple_run_results)} specialist trial(s)",
                  "accountant_math": math_reason,
                  "foundry": (foundry_res or {}).get("stage")},
         verification_method={
@@ -2494,7 +2794,7 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             "trials": triple_run_results,
             "math_verified": math_verified,
             "accountant": accountant_res,
-            "watchdog_trials_passed":
+            "specialist_trials_passed":
                 watchdog_res.get("trials_passed"),
         },
         checks=[{
@@ -2775,7 +3075,38 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         )
 
     state_history += ["FORMATTED", "READY_FOR_REVIEW"]
-    # Phase 8: Closer (final status + program-guideline check, fix #7).
+    # Watchdog leak check on formatted package before completion.
+    formatted_leak = leak_validate_package({
+        "poc_code": poc_code,
+        "formatted_submission":
+            broadcaster_res.get("formatted_submission") or "",
+        "draft": specialist_res.get("draft") or ""})
+    bounty["_watchdog_leak_check"] = formatted_leak
+    chain.record(8, "leak_security_formatted_package", formatted_leak)
+    _wp(bounty, 8, "leak_security_formatted_package",
+        sources={"fields": [c["field"]
+                            for c in formatted_leak["checked_fields"]]},
+        verification_method={
+            "leak_scan": "no data/public-info leak in formatted "
+                         "submittable info; values redacted"},
+        records=formatted_leak,
+        checks=[{"check": "formatted package leak-free",
+                 "result": str(formatted_leak["clean"]),
+                 "findings": formatted_leak["findings"]}],
+        outcome=formatted_leak["outcome"])
+    if not formatted_leak["clean"]:
+        return await _stage_outcome(
+            comms, bounty, target,
+            "Watchdog leak security blocked formatted package: "
+            + ", ".join(f"{f['field']}:{f['pattern']}"
+                        for f in formatted_leak["findings"]),
+            poc_code=poc_code, cycle_index=cycle_index,
+            attempt_count=attempt_count,
+            analysis=analysis, source_analysis=analysis,
+            trial_results=triple_run_results,
+            sandbox_build_hash=sandbox_build_hash,
+            sandbox_destruction_hash=sandbox_destruction_hash)
+    # Phase 8: Closer+Watchdog completion (below) + guideline check.
     # The runner must NOT stage when the closer errors (fix #5).
     closer_payload = {
         "bounty": bounty,
@@ -2837,7 +3168,9 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             scope_check=closer_res.get("guideline_check"),
         )
 
-    # Work-proof completeness gate before final seal (all 1-11).
+    # Closer + Watchdog verify submittable completion to Neon.
+    # Work-proof block first so completion can check its hash;
+    # trio check after final seal below.
     work_proof = _wp_block(
         bounty, target, analysis, poc_code=poc_code,
         reason="PASS path", routed_specialist_id=agent_id,
@@ -2857,9 +3190,59 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         f"{len(work_proof['agents'])} agent records; Boss "
         f"{boss_res.get('trials_passed')}/{boss_res.get('consensus_trials')} "
         f"trials; math: {math_reason}")
-    # Fix25: verified 3 times by Boss, Accountant, Closer (three
-    # distinct chained hashes over the complete package), then a
-    # final seal by the Boss. Failure stages MORE_RESEARCH_REQUIRED.
+    completion = closer_watchdog_verify_completion(
+        bounty=bounty, target=target, analysis=analysis,
+        poc_code=poc_code,
+        formatted_submission=broadcaster_res.get(
+            "formatted_submission") or "",
+        trial_results=triple_run_results,
+        severity=bounty.get("finding_severity") or "",
+        work_proof=work_proof, seal=chain_seal,
+        leak_check=formatted_leak,
+        guideline_check=closer_res.get("guideline_check"))
+    chain.record(11, "closer_watchdog_completion", completion)
+    _wp(bounty, 11, "closer_watchdog_completion",
+        sources={"destination": "Neon console for Fleet 1"},
+        verification_method={
+            "completion": "Closer+Watchdog checklist: submittable "
+                          "info complete, leak-clean, work-proof "
+                          "present, Neon/Fleet 1 only"},
+        records=completion,
+        checks=[{"check": "submittable info complete",
+                 "result": str(completion["complete"]),
+                 "missing": completion["missing"]}],
+        outcome=completion["outcome"])
+    if not completion["complete"]:
+        return await _stage_outcome(
+            comms, bounty, target,
+            "Closer+Watchdog completion incomplete: "
+            + ", ".join(completion["missing"]),
+            poc_code=poc_code, cycle_index=cycle_index,
+            attempt_count=attempt_count,
+            analysis=analysis, source_analysis=analysis,
+            trial_results=triple_run_results,
+            sandbox_build_hash=sandbox_build_hash,
+            sandbox_destruction_hash=sandbox_destruction_hash,
+            scope_check=closer_res.get("guideline_check"))
+    # Rebuild work-proof including completion entry.
+    work_proof = _wp_block(
+        bounty, target, analysis, poc_code=poc_code,
+        reason="PASS path", routed_specialist_id=agent_id,
+        trials=triple_run_results,
+        formatted_submission=broadcaster_res.get(
+            "formatted_submission") or "",
+        fleet2_outcome=PASS, math_verified=math_verified,
+        math_reason=math_reason,
+        sandbox_build_hash=watchdog_res.get("sandbox_build_hash"),
+        sandbox_destruction_hash=watchdog_res.get(
+            "sandbox_destruction_hash"))
+    trio = trio_check_math_work_seal(
+        math_verified=math_verified, math_reason=math_reason,
+        work_proof=work_proof, seal=chain_seal,
+        chain_entries=chain.entries, leak_check=formatted_leak,
+        boss=boss_res)
+    # Fix32: Accountant+Boss+Watchdog verify math/work/sealed.
+    # Final seal by Boss. Failure stages MORE_RESEARCH_REQUIRED.
     final_package = {
         "bounty_id": bounty_id, "platform": platform,
         "repo_url": bounty.get("repo_url"),
@@ -2881,9 +3264,16 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "target_function": analysis.get("target_function", ""),
         "work_proof_hash": work_proof["work_proof_hash"],
         "verification_status": work_proof["verification_status"],
+        "role_design": ROLE_DESIGN,
+        "specialist_dataset_hash":
+            bounty.get("specialist_dataset_hash"),
+        "accountant_gets_dataset": False,
+        "watchdog_leak_check": formatted_leak,
+        "trio_math_work_seal": trio,
+        "closer_watchdog_completion": completion,
     }
     verifications = triple_verify(chain, final_package, checks={
-        10: _wp_summary, 2: _wp_summary, 11: _wp_summary,
+        2: _wp_summary, 10: _wp_summary, 8: _wp_summary,
     })
     try:
         final_seal = seal_package(
@@ -2965,6 +3355,16 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
                            if k != "sealed_record"},
             "final_seal_hash": final_seal.get("sha256_hash"),
             "fleet2_outcome": PASS,
+            "role_design": ROLE_DESIGN,
+            "broadcaster_source_check":
+                bounty.get("broadcaster_source_check") or {},
+            "specialist_pick": bounty.get("specialist_pick") or {},
+            "specialist_dataset_hash":
+                bounty.get("specialist_dataset_hash") or "",
+            "accountant_gets_dataset": False,
+            "watchdog_leak_check": formatted_leak,
+            "trio_math_work_seal": trio,
+            "closer_watchdog_completion": completion,
             "triple_verification": verifications,
             "work_proof": work_proof,
             "work_proof_hash": work_proof["work_proof_hash"],
@@ -3353,10 +3753,26 @@ async def run_bounty_loop(comms=None, scanner_fn=None, process_fn=None,
             scanner_res = await scanner_fn(
                 comms_for(comms, 1), {"target_platform": TARGET_PLATFORM})
             bounties = normalize_scanner_output(scanner_res)
-            # Accountant hands the picked bounties out to agents 3-8.
-            assignments = assign_bounties(bounties)
-            print(f"[PIPELINE] Accountant assigned {len(assignments)} "
-                  f"bounties to agents 3-8; Scanner checked "
+            # Fix32: Broadcaster verifies/finds sources; specialists
+            # 3-8 get WHOLE dataset, verify/pick/work it. Accountant
+            # gets no dataset and assigns nothing.
+            dataset = LAST_SCAN_REPORT.get("bounties_onchain_data")
+            broadcaster_sources = broadcaster_verify_sources(
+                bounties, dataset)
+            handoff = handoff_dataset_to_specialists(bounties, dataset)
+            specialist_picks = specialist_verify_and_pick(
+                bounties, handoff["dataset"])
+            for bounty in bounties:
+                bounty["_scanner_pool"] = bounties
+                bounty["_scanner_dataset"] = handoff["dataset"]
+            print(f"[PIPELINE] Broadcaster verified sources for "
+                  f"{broadcaster_sources['program_count']} program(s), "
+                  f"{broadcaster_sources['additional_source_count']} "
+                  f"additional source(s); specialists 3-8 received "
+                  f"whole dataset ({handoff['program_count']} programs, "
+                  f"hash {handoff['dataset_hash'][:16]}...) and picked "
+                  f"{specialist_picks['picked_count']}; Accountant "
+                  f"got no dataset; Scanner checked "
                   f"{LAST_SCAN_REPORT.get('sources_checked', 12)} sites")
             pools_done += 1
 

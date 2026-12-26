@@ -1,10 +1,10 @@
 """
 BBB Fleet 2: Bounty Hunters — Agent 11: Closer (Scanner helper, 3rd verifier, Neon submitter)
 =====================================================================================
-Fix25 (Blade Dec 20 2026): the Closer helps the Scanner verify scope
-during discovery, is the third of the three verifications (Boss,
-Accountant, Closer), and submits the final result to Neon after the
-Fleet 2 decision. Fleet 2 never denies (PASS / POSSIBLE / UNSURE /
+Fix32 (Blade Dec 26 2026): Closer + Watchdog verify completion
+of the submittable bounty info and make sure it all gets to the
+Neon console for Fleet 1. The Closer submits the final result
+to Neon after the Fleet 2 decision, never to a platform. Fleet 2 never denies (PASS / POSSIBLE / UNSURE /
 MORE_RESEARCH_REQUIRED); Fleet 1 approves/denies. There is no
 Agent 12 and no Agent 99.
 Validates scope and state machine sequence:
@@ -262,8 +262,14 @@ def scope_verification_hint(bounty: dict) -> dict:
             "checked_by": AGENT_NAME}
 
 
+def verify_completion(**kwargs) -> dict:
+    """Closer + Watchdog completion check (see role_pipeline)."""
+    from core.role_pipeline import closer_watchdog_completion
+    return closer_watchdog_completion(**kwargs)
+
+
 async def run(comms, context: dict = None) -> dict:
-    """Closer: final scope/state gate, 3rd verification, Neon submitter."""
+    """Closer: completion + scope/state gate, Neon submitter."""
     payload = context or {}
 
     if payload.get("phase") == "discovery":

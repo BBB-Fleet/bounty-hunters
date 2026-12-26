@@ -94,8 +94,9 @@ class HashChainTest(unittest.TestCase):
         chain = AgentHashChain("x")
         chain.record(1, "scan_pick")
         records = triple_verify(chain, {"bounty_id": "x"},
-                                checks={10: "boss", 2: "acct", 11: "closer"})
-        self.assertEqual([r["agent_id"] for r in records], [10, 2, 11])
+                                checks={2: "acct", 10: "boss", 8: "watchdog"})
+        # Fix32: Accountant+Boss+Watchdog math/work/sealed.
+        self.assertEqual([r["agent_id"] for r in records], [2, 10, 8])
         self.assertEqual(len({r["sha256_hash"] for r in records}), 3)
         self.assertEqual(len({r["subject_hash"] for r in records}), 1)
         self.assertTrue(verify_chain(chain.entries)["verified"])
@@ -207,22 +208,33 @@ class ScannerTest(unittest.TestCase):
 
 
 class AccountantWatchdogTest(unittest.TestCase):
-    def test_accountant_hands_out_to_3_to_8(self):
+    def test_accountant_does_not_get_dataset_or_assign(self):
+        # Fix32 (Blade Dec 26): specialists 3-8 get whole dataset,
+        # verify/pick/work it; Accountant assigns nothing.
         bounties = [
             {"bounty_id": "immunefi:bridge", "bounty_title": "Bridge",
              "vulnerability_type": "cross_chain_bridge",
+             "repo_url": "https://github.com/acme/bridge",
              "scope": ["cross-chain bridge relay"]},
             {"bounty_id": "immunefi:sol", "bounty_title": "Solana prog",
              "vulnerability_type": "solana_rust",
+             "repo_url": "https://github.com/acme/sol",
              "scope": ["solana anchor program"]},
         ]
-        assignments = accountant.assign_bounties(bounties)
-        self.assertEqual(len(assignments), 2)
-        for a in assignments:
-            self.assertEqual(a["assigned_by_agent_id"], 2)
-            self.assertIn(a["author_agent_id"], (3, 4, 5, 6, 7))
-            self.assertEqual(a["security_validation_agent_id"], 8)
+        with self.assertRaises(RuntimeError):
+            accountant.assign_bounties(bounties)
+        from core.role_pipeline import (
+            handoff_dataset_to_specialists, specialist_verify_and_pick)
+        handoff = handoff_dataset_to_specialists(bounties)
+        self.assertEqual(handoff["recipient_agent_ids"],
+                         [3, 4, 5, 6, 7, 8])
+        self.assertFalse(handoff["accountant_recipient"])
+        picked = specialist_verify_and_pick(bounties, handoff["dataset"])
+        self.assertEqual(picked["picked_count"], 2)
         self.assertEqual(bounties[1]["assigned_agent_id"], 6)
+        for b in bounties:
+            self.assertFalse(b["accountant_gets_dataset"])
+            self.assertNotIn("accountant_assignment", b)
 
     def test_accountant_math_verification_phase(self):
         log = ('SIM_VALUE {"kind": "wei", "value": 500, '
@@ -274,7 +286,10 @@ class StageOutcomeTest(unittest.TestCase):
         self.assertIn("fleet1_review_category", payload)
         self.assertEqual(
             [v["agent_id"] for v in payload["triple_verification"]],
-            [10, 2, 11])
+            [2, 10, 8])  # Fix32 trio
+        self.assertFalse(payload["accountant_gets_dataset"])
+        self.assertIn("closer_watchdog_completion", payload)
+        self.assertIn("watchdog_leak_check", payload)
         self.assertEqual(payload["submitted_to_neon_by_agent_id"], 11)
         chain = payload["agent_hash_chain"]
         self.assertTrue(verify_chain(chain)["verified"])

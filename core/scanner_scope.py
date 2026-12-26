@@ -197,6 +197,8 @@ def structured_scope(contracts):
                  "chain_id": cid, "explorer_url": url}
         if c.get("onchain_verification"):
             entry["onchain_verification"] = c["onchain_verification"]
+        if c.get("source_verification"):
+            entry["source_verification"] = c["source_verification"]
         out.append(entry)
     return out
 
