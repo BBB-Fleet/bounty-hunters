@@ -156,7 +156,8 @@ _ANALYSIS_SCHEMA = """{
   "target_address": "0x address from the in-scope list or the source, or empty",
   "poc_plan": "concrete steps to demonstrate the bug, or empty",
   "simulation_poc": "REQUIRED non-empty whenever confidence >= 0.5 (you claim a bug), whether or not on-chain execution is available; empty ONLY when confidence is 0 / no bug claimed. Pure-Python stdlib-only deterministic script reimplementing the vulnerable function and showing the invariant break",
-  "confidence": 0.0
+  "confidence": 0.0,
+  "confidence_basis": "evidence seen in excerpts, what was checked, and WHY this confidence (required even at confidence 0)"
 }"""
 
 
@@ -1804,6 +1805,11 @@ def _not_grounded(reason: str, notes: Optional[List[str]] = None) -> dict:
         "poc_author_agent_id": None,
         "poc_author": "",
         "confidence": 0.0,
+        "confidence_basis": {
+            "score": 0.0, "why": reason,
+            "evidence_seen": [], "excerpts_checked": [],
+            "model_basis": "",
+        },
         "validation_notes": [reason] + (notes or []),
         "llm_error": "",
         "llm_raw_snippet": "",
@@ -1869,6 +1875,26 @@ def _normalize_confidence(raw):
     if 1 < value <= 100:  # model answered 90 meaning 90%
         value /= 100.0
     return max(0.0, min(1.0, value))
+
+
+def _confidence_basis(confidence, parsed, selection, why):
+    """Blade Dec 25: confidence never arrives bare. Show evidence
+    seen, excerpts checked, and why the score is what it is."""
+    parsed = parsed or {}
+    selection = selection or {}
+    return {
+        "score": confidence,
+        "why": why,
+        "evidence_seen": [
+            str(parsed.get("hypothesis") or "")[:500],
+            str(parsed.get("target_file") or ""),
+            str(parsed.get("target_function") or ""),
+        ],
+        "excerpts_checked": list(selection.get("files") or []),
+        "excerpt_functions_checked": list(selection.get("functions") or [])[:50],
+        "excerpt_bytes": selection.get("bytes") or 0,
+        "model_basis": str(parsed.get("confidence_basis") or "")[:1000],
+    }
 
 
 async def _analyze_source_once(
@@ -2009,6 +2035,13 @@ async def _analyze_source_once(
             f"LLM confidence too low ({confidence}) — no actionable finding"
         )
         result["confidence"] = confidence
+        result["confidence_basis"] = _confidence_basis(
+            confidence, parsed, selection,
+            "model reported confidence below 0.5 gate; no actionable "
+            "finding grounded in the excerpts checked")
+        result["target_file"] = str(parsed.get("target_file") or "").strip()
+        result["target_function"] = _normalize_function_name(
+            parsed.get("target_function"))
         result["hypothesis"] = str(parsed.get("hypothesis") or "").strip()[:2000]
         result["impact"] = str(parsed.get("impact") or "").strip()[:2000]
         vuln_class = re.sub(r"[\s-]+", "_", str(parsed.get("vulnerability_class") or "other").strip().lower())
@@ -2017,6 +2050,10 @@ async def _analyze_source_once(
         )
         return result
     result["confidence"] = confidence
+    result["confidence_basis"] = _confidence_basis(
+        confidence, parsed, selection,
+        "model claimed a bug at/above 0.5 gate; grounding checks "
+        "below verify target file/function against fetched source")
 
     # --- vulnerability class (descriptive only) ---
     vuln_class = re.sub(r"[\s-]+", "_", str(parsed.get("vulnerability_class") or "other").strip().lower())
@@ -2402,6 +2439,10 @@ async def analyze_source(
     for key, default in (
         ("grounded", False),
         ("confidence", 0.0),
+        ("confidence_basis", {"score": 0.0, "why": "not recorded",
+                              "evidence_seen": [],
+                              "excerpts_checked": [],
+                              "model_basis": ""}),
         ("llm_error", ""),
         ("validation_notes", []),
         ("simulation_poc", ""),

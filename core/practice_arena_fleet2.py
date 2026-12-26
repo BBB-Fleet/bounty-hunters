@@ -125,6 +125,7 @@ async def review_and_file_practice_submission(
     agent_name: str,
     target_repo: dict,
     agent_vulnerabilities_found: str,
+    work_proof: dict = None,
 ) -> dict:
     """B2 Boss (Agent 10) evaluates audit findings, generates PDF report, and stages in Neon DB."""
     repo_name = target_repo.get("name") or target_repo.get("program_name", "Target Program")
@@ -265,6 +266,9 @@ async def review_and_file_practice_submission(
                         "pdf_path": pdf_path,
                         "live_submission": False,
                         "fleet2_outcome": "UNSURE",
+                        "work_proof": work_proof or {},
+                        "work_proof_hash": (work_proof or {}).get("work_proof_hash"),
+                        "verification_status": (work_proof or {}).get("verification_status"),
                         "submitted_to_neon_by_agent_id": 11,
                     },
                 })
@@ -286,6 +290,8 @@ async def review_and_file_practice_submission(
         "proof_hash": None,
         "pdf_file_hash": pdf_file_hash,
         "status": status_val,
+        "work_proof": work_proof or {},
+        "verification_status": (work_proof or {}).get("verification_status"),
     }
 
 
