@@ -157,6 +157,7 @@ _ANALYSIS_SCHEMA = """{
   "poc_plan": "concrete steps to demonstrate the bug, or empty",
   "simulation_poc": "REQUIRED non-empty whenever confidence >= 0.5 (you claim a bug), whether or not on-chain execution is available; empty ONLY when confidence is 0 / no bug claimed. Pure-Python stdlib-only deterministic script reimplementing the vulnerable function and showing the invariant break",
   "confidence": 0.0,
+  "internal_call_trace": "for EVERY internal/inherited call the target makes (grantRole, _grantRole, onlyRole, _checkRole, super., library calls): name the callee, its own access checks/modifiers from the excerpts, and whether an unprivileged caller passes them. Empty ONLY if target makes no internal calls. A missing modifier on the target line is NOT a bug if a callee enforces access (e.g. OpenZeppelin grantRole checks role admin internally) — then confidence 0",
   "confidence_basis": "evidence seen in excerpts, what was checked, and WHY this confidence (required even at confidence 0)"
 }"""
 
@@ -1057,7 +1058,10 @@ def _prior_attempts_section(prior_attempts) -> str:
             or entry.get("reason")
             or entry.get("llm_error")
             or ""
-        ).strip()[:300]
+        ).strip()[:500]
+        gate = str(entry.get("gate_feedback") or entry.get("foundry_feedback") or "").strip()[:500]
+        if gate and gate not in reason:
+            reason = (reason + " | GATE/FOUNDRY FEEDBACK (do not repeat this hypothesis unless you disprove this exact failure): " + gate).strip()[:900]
         notes = entry.get("validation_notes")
         if not reason and isinstance(notes, list) and notes:
             reason = "; ".join(str(n) for n in notes[:3])[:300]
@@ -1229,7 +1233,12 @@ def _build_prompt(target: dict, bounty: dict, prior_attempts=None,
         "FIDELITY: never cite an interface/declaration (no body = "
         "no bug); include every access check the real function has "
         "(only* modifiers, require(msg.sender...)) in the Python "
-        "copy; never subtract/compare share amounts against token "
+        "copy AND every internal callee check (grantRole/_grantRole/"
+        "onlyRole/_checkRole/super/library) — trace internal calls "
+        "before claiming missing access control; simulation must "
+        "MODEL the access check and show unprivileged caller "
+        "passing it, never assume success (no return True stub, no "
+        "attacker_is_authorized = True literal); never subtract/compare share amounts against token "
         "amounts — convert units first or confidence 0."
     )
     if repair_of:
@@ -1370,6 +1379,61 @@ def _find_function_lines(content: str, function_name: str) -> Optional[tuple]:
     return (start, end)
 
 
+# Fix33 regression (AAVE addFlashBorrower, Dec 26 2026): the target
+# had no modifier, but its internal callee grantRole enforces the
+# role-admin check. Prompting for internal_call_trace is not enough;
+# the trace is required deterministically whenever the real target
+# body calls a known access-enforcing callee.
+_ACCESS_CALLEES = (
+    "grantRole", "revokeRole", "_grantRole", "_revokeRole",
+    "_checkRole", "onlyRole", "_checkOwner", "onlyOwner",
+    "onlyAdmin", "_authorizeUpgrade",
+)
+_TRACE_CHECK_TERMS = (
+    "role admin", "role-admin", "onlyrole", "_checkrole",
+    "accesscontrol", "missing role", "default_admin",
+    "admin", "owner", "revert", "enforc", "check",
+)
+
+
+def _required_internal_callees(content, function_name):
+    found = _find_function_lines(content or "", function_name or "")
+    if not found:
+        return []
+    lines = (content or "").splitlines()
+    body = "\n".join(lines[found[0] - 1:found[1]])
+    return [c for c in _ACCESS_CALLEES
+            if re.search(r"\b" + re.escape(c) + r"\s*\(", body)]
+
+
+def _internal_call_trace_check(content, function_name, trace):
+    """Return (ok, required, notes). ok only when every required
+    access-enforcing callee is named in the trace together with the
+    check it enforces. No required callees -> ok."""
+    required = _required_internal_callees(content, function_name)
+    if not required:
+        return True, [], []
+    text = trace if isinstance(trace, str) else json.dumps(
+        trace or "", default=str)
+    low = text.lower()
+    missing = [c for c in required if c.lower() not in low]
+    if missing:
+        return False, required, [
+            "internal_call_trace missing/incomplete: target calls "
+            + ", ".join(required)
+            + " (access-enforcing internal callee) but the trace "
+            "does not name " + ", ".join(missing)
+            + " and its check — a missing modifier on the target "
+            "line is not a bug if the callee enforces access "
+            "(AAVE grantRole regression)"]
+    if not any(t in low for t in _TRACE_CHECK_TERMS):
+        return False, required, [
+            "internal_call_trace names " + ", ".join(required)
+            + " but not the access check it enforces or whether an "
+            "unprivileged caller passes it"]
+    return True, required, []
+
+
 def _validate_simulation_poc(poc: str, target_function: str = "") -> tuple:
     """Static vetting of an LLM-written simulation PoC.
 
@@ -1435,6 +1499,19 @@ def _validate_simulation_poc(poc: str, target_function: str = "") -> tuple:
     for bad in SIM_BANNED_SUBSTRINGS:
         if bad in lowered:
             return False, [f"simulation PoC contains banned content: {bad}"], ""
+
+    # Fix33 (AAVE addFlashBorrower miss): simulation assumed the
+    # access-control bypass succeeded (stub return True /
+    # attacker_is_flash_borrower = True). Reject assume-success sims.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef):
+            body=[n for n in node.body if not (isinstance(n,ast.Expr) and isinstance(n.value,ast.Constant))]
+            if body and all(isinstance(n,ast.Return) and isinstance(n.value,ast.Constant) for n in body):
+                return False,[f"simulation PoC assumes success: {node.name}() is a constant-return stub; model the real access checks (incl. internal callees like grantRole) and show unprivileged caller passing them"],""
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and node.value.value is True:
+            for t in node.targets:
+                if isinstance(t,ast.Name) and re.search(r"(attacker|unauthorized|unprivileged).*(is_|has_|authorized|admin|role|borrower|owner)|(is_|has_)(authorized|admin|role)",t.id,re.I):
+                    return False,[f"simulation PoC assumes success: {t.id} = True literal; derive it by modelling the real access check"],""
 
     # Values the PoC computed (assigned from a BinOp/Call/etc.), as
     # opposed to bare literals pasted in by the LLM.
@@ -1827,6 +1904,9 @@ def _not_grounded(reason: str, notes: Optional[List[str]] = None) -> dict:
         # steering are measurable from the ledger.
         "preflight": None,
         "doability": None,
+        "internal_call_trace": "",
+        "internal_call_trace_required": [],
+        "internal_call_trace_ok": None,
     }
 
 
@@ -2039,6 +2119,8 @@ async def _analyze_source_once(
             confidence, parsed, selection,
             "model reported confidence below 0.5 gate; no actionable "
             "finding grounded in the excerpts checked")
+        result["internal_call_trace"] = parsed.get(
+            "internal_call_trace") or ""
         result["target_file"] = str(parsed.get("target_file") or "").strip()
         result["target_function"] = _normalize_function_name(
             parsed.get("target_function"))
@@ -2113,6 +2195,15 @@ async def _analyze_source_once(
         )
         result["line_start"], result["line_end"] = real_start, real_end
     result["target_function"] = function_name
+
+    # Fix33: deterministic internal-call trace gate (AAVE regression).
+    trace = parsed.get("internal_call_trace") or ""
+    trace_ok, trace_required, trace_notes = _internal_call_trace_check(
+        content, function_name, trace)
+    result["internal_call_trace"] = trace
+    result["internal_call_trace_required"] = trace_required
+    result["internal_call_trace_ok"] = trace_ok
+    notes.extend(trace_notes)
 
     # --- function selector: verified against the signature with a
     # real Keccak-256 (fix #11 A-L8). The old code accepted any
@@ -2206,6 +2297,10 @@ async def _analyze_source_once(
     # not a PoC. Executable on-chain target info still travels in
     # the report for Blade's manual submission.
     sim_ok = False
+    if not trace_ok:
+        notes.append(
+            "simulation PoC not stored: internal_call_trace gate "
+            "failed, so no PoC can be stored or pass")
     ok, sim_notes, cleaned = _validate_simulation_poc(
         parsed.get("simulation_poc") or "", function_name
     )
@@ -2225,9 +2320,12 @@ async def _analyze_source_once(
             "target_file": target_file,
             "target_function": function_name,
         }
-        if fid_ok:
+        if fid_ok and trace_ok:
             result["simulation_poc"] = cleaned
             sim_ok = True
+        elif fid_ok and not trace_ok:
+            result["simulation_poc_rejected"] = cleaned[:4096]
+            result["simulation_poc_notes"] = list(trace_notes)
         else:
             notes.extend(fid_notes)
             result["simulation_poc_rejected"] = cleaned[:4096]
@@ -2467,6 +2565,9 @@ async def analyze_source(
         ("excerpt_attempt", 1),
         ("preflight", None),
         ("doability", None),
+        ("internal_call_trace", ""),
+        ("internal_call_trace_required", []),
+        ("internal_call_trace_ok", None),
     ):
         result.setdefault(key, default)
     return result
