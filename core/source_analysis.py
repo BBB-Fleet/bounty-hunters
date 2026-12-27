@@ -157,6 +157,7 @@ _ANALYSIS_SCHEMA = """{
   "poc_plan": "concrete steps to demonstrate the bug, or empty",
   "simulation_poc": "REQUIRED non-empty whenever confidence >= 0.5 (you claim a bug), whether or not on-chain execution is available; empty ONLY when confidence is 0 / no bug claimed. Pure-Python stdlib-only deterministic script reimplementing the vulnerable function and showing the invariant break",
   "confidence": 0.0,
+  "internal_call_trace": "for EVERY internal/inherited call the target makes (grantRole, _grantRole, onlyRole, _checkRole, super., library calls): name the callee, its own access checks/modifiers from the excerpts, and whether an unprivileged caller passes them. Empty ONLY if target makes no internal calls. A missing modifier on the target line is NOT a bug if a callee enforces access (e.g. OpenZeppelin grantRole checks role admin internally) — then confidence 0",
   "confidence_basis": "evidence seen in excerpts, what was checked, and WHY this confidence (required even at confidence 0)"
 }"""
 
@@ -1057,7 +1058,10 @@ def _prior_attempts_section(prior_attempts) -> str:
             or entry.get("reason")
             or entry.get("llm_error")
             or ""
-        ).strip()[:300]
+        ).strip()[:500]
+        gate = str(entry.get("gate_feedback") or entry.get("foundry_feedback") or "").strip()[:500]
+        if gate and gate not in reason:
+            reason = (reason + " | GATE/FOUNDRY FEEDBACK (do not repeat this hypothesis unless you disprove this exact failure): " + gate).strip()[:900]
         notes = entry.get("validation_notes")
         if not reason and isinstance(notes, list) and notes:
             reason = "; ".join(str(n) for n in notes[:3])[:300]
@@ -1229,7 +1233,12 @@ def _build_prompt(target: dict, bounty: dict, prior_attempts=None,
         "FIDELITY: never cite an interface/declaration (no body = "
         "no bug); include every access check the real function has "
         "(only* modifiers, require(msg.sender...)) in the Python "
-        "copy; never subtract/compare share amounts against token "
+        "copy AND every internal callee check (grantRole/_grantRole/"
+        "onlyRole/_checkRole/super/library) — trace internal calls "
+        "before claiming missing access control; simulation must "
+        "MODEL the access check and show unprivileged caller "
+        "passing it, never assume success (no return True stub, no "
+        "attacker_is_authorized = True literal); never subtract/compare share amounts against token "
         "amounts — convert units first or confidence 0."
     )
     if repair_of:
@@ -1435,6 +1444,19 @@ def _validate_simulation_poc(poc: str, target_function: str = "") -> tuple:
     for bad in SIM_BANNED_SUBSTRINGS:
         if bad in lowered:
             return False, [f"simulation PoC contains banned content: {bad}"], ""
+
+    # Fix33 (AAVE addFlashBorrower miss): simulation assumed the
+    # access-control bypass succeeded (stub return True /
+    # attacker_is_flash_borrower = True). Reject assume-success sims.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef):
+            body=[n for n in node.body if not (isinstance(n,ast.Expr) and isinstance(n.value,ast.Constant))]
+            if body and all(isinstance(n,ast.Return) and isinstance(n.value,ast.Constant) for n in body):
+                return False,[f"simulation PoC assumes success: {node.name}() is a constant-return stub; model the real access checks (incl. internal callees like grantRole) and show unprivileged caller passing them"],""
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant) and node.value.value is True:
+            for t in node.targets:
+                if isinstance(t,ast.Name) and re.search(r"(attacker|unauthorized|unprivileged).*(is_|has_|authorized|admin|role|borrower|owner)|(is_|has_)(authorized|admin|role)",t.id,re.I):
+                    return False,[f"simulation PoC assumes success: {t.id} = True literal; derive it by modelling the real access check"],""
 
     # Values the PoC computed (assigned from a BinOp/Call/etc.), as
     # opposed to bare literals pasted in by the LLM.

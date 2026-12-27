@@ -586,6 +586,8 @@ class AgentComms:
                 "cleared_files": list(payload.get("cleared_files") or []),
                 "repo_commit": str((payload.get("target") or {}).get("repo_commit")
                                    or payload.get("repo_commit") or ""),
+                # Fix33: Foundry/gate failure feeds next try.
+                "gate_feedback": str(payload.get("gate_feedback") or payload.get("foundry_feedback") or payload.get("boss_feedback") or payload.get("denial_reason") or payload.get("gate_reason") or "")[:900],
             })
         return attempts
 
