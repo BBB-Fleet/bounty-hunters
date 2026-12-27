@@ -2,7 +2,7 @@
 BBB Fleet 2: Bounty Hunters — Agent 9: Broadcaster
 ==================================================================================
 Fix32 (Blade Dec 26 2026): the Broadcaster helps verify
-sources / find more sources for specialists 3-8, and what it
+sources / find more sources for specialists 2-8, and what it
 posts is Fleet 2 status/findings summaries to Neon / dashboard
 ONLY — never external. It also formats the PASS package
 markdown for Fleet 1 / Blade (who submits by hand).

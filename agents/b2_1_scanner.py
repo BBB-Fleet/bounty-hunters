@@ -7,7 +7,7 @@ the exact skip reason), uses Fleet 1 real-world market data from
 Neon (read-only, core/fleet1_market_data.py) to rank/pick real
 bounties, and is helped by the Broadcaster (discovery enrichment)
 and the Closer (scope verification hints). The Accountant then
-hands the picked bounties out to agents 3-8.
+hands the picked bounties out to agents 2-8.
 
 Rewritten 2026-11-28. The previous scanner never touched the network:
 it returned one hardcoded fabricated program per source. This version
@@ -222,19 +222,32 @@ def attemptable_reason(bounty: dict) -> str:
                     f"in-scope contract(s) with verified source "
                     f"({providers}; repo not required) + "
                     f"{match.get('reason') or 'specialist matched'}")
+        return ("not attemptable: verified source present but no "
+                "specialist can do this bounty — "
+                + (match.get("reason") or "no match"))
+    verified = verified_structured_scope(bounty)
+    if verified and (bounty.get("platform_url")
+                     or bounty.get("program_url")
+                     or bounty.get("bounty_url")):
+        match = bounty.get("specialist_match") or match_specialist(bounty)
+        if match.get("agent_id"):
+            repo_note = ""
+            if _github_repo_url(bounty.get("repo_url") or "") and \
+                    bounty.get("repo_source_status") == "fetch_failed":
+                repo_note = ("; repo fetch failed ("
+                             + (bounty.get("repo_source_reason")
+                                or "unverified")
+                             + ") but structured scope stands")
+            return (f"attemptable address-only: {len(verified)} "
+                    f"in-scope contract(s) verified on-chain "
+                    f"(structured scope, no repo required; "
+                    f"specialist fetches provider-verified source"
+                    f"{repo_note}) + "
+                    f"{match.get('reason') or 'specialist matched'}")
+        return ("not attemptable: address-only structured scope "
+                "verified on-chain but no specialist can do this "
+                "bounty — " + (match.get("reason") or "no match"))
     if not _github_repo_url(bounty.get("repo_url") or ""):
-        verified = verified_structured_scope(bounty)
-        if verified and (bounty.get("platform_url")
-                         or bounty.get("program_url")):
-            match = bounty.get("specialist_match") or match_specialist(bounty)
-            if match.get("agent_id"):
-                return (f"attemptable address-only: {len(verified)} "
-                        f"in-scope contract(s) verified on-chain "
-                        f"(structured scope, no repo required) + "
-                        f"{match.get('reason') or 'specialist matched'}")
-            return ("not attemptable: address-only structured scope "
-                    "verified on-chain but no specialist can do this "
-                    "bounty — " + (match.get("reason") or "no match"))
         if bounty.get("github_org_url"):
             return ("not attemptable: only a GitHub org link "
                     f"({bounty['github_org_url']}), no repo resolved "
@@ -313,6 +326,25 @@ def is_attemptable(bounty: dict) -> bool:
                 or verified_source_scope(bounty))
 
 
+def reconcile_attemptable(bounty: dict) -> dict:
+    """Fix34: flag and reason must agree. Recompute both from the
+    same predicate; a contradictory pair (Kiln attemptable=True
+    with a not-attemptable reason) is rejected and rewritten."""
+    bounty["attemptable"] = is_attemptable(bounty)
+    bounty["attemptable_reason"] = attemptable_reason(bounty)
+    reason = bounty["attemptable_reason"]
+    agrees = reason.startswith("attemptable") == bounty["attemptable"]
+    bounty["attemptable_consistent"] = bool(agrees)
+    if not agrees:  # fail closed: never label attemptable on a
+        # not-attemptable reason, or vice versa
+        bounty["attemptable"] = False
+        bounty["attemptable_reason"] = (
+            "not attemptable: contradictory classification rejected "
+            f"(flag/reason disagreed: {reason})")
+    bounty["picked"] = bounty["attemptable"]
+    return bounty
+
+
 def apply_source_verification(bounty: dict, verification: dict,
                               resolved_repo_url: str = "",
                               rejected_repos: list = None) -> dict:
@@ -388,9 +420,7 @@ def apply_source_verification(bounty: dict, verification: dict,
         bounty.get("program_severity") or "MEDIUM",
         bounty.get("detail_completeness", 0.0),
         solvability=bounty["solvability_score"])
-    bounty["attemptable"] = is_attemptable(bounty)
-    bounty["attemptable_reason"] = attemptable_reason(bounty)
-    bounty["picked"] = bounty["attemptable"]
+    reconcile_attemptable(bounty)
     return bounty
 
 
@@ -1514,9 +1544,7 @@ async def _enrich_verified_source_and_dataset(bounties):
                 b["specialist_match"].get("specialist")
             b["assigned_agent_id"] = \
                 b["specialist_match"].get("agent_id")
-        b["attemptable"] = is_attemptable(b)
-        b["attemptable_reason"] = attemptable_reason(b)
-        b["picked"] = b["attemptable"]
+        reconcile_attemptable(b)
     dataset = build_dataset(bounties, SOURCE_HEALTH)
     LAST_SCAN_REPORT["bounties_onchain_data"] = dataset
     LAST_SCAN_REPORT["platform_totals"] = dataset["platform_totals"]
@@ -1587,9 +1615,7 @@ async def _enrich_scope_onchain(bounties):
                 b.get("program_severity") or "MEDIUM",
                 b.get("detail_completeness", 0.0),
                 solvability=b["solvability_score"])
-            b["attemptable"] = is_attemptable(b)
-            b["attemptable_reason"] = attemptable_reason(b)
-            b["picked"] = b["attemptable"]
+            reconcile_attemptable(b)
         else:
             b["scope_onchain"] = None
             b["scope_onchain_reason"] = "scope fetch/parse/filter failed"
@@ -1793,9 +1819,7 @@ def normalize_bounty(raw, platform_key, url):
     bounty["priority_score"] = compute_priority_score(
         reward_value, program_severity, completeness,
         solvability=bounty["solvability_score"])
-    bounty["attemptable"] = is_attemptable(bounty)
-    bounty["attemptable_reason"] = attemptable_reason(bounty)
-    bounty["picked"] = bounty["attemptable"]
+    reconcile_attemptable(bounty)
     return bounty
 
 

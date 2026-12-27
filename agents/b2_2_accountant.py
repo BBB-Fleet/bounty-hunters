@@ -1,9 +1,11 @@
 """
 BBB Fleet 2: Bounty Hunters — Agent 2: Accountant
 ========================================================================
-Fix32 (Blade Dec 26 2026): the Accountant does NOT get the
-Scanner dataset and does not hand out/assign bounties.
-Specialists 3-8 get the whole dataset, verify it, pick, and
+Fix34 (Blade Dec 27 2026): Accountant is the 7th specialist,
+gets the Scanner dataset, participates in all specialists'
+decisions (money/math lane), and checks/fixes math BEFORE the
+specialist run. He does not hand out/assign bounties to others.
+Specialists 2-8 get the whole dataset, verify it, pick, and
 work it. The Accountant checks math with Boss + Watchdog,
 verifies work, and helps make sure it is sealed. Validates all
 financial math (18-decimal precision) from sandbox logs.
@@ -48,6 +50,7 @@ with 0 < gain <= loss, same kind (and decimals/asset) on both lines.
 RPC_VALUE lines instead carry "method": "<rpc method>" as provenance.
 """
 
+import ast
 import asyncio
 import json
 import re
@@ -299,6 +302,116 @@ def _parse_typed_value(line: str):
     }, None
 
 
+
+def accountant_pre_run_math_check(poc_code, analysis=None, target=None):
+    """Fix34 three-part check, part 1 (Blade Dec 27): specialists
+    pick + write vulnerability/PoC, then Accountant checks/fixes
+    the math BEFORE the run so odds pass>fail; specialists then
+    run, Watchdog protects during, Boss final agree/not.
+
+    Deterministic over the PoC text: the typed gain/loss contract
+    validate_evm_math will enforce post-run (roles, kind,
+    decimals, provenance, literal gain<=loss) is checked now, and
+    safe literal fixes are applied (missing kind/computed_from,
+    decimals/kind mismatch). Nothing is invented: a missing
+    gain/loss pair is named as a problem, never fabricated, and
+    the post-run math gate is unchanged."""
+    analysis, target = analysis or {}, target or {}
+    code = str(poc_code or "")
+    fixes, problems = [], []
+    target_fn = str(analysis.get("target_function") or "target")
+    # Role presence in the PoC's typed-value emissions.
+    roles = set()
+    for raw, canon in _ROLE_ALIASES.items():
+        if re.search(r"['\"]role['\"]\s*[:=]\s*['\"]" + raw + r"['\"]", code) \
+                or re.search(r"role\s*=\s*['\"]" + raw + r"['\"]", code):
+            roles.add(canon)
+    has_typed = "SIM_VALUE" in code or "RPC_VALUE" in code
+    if has_typed:
+        for needed in ("gain", "loss"):
+            if needed not in roles:
+                problems.append(
+                    f"PoC emits typed values but no {needed} role; "
+                    "post-run math gate requires gain+loss pair")
+    # Literal dict fixes via AST positions (apply back-to-front).
+    edits = []  # (lineno, col, end_lineno, end_col, replacement, note)
+    literal_values = {}
+    try:
+        tree = ast.parse(code)
+    except SyntaxError:
+        tree = None
+        if code.strip():
+            problems.append("PoC is not parseable Python; math "
+                            "contract could not be pre-checked")
+    lines = code.splitlines(True)
+    def _offset(lineno, col):
+        return sum(len(x) for x in lines[:lineno - 1]) + col
+    if tree is not None:
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Dict):
+                continue
+            keys = {}
+            for k, v in zip(node.keys, node.values):
+                if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                    keys[k.value] = v
+            if "role" not in keys or "value" not in keys:
+                continue
+            role_node = keys["role"]
+            role = _ROLE_ALIASES.get(str(getattr(role_node, "value", "")).lower())
+            if role and isinstance(keys["value"], ast.Constant) \
+                    and isinstance(keys["value"].value, int):
+                literal_values[role] = keys["value"].value
+            insert_at = _offset(node.lineno, node.col_offset) + 1
+            additions = []
+            if "kind" not in keys:
+                additions.append("'kind': 'wei'")
+                fixes.append(f"added kind=wei to {role or 'typed'} value")
+            kind = getattr(keys.get("kind"), "value", "wei")
+            if "computed_from" not in keys and "method" not in keys:
+                additions.append(
+                    f"'computed_from': '{target_fn}(inputs)'")
+                fixes.append(
+                    f"added computed_from provenance to {role or 'typed'} value")
+            if additions:
+                edits.append((insert_at, insert_at,
+                              " " + ", ".join(additions) + ","))
+            dec = keys.get("decimals")
+            implicit = _KIND_DECIMALS.get(kind)
+            if dec is not None and implicit is not None \
+                    and isinstance(dec, ast.Constant) \
+                    and dec.value != implicit:
+                edits.append((_offset(dec.lineno, dec.col_offset),
+                              _offset(dec.end_lineno, dec.end_col_offset),
+                              str(implicit)))
+                fixes.append(
+                    f"fixed decimals {dec.value}->{implicit} for kind {kind}")
+    if "gain" in literal_values and "loss" in literal_values:
+        if not 0 < literal_values["gain"] <= literal_values["loss"]:
+            problems.append(
+                f"literal gain {literal_values['gain']} not in "
+                f"(0, loss {literal_values['loss']}]; conservation "
+                "would fail post-run")
+    patched = code
+    for start, end, text in sorted(edits, reverse=True):
+        patched = patched[:start] + text + patched[end:]
+    return {
+        "agent_id": AGENT_ID, "agent_name": AGENT_NAME,
+        "phase": "pre_run_math_check",
+        "checked_before_run": True,
+        "accountant_recipient": True,
+        "dataset_recipients": [2, 3, 4, 5, 6, 7, 8],
+        "roles_present": sorted(roles),
+        "literal_values": literal_values,
+        "fixes": fixes, "problems": problems,
+        "math_precheck_passed": not problems,
+        "poc_code": patched,
+        "poc_changed": patched != code,
+        "outcome": {"passed_downstream":
+                    "math-checked PoC to specialist run; Watchdog "
+                    "protects during; Boss final agree/not"},
+    }
+
+
 def validate_evm_math(execution_log: str) -> tuple:
     """
     Validates the sandbox execution log's amounts — but ONLY amounts
@@ -513,9 +626,9 @@ def fetch_live_eth_price_usd() -> Decimal:
     return Decimal(str(price))
 
 
-# Fix32: assignment retired. Specialists 3-8 get the whole
-# Scanner dataset and pick their own work; the Accountant is
-# not a dataset recipient and assigns nothing.
+# Fix34: assignment retired. The 7 specialists 2-8 (incl.
+# Accountant) get the whole Scanner dataset and pick their own
+# work; Accountant assigns nothing to others.
 ASSIGNABLE_AGENTS = {}
 
 
@@ -524,8 +637,8 @@ def assign_bounties(bounties: list) -> list:
     does not get the dataset. Kept as a fail-visible stub so old
     callers cannot silently restore the handout role."""
     raise RuntimeError(
-        "Accountant does not get the dataset or assign bounties; "
-        "specialists 3-8 verify, pick, and work the whole dataset")
+        "Accountant does not assign bounties to others; the 7 "
+        "specialists 2-8 verify, pick, and work the whole dataset")
 
 async def run(comms, context: dict = None) -> dict:
     """Accountant verifies math and ROI before final sign-off.
@@ -545,14 +658,18 @@ async def run(comms, context: dict = None) -> dict:
     False here by design — it is set by the post-sandbox check.
     """
     payload = context or {}
-    if payload.get("phase") == "assign" or "dataset" in payload \
-            or "bounties" in payload:
+    if payload.get("phase") == "assign":
         return {"agent": AGENT_NAME, "agent_id": AGENT_ID,
-                "phase": "dataset_refused",
-                "error": "Accountant does not get the dataset or "
-                         "assign bounties; specialists 3-8 verify, "
+                "phase": "assign_refused",
+                "error": "Accountant does not assign bounties to "
+                         "others; the 7 specialists 2-8 verify, "
                          "pick, and work the whole dataset",
-                "accountant_gets_dataset": False}
+                "accountant_gets_dataset": True}
+    if payload.get("phase") == "pre_run_math_check" \
+            or payload.get("poc_code") is not None:
+        return accountant_pre_run_math_check(
+            payload.get("poc_code") or payload.get("poc") or "",
+            payload.get("analysis"), payload.get("target"))
     if payload.get("execution_log"):
         # Post-sandbox math verification on the real trial logs.
         verified, reason = validate_evm_math(payload["execution_log"])

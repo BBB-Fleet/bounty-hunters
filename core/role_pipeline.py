@@ -1,8 +1,10 @@
 """Fix32 (Blade Dec 26 2026): Fleet 2 role design, exactly.
 
-- The Accountant does NOT get the Scanner dataset and does not
-  hand out / assign bounties.
-- Specialists (agents 3-8) get the WHOLE Scanner dataset.
+- Fix34 (Blade Dec 27): Accountant (2) IS the 7th specialist
+  and gets the Scanner dataset; money/math is his lane and he
+  participates in all other specialists' decisions. He does not
+  hand out / assign bounties to others.
+- Specialists (agents 2-8) get the WHOLE Scanner dataset.
   Specialists verify it, pick from it, work it to find bugs, and
   RUN the vulnerability/PoC they picked (simulation trials +
   Foundry verify, credited to the picking specialist 3-7;
@@ -30,7 +32,7 @@ from core.doability import (
     SPECIALIST_CAPABILITIES, match_specialist, verified_source_scope)
 from core.scanner_dataset import has_code_repo, has_public_repo
 
-DATASET_RECIPIENT_IDS = (3, 4, 5, 6, 7, 8)   # specialists, incl. Watchdog
+DATASET_RECIPIENT_IDS = (2, 3, 4, 5, 6, 7, 8)  # 7 specialists incl. Accountant+Watchdog
 AUTHOR_SPECIALIST_IDS = (3, 4, 5, 6, 7)
 ACCOUNTANT_ID = 2
 WATCHDOG_ID = 8
@@ -41,7 +43,7 @@ SEALING_TRIO_IDS = (2, 10, 8)  # Accountant, Boss, Watchdog
 
 ROLE_DESIGN = {
     "dataset_recipients": list(DATASET_RECIPIENT_IDS),
-    "accountant_gets_dataset": False,
+    "accountant_gets_dataset": True,
     "specialists_verify_pick_work_dataset": True,
     "specialists_run_picked_vulnerability_and_poc": True,
     "poc_execution_credit": "picking_specialist",
@@ -103,8 +105,7 @@ def whole_dataset(bounties, dataset=None):
 
 
 def handoff_dataset_to_specialists(bounties, dataset=None):
-    """Scanner -> specialists 3-8 ONLY. Accountant is not a
-    recipient and gets no dataset copy, no assignment role."""
+    """Scanner -> 7 specialists (2-8) incl. Accountant."""
     whole = whole_dataset(bounties, dataset)
     dhash = dataset_hash(whole)
     handoff = {
@@ -115,18 +116,18 @@ def handoff_dataset_to_specialists(bounties, dataset=None):
             "contract_count"),
         "recipient_agent_ids": list(DATASET_RECIPIENT_IDS),
         "recipients": [AGENT_NAMES[i] for i in DATASET_RECIPIENT_IDS],
-        "accountant_recipient": False,
+        "accountant_recipient": True,
         "accountant_agent_id": ACCOUNTANT_ID,
         "passed_downstream": (
-            "whole Scanner dataset to specialists 3-8 to verify, "
-            "pick, and work; Accountant does not get the dataset"),
+            "whole Scanner dataset to specialists 2-8 to verify, "
+            "pick, and work; Accountant is the 7th specialist and gets the dataset"),
     }
     for b in bounties or []:
         if isinstance(b, dict):
             b["specialist_dataset_hash"] = dhash
             b["specialist_dataset_recipients"] = list(
                 DATASET_RECIPIENT_IDS)
-            b["accountant_gets_dataset"] = False
+            b["accountant_gets_dataset"] = True
             # Legacy assignment is retired: specialists pick.
             b.pop("accountant_assignment", None)
     return handoff
@@ -216,7 +217,7 @@ def broadcaster_verify_sources(bounties, dataset=None):
         "outcome": {
             "passed_downstream": (
                 "verified source list + additional sources to "
-                "specialists 3-8 with the whole dataset"),
+                "specialists 2-8 with the whole dataset"),
         },
     }
 
@@ -234,13 +235,14 @@ def _domain_hits(agent_id, bounty):
 
 
 def specialist_verify_and_pick(bounties, dataset=None):
-    """Specialists 3-8 verify the WHOLE dataset and pick.
+    """Specialists 2-8 verify the WHOLE dataset and pick.
 
     Every specialist checks every program: eligibility is repo
     OR verified source; author pick follows the capability match
     when eligible, else the strongest domain-hit specialist.
     Watchdog (8) verifies the whole set for security and picks
-    nothing to author. Accountant picks/assigns nothing.
+    nothing to author. Accountant (2) verifies the whole set
+    for money/math and participates in every pick decision. Accountant verifies/picks with the other specialists; money/math is his lane.
     """
     whole = whole_dataset(bounties, dataset)
     dhash = dataset_hash(whole)
@@ -260,7 +262,8 @@ def specialist_verify_and_pick(bounties, dataset=None):
         verifications = []
         for agent_id in DATASET_RECIPIENT_IDS:
             hits = (_domain_hits(agent_id, b)
-                    if agent_id in AUTHOR_SPECIALIST_IDS else [])
+                    if agent_id in AUTHOR_SPECIALIST_IDS
+                    or agent_id == ACCOUNTANT_ID else [])
             verifications.append({
                 "agent_id": agent_id,
                 "agent_name": AGENT_NAMES[agent_id],
@@ -294,7 +297,7 @@ def specialist_verify_and_pick(bounties, dataset=None):
             "dataset_hash": dhash,
             "dataset_program_count": len(whole.get("programs") or []),
             "recipient_agent_ids": list(DATASET_RECIPIENT_IDS),
-            "accountant_recipient": False,
+            "accountant_recipient": True,
             "eligible_repo_or_verified_source": eligible,
             "has_public_repo": has_public_repo(b),
             "has_code_repo": has_code_repo(b),
@@ -325,7 +328,7 @@ def specialist_verify_and_pick(bounties, dataset=None):
         "dataset": whole,
         "dataset_hash": dhash,
         "recipient_agent_ids": list(DATASET_RECIPIENT_IDS),
-        "accountant_recipient": False,
+        "accountant_recipient": True,
         "per_specialist": [per_specialist[i]
                            for i in DATASET_RECIPIENT_IDS],
         "picks": picks,
@@ -333,7 +336,7 @@ def specialist_verify_and_pick(bounties, dataset=None):
         "outcome": {
             "passed_downstream": (
                 "specialists verified whole dataset and picked "
-                "their own work; Accountant assigned nothing"),
+                "their own work; Accountant participates in all specialist decisions (money/math)"),
         },
     }
 

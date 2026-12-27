@@ -581,6 +581,10 @@ class AgentComms:
                 "outcome_kind": payload.get("outcome_kind") or "",
                 "repo_url": payload.get("repo_url") or "",
                 "source_fetch_status": payload.get("source_fetch_status") or "",
+                "source_state": payload.get("source_state") or "",
+                "source_state_key": payload.get("source_state_key") or "",
+                "verified_source_records":
+                    payload.get("verified_source_records") or [],
                 # Fix26: files a clean NO_FINDING review cleared, and
                 # the commit they were cleared at.
                 "cleared_files": list(payload.get("cleared_files") or []),

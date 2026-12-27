@@ -9,9 +9,12 @@ schedules these runs; each run picks up where the last left off via
 the ledger-tracked 5-try cap, and rows are written per attempt as
 each completes):
 
-Fix32 (Blade Dec 26 2026) — 11 agents, no Agent 12, no Agent 99.
-Accountant does NOT get the dataset and assigns nothing.
-Specialists 3-8 get the WHOLE Scanner dataset; specialists
+Fix34 (Blade Dec 27 2026) — 11 agents, no Agent 12, no Agent 99.
+Accountant is the 7th specialist, gets the dataset, money/math
+lane, checks/fixes math BEFORE the specialist run (three-part
+check: specialist pick/vuln/PoC -> Accountant math -> specialist
+run + Watchdog protects during -> Boss final agree/not).
+Specialists 2-8 get the WHOLE Scanner dataset; specialists
 verify, pick, and work it to find bugs. Watchdog is security:
 no data leak when running the PoC, no public-info leak from the
 specialist. Broadcaster helps verify sources / find more.
@@ -22,7 +25,7 @@ sure it all gets to Neon for Fleet 1. Fleet 2 NEVER denies.
 Phase 0: Practice cycle (real Damn Vulnerable DeFi target, real specialist run)
 Phase 1: Scanner (1) checks all 12 bounty sites, builds dataset
 Phase 1b: Broadcaster (9) verifies sources / finds more sources
-Phase 2: Specialists 3-8 receive WHOLE dataset, verify + pick
+Phase 2: 7 Specialists 2-8 receive WHOLE dataset, verify + pick
 Phase 3: Specialist authoring (3 Bridge / 4 Lender / 5 Gas /
   6 Solana / 7 Minter); Watchdog (8) leak-security on output
 Phase 4: Watchdog sandbox/scope containment, runs PoC x3
@@ -58,7 +61,7 @@ from agents.b2_1_scanner import (
     LAST_SCAN_REPORT,
                                  run as run_b2_scanner)  # Agent 1:  Scanner
 from agents.b2_2_accountant import (
-    run as run_b2_accountant, validate_evm_math)  # Agent 2: Accountant (no dataset)
+    run as run_b2_accountant, validate_evm_math)  # Agent 2: Accountant (7th specialist)
 from agents.b2_3_bridge import run as run_b2_bridge             # Agent 3:  Bridge Specialist
 from agents.b2_4_lender import run as run_b2_lender             # Agent 4:  Lender Specialist
 from agents.b2_5_gas_requester import run as run_b2_gas         # Agent 5:  Gas Requester
@@ -251,6 +254,12 @@ def _scanner_work(bounty, target):
             if isinstance(f, dict) and f.get("path")][:50],
         "source_fetch_status": target.get("source_fetch_status") or "",
         "source_fetch_reason": target.get("source_fetch_reason") or "",
+        "source_state": target.get("source_state") or "",
+        "source_state_key": target.get("source_state_key") or "",
+        "verified_source_records":
+            target.get("verified_source_records") or [],
+        "verified_source_fetch":
+            target.get("verified_source_fetch") or {},
         "onchain_verified_count":
             target.get("onchain_verified_count") or 0,
         "onchain_verification_error":
@@ -325,8 +334,7 @@ def _scanner_work(bounty, target):
             "platform": program["platform"],
             "passed_downstream":
                 "program + scope contracts + source inventory "
-                "whole dataset to specialists 3-8 (Accountant "
-                "does not get the dataset)",
+                "whole dataset to 7 specialists 2-8 incl. Accountant",
         },
     }
 
@@ -389,8 +397,8 @@ def _wp_block(bounty, target=None, analysis=None, poc_code="",
 
 def _record_role_work(bounty, pool=None, dataset=None):
     """Fix32 shown work: Broadcaster source verification, then
-    specialists 3-8 verify/pick from the WHOLE dataset.
-    Accountant receives no dataset and assigns nothing.
+    specialists 2-8 verify/pick from the WHOLE dataset.
+    Accountant (7th specialist) receives dataset, assigns nothing to others.
     Idempotent per attempt via bounty flags."""
     if bounty.get("_role_work_recorded"):
         return bounty.get("_role_handoff") or {}
@@ -413,7 +421,7 @@ def _record_role_work(bounty, pool=None, dataset=None):
                 if item.get(key) not in (None, "", {}, []):
                     bounty[key] = item[key]
             break
-    bounty["accountant_gets_dataset"] = False
+    bounty["accountant_gets_dataset"] = True
     bounty.pop("accountant_assignment", None)
     bounty["_scanner_dataset"] = handoff["dataset"]
     bounty["_role_handoff"] = {
@@ -440,7 +448,7 @@ def _record_role_work(bounty, pool=None, dataset=None):
         }],
         outcome=broadcaster["outcome"])
     pick = bounty.get("specialist_pick") or {}
-    for agent_id in range(3, 9):
+    for agent_id in range(2, 9):
         mine = [x for x in picked["picks"]
                 if x.get("picked_by_agent_id") == agent_id]
         verification = next(
@@ -450,7 +458,7 @@ def _record_role_work(bounty, pool=None, dataset=None):
             sources={"dataset_hash": handoff["dataset_hash"],
                      "dataset_recipients":
                          handoff["recipient_agent_ids"],
-                     "accountant_recipient": False},
+                     "accountant_recipient": True},
             verification_method={
                 "dataset": "specialist received WHOLE Scanner "
                            "dataset; verified every program; "
@@ -475,7 +483,7 @@ def _record_role_work(bounty, pool=None, dataset=None):
                 "author_agent_id": pick.get("author_agent_id"),
                 "passed_downstream": (
                     "specialist works picked dataset program; "
-                    "Accountant assigned nothing")})
+                    "Accountant participates in all decisions")})
     return bounty["_role_handoff"]
 
 
@@ -766,7 +774,7 @@ def normalize_scanner_output(scanner_result) -> list[dict]:
                 b.get("specialist_dataset_hash") or "",
             "specialist_dataset_recipients":
                 list(b.get("specialist_dataset_recipients") or []),
-            "accountant_gets_dataset": False,
+            "accountant_gets_dataset": True,
             # Fix31: structured scope + dataset record must survive
             # normalization or the loop gate re-check loses the
             # verified-source/address-only verdict Scanner made.
@@ -1039,7 +1047,11 @@ def _payload_target(target: dict) -> dict:
     target = dict(target or {})
     files = target.pop("source_files", None) or []
     target["source_inventory"] = [
-        {"path": f.get("path", ""), "bytes": len(f.get("content") or "")}
+        {"path": f.get("path", ""), "bytes": len(f.get("content") or ""),
+         "source_provider": f.get("source_provider"),
+         "source_address": f.get("source_address"),
+         "chain_id": f.get("chain_id"),
+         "source_hash": f.get("source_hash")}
         for f in files if isinstance(f, dict)]
     target.pop("analysis", None)
     target.pop("source_analysis", None)
@@ -1264,12 +1276,22 @@ def _intake_what_tried(bounty: dict, target: dict) -> list:
 
 
 def _prior_na_same_state(prior_attempts, target: dict):
-    """Prior NA/no-source row for the same repo/fetch state, if any.
+    """Prior NA/no-source row for the SAME source state, if any.
 
-    Re-staging the identical NA row every hourly run is spam and
-    burns nothing useful; the runner skips without staging/counting
-    until the repo/source state actually changes.
-    """
+    Fix34: source state is four-valued (no_source /
+    available_not_retrieved / retrieved_not_validated /
+    validated_ready) with a change key over repo, fetch status,
+    verified-source records and fetched file hashes. Identical
+    state skips without staging/burning a try; genuinely changed
+    source evidence (e.g. verified source now available after a
+    prior no-source staging) must NOT skip. Legacy prior rows
+    have no key: they only match when current state is still
+    no_source with the same repo/fetch status."""
+    target = target or {}
+    if target.get("source_files"):
+        return None  # validated source now: never same-state NA
+    cur_state = target.get("source_state") or ""
+    cur_key = target.get("source_state_key") or ""
     for prior in prior_attempts or []:
         if not isinstance(prior, dict):
             continue
@@ -1278,6 +1300,16 @@ def _prior_na_same_state(prior_attempts, target: dict):
         if prior.get("outcome_kind") not in (
                 "not_applicable_no_source", "not_applicable"):
             continue
+        prior_key = prior.get("source_state_key") or ""
+        if prior_key and cur_key:
+            if prior_key == cur_key:
+                return prior
+            continue
+        prior_state = prior.get("source_state") or ""
+        if prior_state and cur_state and prior_state != cur_state:
+            continue
+        if cur_state and cur_state != "no_source":
+            continue  # legacy NA vs now-available source: changed
         if (prior.get("repo_url") or "") == (target.get("repo_url") or "") \
                 and (prior.get("source_fetch_status") or "") == \
                 (target.get("source_fetch_status") or ""):
@@ -1465,6 +1497,12 @@ async def _stage_outcome(comms: BountyComms, bounty: dict, target: dict, reason:
         "asset_class": (target or {}).get("asset_class"),
         "source_fetch_status": (target or {}).get("source_fetch_status"),
         "source_fetch_reason": (target or {}).get("source_fetch_reason"),
+        "source_state": (target or {}).get("source_state") or "",
+        "source_state_key": (target or {}).get("source_state_key") or "",
+        "verified_source_records":
+            (target or {}).get("verified_source_records") or [],
+        "verified_source_fetch":
+            (target or {}).get("verified_source_fetch") or {},
         "date": attempt_started_at,
         "attempt_started_at": attempt_started_at,
         "decided_at": decided_at,
@@ -1498,7 +1536,7 @@ async def _stage_outcome(comms: BountyComms, bounty: dict, target: dict, reason:
         "specialist_pick": bounty.get("specialist_pick") or {},
         "specialist_dataset_hash":
             bounty.get("specialist_dataset_hash") or "",
-        "accountant_gets_dataset": False,
+        "accountant_gets_dataset": True,
         "watchdog_leak_check": leak_check,
         "trio_math_work_seal": trio,
         "closer_watchdog_completion": completion,
@@ -1820,8 +1858,8 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     """
     Runs full Fleet 2 pipeline for a single bounty (one attempt):
     Scanner dataset -> Broadcaster verifies/finds sources ->
-    specialists 3-8 get WHOLE dataset, verify/pick/work it
-    (Accountant gets no dataset, assigns nothing) -> Watchdog
+    specialists 2-8 get WHOLE dataset, verify/pick/work it
+    (Accountant 7th specialist, assigns nothing to others) -> Watchdog
     leak security + trials -> Accountant math -> Boss consensus
     -> Broadcaster format -> Accountant+Boss+Watchdog math/work/
     sealed -> Closer+Watchdog completion -> Closer submits all
@@ -1853,8 +1891,8 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "fleet1_market_data": bounty.get("fleet1_market_data") or {},
         "discovery_help": bool(bounty.get("discovery_help"))})
     bounty["_work_proofs"] = []
-    # Fix32: Broadcaster source verification + specialists 3-8
-    # whole-dataset verify/pick. Accountant: no dataset, no assign.
+    # Fix32: Broadcaster source verification + specialists 2-8
+    # whole-dataset verify/pick. Accountant: dataset recipient, no assign-to-others.
     _record_role_work(bounty)
     chain.record(9, "verify_sources_find_more", {
         "dataset_hash": bounty.get("specialist_dataset_hash"),
@@ -1863,7 +1901,7 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "dataset_hash": bounty.get("specialist_dataset_hash"),
         "recipient_agent_ids":
             bounty.get("specialist_dataset_recipients"),
-        "accountant_recipient": False,
+        "accountant_recipient": True,
         "specialist_pick": bounty.get("specialist_pick") or {}})
 
     print(f"[PIPELINE] Cycle {cycle_index} :: Processing bounty {bounty_id} :: {bounty_title} :: {platform}")
@@ -1934,7 +1972,7 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         if prior_na is not None:
             print(f"[PIPELINE] {bounty_id}: NA/no-source already staged "
                   f"(try {prior_na.get('attempt_count')}) with same "
-                  f"repo/fetch state — skipping without staging or "
+                  f"source state ({target.get('source_state')}) — skipping without staging or "
                   f"burning a try.")
             return {"outcome": "more_research_required",
                     "fleet2_outcome": MORE_RESEARCH_REQUIRED,
@@ -2299,6 +2337,68 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             trial_results_reason="no trials ran: Watchdog leak block",
             root_cause=_root_cause_chain(
                 target, analysis, "watchdog leak block"))
+    # Fix34 three-part check part 1: Accountant (7th specialist,
+    # dataset recipient) checks/fixes math BEFORE specialist run
+    # (Foundry + trials below); Watchdog protects during; Boss
+    # final agree/not. Safe literal fixes patch the PoC here.
+    accountant_payload = {
+        "phase": "pre_run_math_check",
+        "poc_code": simulation_poc or analysis.get("simulation_poc") or "",
+        "analysis": analysis,
+        "bounty": {k: v for k, v in bounty.items()
+                   if k not in ("_scanner_pool", "_role_handoff")},
+        "dataset": bounty.get("_scanner_dataset"),
+        "dataset_recipients": [2, 3, 4, 5, 6, 7, 8],
+        "target": target,
+        "intel": intel,
+        "telemetry": {
+            "platform": platform,
+            "repo_url": bounty.get("repo_url"),
+        },
+    }
+    accountant_res = await run_b2_accountant(
+        comms_for(comms, 2), accountant_payload)
+    _wp(bounty, 2, "accountant_pre_run_math_check",
+        sources={"program_url": bounty.get("platform_url") or "",
+                 "platform": platform,
+                 "repo": bounty.get("repo_url") or ""},
+        verification_method={
+            "payout": "program maximum is a ceiling, never a "
+                      "finding estimate (fix #10)",
+            "pre_run": "typed gain/loss contract checked/fixed before specialist run"},
+        records={
+            "bounty_id": bounty_id,
+            "program_max_payout_usd":
+                bounty.get("program_max_payout_usd"),
+            "accountant_result": {
+                k: v for k, v in (accountant_res or {}).items()
+                if k != "poc_code"}
+            if isinstance(accountant_res, dict) else {},
+        },
+        checks=[{
+            "check": "Accountant math checked/fixed BEFORE specialist run",
+            "result": str((accountant_res or {}).get("math_precheck_passed")
+                          if isinstance(accountant_res, dict) else None),
+            "error": (accountant_res or {}).get("error") or ""
+            if isinstance(accountant_res, dict) else "",
+        }],
+        outcome={k: accountant_res.get(k) for k in
+                 ("checked_before_run", "math_precheck_passed",
+                  "fixes", "problems", "poc_changed")
+                 if isinstance(accountant_res, dict)})
+
+    if isinstance(accountant_res, dict) and accountant_res.get("poc_changed"):
+        simulation_poc = accountant_res["poc_code"]
+        analysis["simulation_poc"] = simulation_poc
+        print(f"[PIPELINE] Accountant pre-run math fixes: "
+              f"{accountant_res.get('fixes')}")
+    bounty["_accountant_pre_run"] = accountant_res
+    chain.record(2, "pre_run_math_check", {
+        "checked_before_run": True,
+        "fixes": (accountant_res or {}).get("fixes") or [],
+        "problems": (accountant_res or {}).get("problems") or [],
+        "math_precheck_passed":
+            (accountant_res or {}).get("math_precheck_passed")})
     # Fix29: Foundry PRIMARY EVM gate, evaluated before the
     # Python-simulation gates below (Fix27 had it last, after sim
     # trials/math/Boss, so a grounded EVM hypothesis with no valid
@@ -2435,48 +2535,6 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
                 or (foundry_res or {}).get("test_code") or ""),
             "target_file": analysis.get("target_file", ""),
             "target_function": analysis.get("target_function", "")})
-    # Accountant math/ROI only. It does NOT get the dataset:
-    # payload carries no dataset/bounties and bounty copy strips
-    # the specialist dataset.
-    accountant_payload = {
-        "bounty": {k: v for k, v in bounty.items()
-                   if k not in ("_scanner_dataset", "_scanner_pool",
-                                "_role_handoff")},
-        "target": target,
-        "intel": intel,
-        "telemetry": {
-            "platform": platform,
-            "repo_url": bounty.get("repo_url"),
-        },
-    }
-    accountant_res = await run_b2_accountant(
-        comms_for(comms, 2), accountant_payload)
-    _wp(bounty, 2, "accountant_math_roi",
-        sources={"program_url": bounty.get("platform_url") or "",
-                 "platform": platform,
-                 "repo": bounty.get("repo_url") or ""},
-        verification_method={
-            "payout": "program maximum is a ceiling, never a "
-                      "finding estimate (fix #10)",
-            "roi": "Accountant math over specialist output values"},
-        records={
-            "bounty_id": bounty_id,
-            "program_max_payout_usd":
-                bounty.get("program_max_payout_usd"),
-            "accountant_result": accountant_res
-            if isinstance(accountant_res, dict) else {},
-        },
-        checks=[{
-            "check": "math/ROI on specialist output",
-            "result": str((accountant_res or {}).get("math_verified")
-                          if isinstance(accountant_res, dict) else None),
-            "error": (accountant_res or {}).get("error") or ""
-            if isinstance(accountant_res, dict) else "",
-        }],
-        outcome={k: accountant_res.get(k) for k in
-                 ("error", "math_verified", "roi", "estimated_payout")
-                 if isinstance(accountant_res, dict)})
-
     # Phase 3 Fix19: specialist output is the authored result itself.
     specialist_res = dict(authored_res)
     specialist_res.update({
@@ -3267,7 +3325,7 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "role_design": ROLE_DESIGN,
         "specialist_dataset_hash":
             bounty.get("specialist_dataset_hash"),
-        "accountant_gets_dataset": False,
+        "accountant_gets_dataset": True,
         "watchdog_leak_check": formatted_leak,
         "trio_math_work_seal": trio,
         "closer_watchdog_completion": completion,
@@ -3361,7 +3419,7 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             "specialist_pick": bounty.get("specialist_pick") or {},
             "specialist_dataset_hash":
                 bounty.get("specialist_dataset_hash") or "",
-            "accountant_gets_dataset": False,
+            "accountant_gets_dataset": True,
             "watchdog_leak_check": formatted_leak,
             "trio_math_work_seal": trio,
             "closer_watchdog_completion": completion,
@@ -3753,9 +3811,8 @@ async def run_bounty_loop(comms=None, scanner_fn=None, process_fn=None,
             scanner_res = await scanner_fn(
                 comms_for(comms, 1), {"target_platform": TARGET_PLATFORM})
             bounties = normalize_scanner_output(scanner_res)
-            # Fix32: Broadcaster verifies/finds sources; specialists
-            # 3-8 get WHOLE dataset, verify/pick/work it. Accountant
-            # gets no dataset and assigns nothing.
+            # Fix34: Broadcaster verifies/finds sources; 7
+            # specialists 2-8 get WHOLE dataset, verify/pick/work.
             dataset = LAST_SCAN_REPORT.get("bounties_onchain_data")
             broadcaster_sources = broadcaster_verify_sources(
                 bounties, dataset)
@@ -3768,11 +3825,11 @@ async def run_bounty_loop(comms=None, scanner_fn=None, process_fn=None,
             print(f"[PIPELINE] Broadcaster verified sources for "
                   f"{broadcaster_sources['program_count']} program(s), "
                   f"{broadcaster_sources['additional_source_count']} "
-                  f"additional source(s); specialists 3-8 received "
+                  f"additional source(s); specialists 2-8 received "
                   f"whole dataset ({handoff['program_count']} programs, "
                   f"hash {handoff['dataset_hash'][:16]}...) and picked "
                   f"{specialist_picks['picked_count']}; Accountant "
-                  f"got no dataset; Scanner checked "
+                  f"included; Scanner checked "
                   f"{LAST_SCAN_REPORT.get('sources_checked', 12)} sites")
             pools_done += 1
 
