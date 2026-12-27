@@ -5,7 +5,7 @@ Fix25 (Blade Dec 20 2026): "Watchdog is the asset security hardcore
 fleet wallet security." The Watchdog guards the fleet's assets and
 wallets: no keys, no wallet material and no network ever reach a
 simulation; scope containment fails closed; it decides/runs the
-security validation of specialist drafts (agents 3-8) and seals
+security validation of specialist drafts (agents 2-8) and seals
 hashes with the Accountant and Boss (no Agent 12). Executes an
 untrusted, LLM-written SIMULATION PoC three times and hands the
 three real trial records to the Boss. A containment/scope refusal

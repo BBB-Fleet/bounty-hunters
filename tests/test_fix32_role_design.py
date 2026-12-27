@@ -61,29 +61,34 @@ def pool():
 
 
 class DatasetHandoffTest(unittest.TestCase):
-    def test_specialists_3_to_8_whole_dataset_accountant_excluded(self):
+    def test_seven_specialists_2_to_8_whole_dataset_accountant_included(self):
         bounties = pool()
         handoff = handoff_dataset_to_specialists(bounties)
         self.assertEqual(handoff["recipient_agent_ids"],
-                         [3, 4, 5, 6, 7, 8])
-        self.assertFalse(handoff["accountant_recipient"])
+                         [2, 3, 4, 5, 6, 7, 8])
+        self.assertTrue(handoff["accountant_recipient"])
         self.assertEqual(handoff["program_count"], 3)
         self.assertTrue(handoff["dataset_hash"])
         for b in bounties:
-            self.assertFalse(b["accountant_gets_dataset"])
+            self.assertTrue(b["accountant_gets_dataset"])
             self.assertEqual(b["specialist_dataset_recipients"],
-                             [3, 4, 5, 6, 7, 8])
+                             [2, 3, 4, 5, 6, 7, 8])
             self.assertNotIn("accountant_assignment", b)
 
-    def test_accountant_refuses_dataset_and_assignment(self):
+    def test_accountant_gets_dataset_refuses_assigning_others(self):
+        # Fix34: Accountant is 7th specialist (dataset recipient);
+        # assigning bounties to others stays retired.
         with self.assertRaises(RuntimeError):
             accountant.assign_bounties(pool())
         res = asyncio.run(accountant.run(
             None, {"phase": "assign", "dataset": {"programs": []}}))
-        self.assertFalse(res["accountant_gets_dataset"])
+        self.assertTrue(res["accountant_gets_dataset"])
         res = asyncio.run(accountant.run(
-            None, {"bounties": pool()}))
-        self.assertFalse(res["accountant_gets_dataset"])
+            None, {"phase": "pre_run_math_check", "poc_code": "",
+                   "dataset": {"programs": []}}))
+        self.assertTrue(res["checked_before_run"])
+        self.assertEqual(res["dataset_recipients"],
+                         [2, 3, 4, 5, 6, 7, 8])
 
     def test_specialists_verify_pick_repo_or_verified_source(self):
         bounties = pool()
@@ -102,16 +107,16 @@ class DatasetHandoffTest(unittest.TestCase):
             self.assertEqual(
                 [v["agent_id"]
                  for v in pick["specialist_verifications"]],
-                [3, 4, 5, 6, 7, 8])
-            self.assertFalse(pick["accountant_recipient"])
+                [2, 3, 4, 5, 6, 7, 8])
+            self.assertTrue(pick["accountant_recipient"])
         self.assertEqual(bounties[0]["assigned_agent_id"], 3)
 
     def test_specialist_module_pick_from_dataset(self):
         bounties = pool()
         out = bridge.pick_from_dataset(bounties)
         self.assertEqual(out["recipient_agent_ids"],
-                         [3, 4, 5, 6, 7, 8])
-        self.assertFalse(out["accountant_recipient"])
+                         [2, 3, 4, 5, 6, 7, 8])
+        self.assertTrue(out["accountant_recipient"])
         self.assertEqual(out["dataset_program_count"], 3)
         self.assertTrue(out["picked"])
 
@@ -204,9 +209,9 @@ class TrioAndCompletionTest(unittest.TestCase):
         self.assertIn("leak_clean", missing["missing"])
 
     def test_role_design_exact(self):
-        self.assertFalse(ROLE_DESIGN["accountant_gets_dataset"])
+        self.assertTrue(ROLE_DESIGN["accountant_gets_dataset"])
         self.assertEqual(ROLE_DESIGN["dataset_recipients"],
-                         [3, 4, 5, 6, 7, 8])
+                         [2, 3, 4, 5, 6, 7, 8])
         self.assertTrue(
             ROLE_DESIGN["specialists_verify_pick_work_dataset"])
         self.assertIn("math", ROLE_DESIGN["accountant_boss_watchdog"])
@@ -224,14 +229,13 @@ class RunnerRoleWorkTest(unittest.TestCase):
         actions = {(e["agent_id"], e["action"])
                    for e in bounty["_work_proofs"]}
         self.assertIn((9, "verify_sources_find_more"), actions)
-        for aid in range(3, 9):
+        for aid in range(2, 9):
             self.assertIn((aid, "verify_pick_whole_dataset"), actions)
-        self.assertNotIn(2, {a for a, _ in actions})
         for entry in bounty["_work_proofs"]:
             for key in ("sources", "verification_method", "records",
                         "checks", "outcome"):
                 self.assertIn(key, entry)
-        self.assertFalse(bounty["accountant_gets_dataset"])
+        self.assertTrue(bounty["accountant_gets_dataset"])
 
 
 class SpecialistRunsPickedPocTest(unittest.TestCase):

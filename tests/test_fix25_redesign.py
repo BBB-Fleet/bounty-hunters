@@ -208,9 +208,9 @@ class ScannerTest(unittest.TestCase):
 
 
 class AccountantWatchdogTest(unittest.TestCase):
-    def test_accountant_does_not_get_dataset_or_assign(self):
-        # Fix32 (Blade Dec 26): specialists 3-8 get whole dataset,
-        # verify/pick/work it; Accountant assigns nothing.
+    def test_accountant_seventh_specialist_gets_dataset_no_assign_others(self):
+        # Fix34 (Blade Dec 27): 7 specialists 2-8 get whole dataset;
+        # Accountant included, assigns nothing to others.
         bounties = [
             {"bounty_id": "immunefi:bridge", "bounty_title": "Bridge",
              "vulnerability_type": "cross_chain_bridge",
@@ -227,13 +227,13 @@ class AccountantWatchdogTest(unittest.TestCase):
             handoff_dataset_to_specialists, specialist_verify_and_pick)
         handoff = handoff_dataset_to_specialists(bounties)
         self.assertEqual(handoff["recipient_agent_ids"],
-                         [3, 4, 5, 6, 7, 8])
-        self.assertFalse(handoff["accountant_recipient"])
+                         [2, 3, 4, 5, 6, 7, 8])
+        self.assertTrue(handoff["accountant_recipient"])
         picked = specialist_verify_and_pick(bounties, handoff["dataset"])
         self.assertEqual(picked["picked_count"], 2)
         self.assertEqual(bounties[1]["assigned_agent_id"], 6)
         for b in bounties:
-            self.assertFalse(b["accountant_gets_dataset"])
+            self.assertTrue(b["accountant_gets_dataset"])
             self.assertNotIn("accountant_assignment", b)
 
     def test_accountant_math_verification_phase(self):
@@ -287,7 +287,7 @@ class StageOutcomeTest(unittest.TestCase):
         self.assertEqual(
             [v["agent_id"] for v in payload["triple_verification"]],
             [2, 10, 8])  # Fix32 trio
-        self.assertFalse(payload["accountant_gets_dataset"])
+        self.assertTrue(payload["accountant_gets_dataset"])
         self.assertIn("closer_watchdog_completion", payload)
         self.assertIn("watchdog_leak_check", payload)
         self.assertEqual(payload["submitted_to_neon_by_agent_id"], 11)

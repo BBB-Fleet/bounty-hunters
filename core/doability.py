@@ -21,6 +21,12 @@ import re
 # keywords match against program scope/title/type text (scanner side)
 # and against function names / source text (pre-flight side).
 SPECIALIST_CAPABILITIES = {
+    2: {"name": "accountant", "label": "Accountant",
+        "languages": ("solidity", "vyper"),
+        "keywords": ("money", "math", "accounting", "fee", "fees",
+                     "interest", "price", "oracle", "vault", "share",
+                     "shares", "balance", "amount", "reward",
+                     "liquidat", "collateral", "deposit", "withdraw")},
     3: {"name": "bridge", "label": "Bridge",
         "languages": ("solidity", "vyper"),
         "keywords": ("bridge", "cross-chain", "cross chain", "relay",

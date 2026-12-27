@@ -153,15 +153,16 @@ GROQ_BASE_URL: str = os.environ.get(
 FLEET_LLM_PRIMARY: str = os.environ.get("FLEET_LLM_PRIMARY", "nvidia")
 
 # === 11-Agent Fleet Registry (Fix32, Blade Dec 26 2026) ===
-# No Agent 12, no Agent 99. Accountant does NOT get the dataset.
-# Specialists 3-8 get the WHOLE Scanner dataset, verify/pick/work
+# No Agent 12, no Agent 99. Fix34: Accountant is 7th specialist,
+# gets dataset, money/math lane, pre-run math check/fix.
+# Specialists 2-8 get the WHOLE Scanner dataset, verify/pick/work
 # it. Watchdog = leak security. Broadcaster verifies/finds
 # sources. Accountant+Boss+Watchdog check math, verify work,
 # sealed. Closer+Watchdog verify submittable completion to Neon
 # for Fleet 1. Fleet 2 never denies; Fleet 1 approves/denies.
 AGENTS: Dict[int, str] = {
-    1: "Scanner — checks all 12 bounty sites, builds whole dataset for specialists 3-8",
-    2: "Accountant — NO dataset, assigns nothing; checks math with Boss+Watchdog, verifies work, sealing",
+    1: "Scanner — checks all 12 bounty sites, builds whole dataset for specialists 2-8",
+    2: "Accountant — 7th specialist, gets whole dataset; money/math, participates in all decisions, checks/fixes math before run; sealing trio",
     3: "Bridge — gets whole dataset, verifies/picks/works it; cross-chain specialist, drafts PoC",
     4: "Lender — gets whole dataset, verifies/picks/works it; DeFi/lending specialist, drafts PoC",
     5: "Gas Requester — gets whole dataset, verifies/picks/works it; gas/DoS specialist, drafts PoC",

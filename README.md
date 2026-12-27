@@ -36,16 +36,20 @@ Bounded hourly runs, driven by `.github/workflows/deploy-v3.yml`:
 
 ---
 
-### Bounty Pipeline (Fix32, Blade Dec 26 2026)
+### Bounty Pipeline (Fix34, Blade Dec 27 2026)
 
-Accountant does **not** get the dataset. Specialists 3-8 get the
+Accountant is the 7th specialist and gets the dataset (money/math
+lane, participates in all decisions, checks/fixes math BEFORE the
+specialist run — three-part check). Specialists 2-8 get the
 **whole** Scanner dataset; specialists verify, pick, and work it.
+Specialist source-fetch consumes Scanner verified-source records
+(Sourcify/Routescan/Blockscout), not just GitHub repos.
 
 | Phase | Name | Lead Agent | Description |
 |-------|------|-----------|-------------|
 | 1 | **The Hunt** | Agent 1 (Scanner) | Checks all bounty sites, builds whole dataset |
 | 1b | **Verify sources** | Agent 9 (Broadcaster) | Verifies sources / finds more sources |
-| 2 | **Verify + pick** | Agents 3-8 specialists | Receive whole dataset, verify every program, pick own work (repo OR verified source) |
+| 2 | **Verify + pick** | Agents 2-8 specialists (7) | Receive whole dataset, verify every program, pick own work (repo OR verified source) |
 | 3 | **Work dataset** | Agents 3-7 specialists | Find bugs, draft real PoC or honest NO REAL POC (UNSURE) |
 | 4 | **Leak security + sandbox** | Agent 8 (Watchdog) | No data leak running PoC, no public-info leak from specialist; scope containment, runs PoC x3 |
 | 5 | **Math/work/sealed** | Accountant (2) + Boss (10) + Watchdog (8) | Check math, verify work, make sure sealed |
@@ -59,7 +63,7 @@ Accountant does **not** get the dataset. Specialists 3-8 get the
 | ID | Codename | Specialty & Architectural Role |
 |----|----------|--------------------------------|
 | 1 | Scanner | Checks all 12 bounty sites; ranks with Fleet 1 real-world market data |
-| 2 | Accountant | Does NOT get dataset, assigns nothing; checks math/work/sealed with Boss+Watchdog |
+| 2 | Accountant | 7th specialist: whole dataset, money/math, pre-run math check/fix; sealing trio |
 | 3 | Bridge | Whole dataset: verify/pick/work; cross-chain specialist, drafts PoC |
 | 4 | Lender | Whole dataset: verify/pick/work; DeFi/lending specialist, drafts PoC |
 | 5 | Gas Requester | Whole dataset: verify/pick/work; gas/DoS specialist, drafts PoC |

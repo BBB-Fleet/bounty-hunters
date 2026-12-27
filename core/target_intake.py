@@ -44,6 +44,9 @@ from core.repo_scoring import SIDE_REPO_TOKENS, side_repo_verdict
 from core.scanner_scope import (
     checksum_address, normalize_structured_scope,
     verify_contracts as _verify_onchain_contracts)
+from core.verified_source_fetch import (
+    fetch_verified_source_files, source_state, source_state_key,
+    verified_source_records)
 
 ZERO_ADDRESS = "0x0000000000000000000000000000000000000000"
 # Boundaries both sides: a 41+ hex/alnum token is not an address.
@@ -1479,6 +1482,37 @@ def resolve_target(bounty: dict) -> dict:
                       "extensions": {}}
         notes.append(fetch_info["reason"])
 
+    # Fix34: specialist source-fetch consumes Scanner verified-
+    # source records, not just GitHub. Repo fetch failed/absent
+    # but structured in-scope contracts exist -> ask Sourcify/
+    # Routescan/Blockscout for provider-verified source of the
+    # exact in-scope address+chain (record provider first).
+    verified_fetch = {"source_files": [], "records": [],
+                      "state": "", "reason": ""}
+    if not source_files and structured_scope:
+        try:
+            verified_fetch = fetch_verified_source_files(
+                structured_scope)
+        except Exception as e:  # fail visible, never crash intake
+            verified_fetch = {
+                "source_files": [], "records": [],
+                "state": "available_not_retrieved",
+                "reason": f"verified-source fetch error: "
+                          f"{type(e).__name__}: {e}"}
+        if verified_fetch["source_files"]:
+            source_files = verified_fetch["source_files"]
+            notes.append(
+                "verified source fetched for specialist: "
+                + verified_fetch["reason"]
+                + f" ({len(source_files)} file(s))")
+            fetch_info = {
+                "status": "verified_source",
+                "reason": verified_fetch["reason"],
+                "extensions": fetch_info.get("extensions", {})}
+        else:
+            notes.append("verified-source fetch: "
+                         + verified_fetch["reason"])
+
     # Discovery-only verdict: tree-proven policy/docs-only repo with
     # no real code repo resolvable from program scope. The runner
     # skips it with this reason — no specialist assigned, no non-PASS
@@ -1685,6 +1719,35 @@ def resolve_target(bounty: dict) -> dict:
         "asset_class": asset_class,
         "source_fetch_status": fetch_info.get("status", ""),
         "source_fetch_reason": fetch_info.get("reason", ""),
+        # Fix34 source-state: four states + change key for dedupe.
+        "source_state": source_state(
+            source_files=source_files,
+            verified_records=verified_source_records(
+                {"structured_scope": structured_scope}),
+            structured_entries=structured_scope,
+            fetch_status=fetch_info.get("status", ""),
+            retrieved_validated=(
+                True if verified_fetch["source_files"] else None)),
+        "verified_source_records": verified_source_records(
+            {"structured_scope": structured_scope}),
+        "verified_source_fetch": {
+            "state": verified_fetch.get("state", ""),
+            "reason": verified_fetch.get("reason", ""),
+            "records": verified_fetch.get("records", [])},
+        "source_state_key": source_state_key(
+            repo_url=repo_url,
+            fetch_status=fetch_info.get("status", ""),
+            state=source_state(
+                source_files=source_files,
+                verified_records=verified_source_records(
+                    {"structured_scope": structured_scope}),
+                structured_entries=structured_scope,
+                retrieved_validated=(
+                    True if verified_fetch["source_files"] else None)),
+            verified_records=verified_source_records(
+                {"structured_scope": structured_scope}),
+            source_files=source_files,
+            structured_entries=structured_scope),
         "repo_extensions": fetch_info.get("extensions", {}),
         "source_fetch_ranking": fetch_info.get("fetch_ranking", []),
         # Tree-verification verdict (Grafana gate): source_verified
