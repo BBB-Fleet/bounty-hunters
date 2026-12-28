@@ -76,6 +76,41 @@ Specialist source-fetch consumes Scanner verified-source records
 
 There is no Agent 12 and no Agent 99. Fleet 2 outcomes: PASS / POSSIBLE / UNSURE / MORE_RESEARCH_REQUIRED — never denied. Fleet 1 approves/denies.
 
+### Correction loop / Neon returns (Fix35/Fix36, Blade Dec 27-28 2026)
+
+Fleet 1 verifies only — passed + everything needed for the platform
+-> approve to Blade. Fleet 1 returns **only** missing/incomplete
+work; a package complete per platform rules/needs (Fleet 2 shows its
+per-platform completeness checklist in the payload/report) does not
+need to be returned. Failed validation is never a denial: finding
+status, evidence validation, and approval are separate fields, and
+POSSIBLE / MORE_RESEARCH_REQUIRED / incomplete outcomes render
+`RETURNED_FOR_CORRECTION` for any program/platform/chain (UNSURE /
+NO REAL POC unchanged).
+
+Dedicated Neon returns columns on `bbb_bounty_master_ledger`
+(additive migration in comms init; this is the shared Fleet 1 /
+Fleet 2 contract):
+
+| Column | Meaning |
+|--------|---------|
+| `submitting_agent_id` / `submitting_agent_name` | Bounty hunter who submitted the files to Neon (every row) |
+| `return_status` | `NONE` \| `RETURNED_FOR_CORRECTION` \| `FLEET2_CORRECTION_RESUBMITTED` |
+| `return_owner_agent` | Submitting specialist responsible for pulling the return back |
+| `return_reason` | Exact missing/incomplete items (Fleet 1 writes) |
+| `returned_at` / `resubmitted_at` | Return / corrected-resubmission timestamps |
+
+Fleet 1 returns a row by setting `return_status` +
+`return_reason` + `returned_at` (legacy `status =
+RETURNED_FOR_CORRECTION` rows are still picked up). Fleet 2 pickup
+reads all returned rows oldest-first, dedupes by bounty keeping
+every review_id/note, caps corrections per run (max 5 or 1/3 of run
+slots, whichever smaller, at least 1; remainder stay queued), routes
+each return to the submitting specialist first (then domain
+specialist, then any), and marks every original row resubmitted in
+`return_status` after the corrected row is staged. Nothing is ever
+submitted to a platform by the fleet; Blade submits by hand.
+
 ---
 
 ## Infrastructure

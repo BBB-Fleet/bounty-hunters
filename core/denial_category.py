@@ -8,12 +8,15 @@ alias with the same value. An attempt that did not pass is not
 automatically a disproven vulnerability; Fleet 1 / Blade need to
 know WHICH kind of non-pass it was:
 
-- DENIED_SCOPE: target scope/chain could not be verified
-  (no published in-scope address/program, chain unknown,
-  Watchdog/Closer scope refusal). Hypothesis NOT disproven.
-- DENIED_EVIDENCE: PoC/evidence insufficient (ungrounded, no
-  trials, fidelity fail, cap kill, admin-only hypothesis with no
-  unauthorized-actor evidence). Hypothesis NOT disproven.
+- RETURNED_FOR_CORRECTION (Fix36, whole system): target
+  scope/chain could not be verified, or PoC/evidence is
+  insufficient/incomplete (ungrounded, no trials, fidelity fail,
+  cap kill, admin-only hypothesis with no unauthorized-actor
+  evidence), or the package is not platform-complete. A failed
+  validation is never a denial and the hypothesis is NOT
+  disproven; Fleet 2 corrects and resubmits. The legacy
+  DENIED_SCOPE / DENIED_EVIDENCE labels are never emitted by
+  Fleet 2 outcome/report fields.
 - DENIED_VALIDITY: the alleged vulnerability was actually tested
   and disproven (explicit disproof markers only — never inferred
   from a scope/evidence failure).
@@ -23,12 +26,17 @@ Admin-signer rule: an authorized admin/owner changing a config
 (e.g. Raydium update_amm_config param=4 behind crate::admin::ID)
 is not by itself a vulnerability. Such a hypothesis needs
 evidence an UNAUTHORIZED actor can trigger it. Without that it is
-DENIED_EVIDENCE (Fleet 1 review suggestion; Fleet 2 outcome
-UNSURE/POSSIBLE) with validity_status=not_disproven — not a
-finding, and not recorded as technically disproven either.
+RETURNED_FOR_CORRECTION with validity_status=not_disproven —
+not a finding, and not recorded as technically disproven either.
+(An UNSURE / NO REAL POC outcome itself stays UNSURE in the
+outcome fields; see core/correction_loop.sanitize_review_category.)
 """
 import re
 
+from core.correction_loop import RETURNED_FOR_CORRECTION
+
+# Legacy labels, kept only so old rows/inputs can be recognized
+# and sanitized (core.correction_loop). Fleet 2 never emits them.
 DENIED_SCOPE = "DENIED_SCOPE"
 DENIED_EVIDENCE = "DENIED_EVIDENCE"
 DENIED_VALIDITY = "DENIED_VALIDITY"
@@ -106,21 +114,22 @@ def classify_denial(reason="", root_cause=None, analysis=None,
     text = " ".join(parts).lower()
     admin = admin_signer_assessment(analysis)
     if any(m in text for m in _SCOPE_MARKERS):
-        category, why = DENIED_SCOPE, (
+        category, why = RETURNED_FOR_CORRECTION, (
             "target scope/chain could not be verified; the "
             "hypothesis was not tested and is not disproven")
     elif any(m in text for m in _VALIDITY_MARKERS):
         category, why = DENIED_VALIDITY, (
             "the alleged vulnerability was tested and disproven")
     else:
-        category, why = DENIED_EVIDENCE, (
-            "PoC/evidence insufficient to establish a finding; "
-            "the hypothesis is not disproven")
+        category, why = RETURNED_FOR_CORRECTION, (
+            "PoC/evidence insufficient or incomplete to establish "
+            "a finding; returned for correction, the hypothesis "
+            "is not disproven and this is not a denial")
     if admin["requires_authorized_admin"] \
             and not admin["unauthorized_evidence"] \
             and category == DENIED_VALIDITY:
         # Admin-only is insufficient evidence, never a disproof.
-        category, why = DENIED_EVIDENCE, admin["note"]
+        category, why = RETURNED_FOR_CORRECTION, admin["note"]
     validity = ("disproven" if category == DENIED_VALIDITY
                 else "not_disproven")
     return {

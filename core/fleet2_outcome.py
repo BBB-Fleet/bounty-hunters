@@ -55,7 +55,11 @@ _RESEARCH_MARKERS = (
 #                     NOT_YET_REVIEWED (only Fleet 1 changes it)
 NO_FINDING = "NO_FINDING"   # candidate_status only; fleet2_outcome stays UNSURE
 OUTCOME_FIELD_KEYS = ("candidate_status", "execution_gate",
-                      "fleet1_verdict", "reviewed_no_finding")
+                      "fleet1_verdict", "reviewed_no_finding",
+                      # Fix36: finding / evidence / approval split
+                      # travels flat on every outcome/report row.
+                      "finding_status", "evidence_validation",
+                      "approval", "correction_eligible")
 
 _GATE_RULES = (
     (("llm_cap_exhausted", "rate limit"), "BLOCKED_LLM_CAP"),
@@ -112,7 +116,9 @@ def _trials_passed(trial_results):
 
 def classify_fleet2_outcome(reason="", category=None, analysis=None,
                             trial_results=None, outcome_kind=None,
-                            scope_check=None) -> dict:
+                            scope_check=None, evidence_failed=False,
+                            platform_complete=None,
+                            incomplete=False) -> dict:
     """Map any non-PASS attempt to POSSIBLE / UNSURE /
     MORE_RESEARCH_REQUIRED with the reason Fleet 1 needs."""
     analysis = analysis if isinstance(analysis, dict) else {}
@@ -150,8 +156,20 @@ def classify_fleet2_outcome(reason="", category=None, analysis=None,
         why = ("the specialist's analysis read the fetched code and "
                "reported no actionable finding in the files it reviewed; "
                "those files are recorded so later tries read others")
-    from core.correction_loop import wording_fields
-    _w = wording_fields(outcome)
+    from core.correction_loop import (sanitize_review_category,
+                                      wording_fields)
+    _w = wording_fields(outcome, evidence_failed=evidence_failed,
+                        platform_complete=platform_complete,
+                        incomplete=incomplete)
+    # Fix36 (whole system, any program/platform/chain): a failed
+    # validation is never rendered as a denial. POSSIBLE /
+    # MORE_RESEARCH_REQUIRED / incomplete outcomes render
+    # RETURNED_FOR_CORRECTION; UNSURE renders UNSURE (unchanged,
+    # not returned). Legacy DENIED_* inputs are sanitized here.
+    _category = sanitize_review_category(review_category, outcome,
+                                         evidence_failed=evidence_failed,
+                                         platform_complete=platform_complete,
+                                         incomplete=incomplete)
     return {
         **_w,
         "candidate_status": NO_FINDING if (no_finding and outcome == UNSURE)
@@ -162,12 +180,9 @@ def classify_fleet2_outcome(reason="", category=None, analysis=None,
         "fleet2_outcome": outcome,
         "fleet2_outcome_reason": why,
         "status": STATUS_BY_OUTCOME[outcome],
-        # Fix35: POSSIBLE is returned for correction, never
-        # DENIED_EVIDENCE. Legacy alias carries the same value.
-        "fleet1_review_category": _w["fleet1_review_category"]
-            if outcome == POSSIBLE else review_category,
-        "denial_category": _w["fleet1_review_category"]
-            if outcome == POSSIBLE else review_category,
+        # Legacy alias carries the same sanitized value.
+        "fleet1_review_category": _category,
+        "denial_category": _category,
         "validity_status": category.get("validity_status",
                                         "not_disproven"),
     }

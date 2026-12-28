@@ -281,7 +281,19 @@ def specialist_verify_and_pick(bounties, dataset=None):
                     "eligible_program_ids"].append(b.get("bounty_id"))
         author_id = None
         reason = ""
-        if eligible and match.get("agent_id") in AUTHOR_SPECIALIST_IDS:
+        # Fix36 (Blade Dec 28): a correction return goes back to
+        # the specialist who submitted it to Neon first — the
+        # pick must not reassign their return to someone else.
+        _owner = b.get("_correction_owner_agent_id")
+        _routed = b.get("assigned_agent_id")
+        if b.get("_correction_review_ids") and \
+                _routed in AUTHOR_SPECIALIST_IDS:
+            author_id = _routed
+            reason = (f"correction return routed to submitting "
+                      f"specialist (owner agent {_owner}, "
+                      f"{b.get('_correction_routing') or 'owner'})")
+            eligible = True
+        elif eligible and match.get("agent_id") in AUTHOR_SPECIALIST_IDS:
             author_id = match["agent_id"]
             reason = match.get("reason") or "capability match"
         elif eligible:
