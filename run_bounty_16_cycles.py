@@ -3586,6 +3586,16 @@ async def _attempt_with_retries(comms, bounty: dict, attempts: dict,
     # detection and fresh-angle prompting work across runs, not
     # just within one process.
     prior_attempts: list = await _ledger_prior_attempts(comms, bounty_id)
+    if bounty.get("_correction_notes"):
+        prior_attempts.append({
+            "attempt_count": 0, "outcome": "RETURNED_FOR_CORRECTION",
+            "fleet2_outcome": "POSSIBLE",
+            "reason": ("Fleet 1 correction notes — fix exactly "
+                       "these and resubmit: "
+                       + str(bounty["_correction_notes"])),
+            "correction_of": bounty.get("_correction_of"),
+            "does_not_count_toward_attempt_cap": True,
+        })
     # Only tries made under the current attempt epoch count toward the
     # cap; older-epoch rows remain in prior_attempts as history.
     counted_prior = [int(p.get("attempt_count") or 0) for p in prior_attempts
@@ -3614,7 +3624,11 @@ async def _attempt_with_retries(comms, bounty: dict, attempts: dict,
                 for q in params.values()))
         except (TypeError, ValueError):
             accepts_prior = False
-    while attempts[bounty_id] < MAX_ATTEMPTS_PER_BOUNTY:
+    # Fix35: a correction rework runs once even at the 5-try cap —
+    # Fleet 1 sent it back to be corrected, it is not a fresh hunt.
+    _correction_pass = bool(bounty.get("_correction_of"))
+    while attempts[bounty_id] < MAX_ATTEMPTS_PER_BOUNTY or _correction_pass:
+        _correction_pass = False
         attempts[bounty_id] += 1
         n = attempts[bounty_id]
         print(f"[PIPELINE] Attempt {n}/{MAX_ATTEMPTS_PER_BOUNTY} for {bounty_id}")
@@ -3811,6 +3825,39 @@ async def run_bounty_loop(comms=None, scanner_fn=None, process_fn=None,
             scanner_res = await scanner_fn(
                 comms_for(comms, 1), {"target_platform": TARGET_PLATFORM})
             bounties = normalize_scanner_output(scanner_res)
+            # Fix35 correction pickup (Blade Dec 27): Fleet 1
+            # returns incomplete findings to Neon; bounty hunters
+            # correct those FIRST, with Fleet 1's exact notes as
+            # feedback, then send back for re-review.
+            _returned = []
+            _fn = getattr(comms, "get_returned_for_correction", None)
+            if _fn is not None:
+                try:
+                    _returned = await _fn()
+                except Exception as e:
+                    print(f"[PIPELINE] correction pickup failed: {e}")
+            for _row in _returned or []:
+                _match = next((b for b in bounties
+                               if b.get("bounty_id") == _row.get("bounty_id")),
+                              None)
+                if _match is None:
+                    _match = {
+                        "bounty_id": _row.get("bounty_id"),
+                        "title": _row.get("bounty_title"),
+                        "platform": _row.get("bounty_platform"),
+                        "url": _row.get("platform_url"),
+                        "repo_url": _row.get("repo_url") or "",
+                        "attemptable": True,
+                        "attemptable_reason": "correction pickup",
+                    }
+                    bounties.insert(0, _match)
+                else:
+                    bounties.remove(_match)
+                    bounties.insert(0, _match)
+                _match["_correction_of"] = _row.get("review_id")
+                _match["_correction_notes"] = _row.get("correction_notes")
+                print(f"[PIPELINE] Correction pickup: "
+                      f"{_row.get('review_id')} reworked first")
             # Fix34: Broadcaster verifies/finds sources; 7
             # specialists 2-8 get WHOLE dataset, verify/pick/work.
             dataset = LAST_SCAN_REPORT.get("bounties_onchain_data")
@@ -3855,6 +3902,11 @@ async def run_bounty_loop(comms=None, scanner_fn=None, process_fn=None,
                         f"({max_bounties_per_run} bounties) — ending run.")
                     return
                 result = await _attempt_with_retries(comms, bounty, attempts, process_fn)
+                if bounty.get("_correction_of") and result.get("attempt_ran"):
+                    _mark = getattr(comms, "mark_correction_resubmitted", None)
+                    if _mark is not None:
+                        await _mark(bounty["_correction_of"],
+                                    result.get("review_id"))
                 pool_outcomes.append(result)
                 if result.get("attempt_ran"):
                     attempted_this_run += 1
