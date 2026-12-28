@@ -12,6 +12,7 @@ from unittest import mock
 from core.correction_loop import (
     RETURNED_FOR_CORRECTION, correction_cap, correction_eligible,
     correction_notes, plan_correction_pickup,
+    format_return_owner, parse_return_owner,
     route_correction_owner, sanitize_review_category,
     wording_fields)
 from core.platform_completeness import platform_completeness
@@ -446,6 +447,10 @@ def test_neon_return_columns_migration_query_mark():
                 "return_owner_agent", "return_reason",
                 "returned_at", "resubmitted_at"):
         assert f"ADD COLUMN IF NOT EXISTS {col}" in ddl, col
+    # Migration types match the live Neon contract exactly.
+    assert "ADD COLUMN IF NOT EXISTS return_owner_agent TEXT" in ddl
+    assert "ADD COLUMN IF NOT EXISTS returned_at TIMESTAMPTZ" in ddl
+    assert "ADD COLUMN IF NOT EXISTS resubmitted_at TIMESTAMPTZ" in ddl
     # Pickup queries the dedicated column, old-row fallback kept.
     rows = [{"review_id": "REV-1", "bounty_id": "cantina:arb-perp",
              "bounty_title": "Arb", "bounty_platform": "Cantina",
@@ -455,7 +460,8 @@ def test_neon_return_columns_migration_query_mark():
              "attempt_count": 1, "submitting_agent_id": 4,
              "submitting_agent_name": "B2 Lender Specialist",
              "return_status": "RETURNED_FOR_CORRECTION",
-             "return_owner_agent": 4,
+             # Live Neon TEXT contract: backfilled bare name.
+             "return_owner_agent": "B2 Lender Specialist",
              "return_reason": "missing: impact",
              "returned_at": None, "created_at": None}]
     seen = {}
@@ -469,7 +475,8 @@ def test_neon_return_columns_migration_query_mark():
     assert "return_status = 'RETURNED_FOR_CORRECTION'" in seen["sql"]
     assert "status = 'RETURNED_FOR_CORRECTION'" in seen["sql"]
     assert "FLEET2_CORRECTION_RESUBMITTED" in seen["sql"]
-    assert out[0]["return_owner_agent"] == 4
+    assert out[0]["return_owner_agent"] == 4  # parsed from name
+    assert out[0]["return_owner_agent_text"] == "B2 Lender Specialist"
     assert out[0]["correction_notes"] == "missing: impact"
     # Mark resubmitted writes the column + timestamp.
     calls.clear()
@@ -478,6 +485,7 @@ def test_neon_return_columns_migration_query_mark():
     sql = calls[-1][0]
     assert "return_status = 'FLEET2_CORRECTION_RESUBMITTED'" in sql
     assert "resubmitted_at = NOW()" in sql
+    assert "returned_at =" not in sql  # preserved, never restamped
 
 
 def test_every_neon_row_records_submitting_specialist():
@@ -494,11 +502,15 @@ def test_every_neon_row_records_submitting_specialist():
     assert "return_status" in insert_sql
     assert "return_owner_agent" in insert_sql
     assert 7 in args  # submitting specialist recorded in columns
+    # return_owner_agent column is TEXT 'agent_id:name' (live
+    # Neon contract), never an int.
+    assert "7:B2 Minter Specialist" in args
     payload = json.loads([a for a in args
                           if isinstance(a, str)
                           and "submitting_agent_id" in a][0])
     assert payload["submitting_agent_id"] == 7
-    assert payload["return_owner_agent"] == 7
+    assert payload["return_owner_agent"] == "7:B2 Minter Specialist"
+    assert payload["return_owner_agent_id"] == 7
     assert payload["return_status"] == "NONE"
 
 
@@ -554,3 +566,27 @@ def test_platform_checklist_complete_vs_missing():
     keys = [i["key"] for i in check["items"]]
     assert "program_requirements_captured" in keys
     assert check["complete"] is True
+
+
+def test_return_owner_text_contract_parse_both():
+    # Fleet2 writes TEXT 'agent_id:name' consistently.
+    assert format_return_owner(4) == "4:B2 Lender Specialist"
+    assert format_return_owner(7, "B2 Minter Specialist") == \
+        "7:B2 Minter Specialist"
+    # Readers parse int, bare id, id:name, backfilled bare names.
+    for value, expected in [
+            (4, 4), ("4", 4), ("4:B2 Lender Specialist", 4),
+            ("B2 Lender Specialist", 4),
+            ("B2 Minter Specialist", 7), (None, None), ("", None)]:
+        assert parse_return_owner(value) == expected, value
+    # Routing works off a backfilled-name row.
+    assert route_correction_owner(
+        {"return_owner_agent": "B2 Minter Specialist"}) == (
+        7, "submitting_specialist", 7)
+    plan = plan_correction_pickup([
+        {**_row("REV-1", "immunefi:a", "n1"),
+         "return_owner_agent": "B2 Lender Specialist"}],
+        run_slots=16)
+    assert plan["selected"][0]["return_owner_agent"] == 4
+    assert plan["selected"][0]["return_owner_agent_text"] == \
+        "B2 Lender Specialist"
