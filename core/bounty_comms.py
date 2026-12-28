@@ -245,10 +245,13 @@ class AgentComms:
         ("submitting_agent_id", "INT"),
         ("submitting_agent_name", "TEXT"),
         ("return_status", "TEXT DEFAULT 'NONE'"),
-        ("return_owner_agent", "INT"),
+        # Live Neon contract: return_owner_agent TEXT
+        # ('agent_id:name'; backfilled bare names), timestamps
+        # TIMESTAMPTZ. IF NOT EXISTS matches, no type conflict.
+        ("return_owner_agent", "TEXT"),
         ("return_reason", "TEXT"),
-        ("returned_at", "TIMESTAMP"),
-        ("resubmitted_at", "TIMESTAMP"),
+        ("returned_at", "TIMESTAMPTZ"),
+        ("resubmitted_at", "TIMESTAMPTZ"),
     )
 
     async def _ensure_return_columns(self):
@@ -268,12 +271,13 @@ class AgentComms:
         for src in (submission, payload_obj):
             if not isinstance(src, dict):
                 continue
-            for key in ("submitting_agent_id", "return_owner_agent",
+            for key in ("submitting_agent_id", "return_owner_agent_id",
+                        "return_owner_agent",
                         "poc_author_agent_id", "author_agent_id",
                         "assigned_agent_id", "agent_id"):
-                try:
-                    agent_id = int(src.get(key))
-                except (TypeError, ValueError):
+                from core.correction_loop import parse_return_owner
+                agent_id = parse_return_owner(src.get(key))
+                if agent_id is None:
                     continue
                 if 1 <= agent_id <= 11:
                     name = (src.get("submitting_agent_name")
@@ -395,10 +399,14 @@ class AgentComms:
         # Neon row (payload and dedicated columns).
         submitting_id, submitting_name = self._submitting_agent(
             submission, payload_obj)
+        from core.correction_loop import format_return_owner
+        _owner_text = format_return_owner(submitting_id,
+                                          submitting_name)
         _enriched = {**payload_obj,
                      "submitting_agent_id": submitting_id,
                      "submitting_agent_name": submitting_name,
-                     "return_owner_agent": submitting_id,
+                     "return_owner_agent": _owner_text,
+                     "return_owner_agent_id": submitting_id,
                      "return_status": payload_obj.get(
                          "return_status") or "NONE",
                      "return_reason": payload_obj.get(
@@ -459,7 +467,7 @@ class AgentComms:
                 $12, $13, $14, $15,
                 $16, $17, $18,
                 $19, $20, $21, $22, $23, $24, $25,
-                $26, $27, 'NONE', $26, NULL, NOW()
+                $26, $27, 'NONE', $28, NULL, NOW()
             )
             ON CONFLICT (review_id) DO UPDATE SET
                 payload = EXCLUDED.payload,
@@ -507,7 +515,7 @@ class AgentComms:
              verified_hash_val, proof_hash_val,
              status_val, payload_meta,
              trial_results_json, source_analysis_json,
-             submitting_id, submitting_name)
+             submitting_id, submitting_name, _owner_text)
 
         proof_display = (proof_hash_val or verified_hash_val or "none")[:16]
         print(f"[{self.agent_name}] ✅ Successfully committed {rev_id} with Proof Hash: {proof_display}...")
@@ -602,6 +610,7 @@ class AgentComms:
         except Exception as e:
             print(f"[{self.agent_name}] ⚠️ correction pickup failed: {e}")
             return []
+        from core.correction_loop import parse_return_owner as _parse_owner
         out = []
         for row in rows or []:
             payload = row["payload"]
@@ -620,7 +629,9 @@ class AgentComms:
                                      or row["fleet1_review_notes"]
                                      or ""),
                 "return_status": row["return_status"],
-                "return_owner_agent": row["return_owner_agent"],
+                "return_owner_agent": _parse_owner(
+                    row["return_owner_agent"]),
+                "return_owner_agent_text": row["return_owner_agent"],
                 "return_reason": row["return_reason"] or "",
                 "returned_at": (row["returned_at"].isoformat()
                                 if hasattr(row["returned_at"],

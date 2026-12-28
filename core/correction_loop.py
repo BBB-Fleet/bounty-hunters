@@ -25,7 +25,10 @@ Neon returns contract (shared Fleet 1 / Fleet 2, Fix36): the
 dedicated columns on bbb_bounty_master_ledger are
   return_status       NONE | RETURNED_FOR_CORRECTION |
                       FLEET2_CORRECTION_RESUBMITTED
-  return_owner_agent  submitting specialist who must pull the
+  return_owner_agent  TEXT 'agent_id:name' (live Neon contract;
+                      backfilled rows carry bare names like
+                      'B2 Lender Specialist' — parse both) of the
+                      submitting specialist who must pull the
                       return back and correct it
   return_reason       exact missing/incomplete items (Fleet 1)
   returned_at / resubmitted_at
@@ -233,16 +236,22 @@ def plan_correction_pickup(rows, run_slots=None, cap=None):
         if note and note not in group["_notes"]:
             group["_notes"].append(note)
         # Ownership: the submitting specialist pulls their own
-        # return back. First recorded owner wins (oldest row).
-        if not group.get("return_owner_agent"):
+        # return back. First recorded owner wins (oldest row);
+        # TEXT column values ('agent_id:name' / bare names) are
+        # normalized to the int id, raw text kept alongside.
+        if not isinstance(group.get("return_owner_agent"), int):
             payload = row.get("payload") if isinstance(
                 row.get("payload"), dict) else {}
-            group["return_owner_agent"] = (
+            group["return_owner_agent_text"] = (
                 row.get("return_owner_agent")
-                or row.get("submitting_agent_id")
-                or payload.get("return_owner_agent")
-                or payload.get("submitting_agent_id")
-                or payload.get("poc_author_agent_id"))
+                or payload.get("return_owner_agent"))
+            group["return_owner_agent"] = (
+                parse_return_owner(row.get("return_owner_agent"))
+                or _agent_id(row.get("submitting_agent_id"))
+                or parse_return_owner(payload.get("return_owner_agent"))
+                or _agent_id(payload.get("return_owner_agent_id"))
+                or _agent_id(payload.get("submitting_agent_id"))
+                or _agent_id(payload.get("poc_author_agent_id")))
             group["submitting_agent_id"] = (
                 row.get("submitting_agent_id")
                 or payload.get("submitting_agent_id")
@@ -278,6 +287,52 @@ def _agent_id(value):
     return agent_id if 1 <= agent_id <= 11 else None
 
 
+# Live Neon contract (Dec 28): return_owner_agent is TEXT.
+# Fleet 2 writes 'agent_id:name' consistently; readers parse
+# int ids, 'agent_id:name', bare ids, and backfilled bare names.
+_AGENT_NAME_TO_ID = {
+    "scanner": 1, "accountant": 2, "bridge": 3, "lender": 4,
+    "gas": 5, "solana": 6, "minter": 7, "watchdog": 8,
+    "broadcaster": 9, "boss": 10, "closer": 11,
+}
+_AGENT_ID_TO_NAME = {
+    1: "B2 Scanner", 2: "B2 Accountant", 3: "B2 Bridge Specialist",
+    4: "B2 Lender Specialist", 5: "B2 Gas Requester",
+    6: "B2 Solana Ghost", 7: "B2 Minter Specialist",
+    8: "B2 Watchdog", 9: "B2 Broadcaster", 10: "B2 Boss",
+    11: "B2 Closer",
+}
+
+
+def format_return_owner(agent_id, agent_name=""):
+    """TEXT value for the return_owner_agent column."""
+    aid = _agent_id(agent_id)
+    if aid is None:
+        return None
+    name = str(agent_name or "").strip() or _AGENT_ID_TO_NAME[aid]
+    return f"{aid}:{name}"
+
+
+def parse_return_owner(value):
+    """Agent id from int, '4', '4:B2 Lender Specialist', or a
+    backfilled bare name 'B2 Lender Specialist'; else None."""
+    aid = _agent_id(value)
+    if aid is not None:
+        return aid
+    text = str(value or "").strip()
+    if not text:
+        return None
+    head = text.split(":", 1)[0].strip()
+    aid = _agent_id(head)
+    if aid is not None:
+        return aid
+    low = text.lower()
+    for name, agent_id in _AGENT_NAME_TO_ID.items():
+        if name in low:
+            return agent_id
+    return None
+
+
 def route_correction_owner(group, bounty=None):
     """Who pulls this return back (Blade Dec 28): the submitting
     specialist first, then the domain specialist, then any.
@@ -285,11 +340,12 @@ def route_correction_owner(group, bounty=None):
     group = group if isinstance(group, dict) else {}
     payload = group.get("payload") if isinstance(
         group.get("payload"), dict) else {}
-    owner = _agent_id(group.get("return_owner_agent")
-                      or group.get("submitting_agent_id")
-                      or payload.get("return_owner_agent")
-                      or payload.get("submitting_agent_id")
-                      or payload.get("poc_author_agent_id"))
+    owner = (parse_return_owner(group.get("return_owner_agent"))
+             or _agent_id(group.get("submitting_agent_id"))
+             or parse_return_owner(payload.get("return_owner_agent"))
+             or _agent_id(payload.get("return_owner_agent_id"))
+             or _agent_id(payload.get("submitting_agent_id"))
+             or _agent_id(payload.get("poc_author_agent_id")))
     if owner in AUTHOR_SPECIALIST_IDS:
         return owner, "submitting_specialist", owner
     # Domain fallback: capability match on the bounty/group.

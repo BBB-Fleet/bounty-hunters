@@ -96,9 +96,9 @@ Fleet 2 contract):
 |--------|---------|
 | `submitting_agent_id` / `submitting_agent_name` | Bounty hunter who submitted the files to Neon (every row) |
 | `return_status` | `NONE` \| `RETURNED_FOR_CORRECTION` \| `FLEET2_CORRECTION_RESUBMITTED` |
-| `return_owner_agent` | Submitting specialist responsible for pulling the return back |
+| `return_owner_agent` | TEXT `agent_id:name` (e.g. `4:B2 Lender Specialist`; backfilled bare names also parse) — submitting specialist responsible for pulling the return back |
 | `return_reason` | Exact missing/incomplete items (Fleet 1 writes) |
-| `returned_at` / `resubmitted_at` | Return / corrected-resubmission timestamps |
+| `returned_at` / `resubmitted_at` | TIMESTAMPTZ return / corrected-resubmission timestamps (`returned_at` preserved on resubmit) |
 
 Fleet 1 returns a row by setting `return_status` +
 `return_reason` + `returned_at` (legacy `status =

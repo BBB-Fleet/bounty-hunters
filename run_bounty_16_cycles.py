@@ -109,8 +109,9 @@ from core.fleet2_outcome import (
     PASS, POSSIBLE, UNSURE, MORE_RESEARCH_REQUIRED,
     classify_fleet2_outcome, pass_outcome, OUTCOME_FIELD_KEYS)
 from core.correction_loop import (
-    plan_correction_pickup, route_correction_owner,
-    sanitize_review_category, wording_fields)
+    format_return_owner, plan_correction_pickup,
+    route_correction_owner, sanitize_review_category,
+    wording_fields)
 from core.platform_completeness import platform_completeness
 from core.practice_arena_fleet2 import (
     get_daily_practice_target,
@@ -1623,7 +1624,9 @@ async def _stage_outcome(comms: BountyComms, bounty: dict, target: dict, reason:
         # not returnable, only missing/incomplete may be returned.
         "submitting_agent_id": _submitting_id,
         "submitting_agent_name": _submitting_name,
-        "return_owner_agent": _submitting_id,
+        "return_owner_agent": format_return_owner(
+            _submitting_id, _submitting_name),
+        "return_owner_agent_id": _submitting_id,
         "return_status": "NONE",
         "return_reason": "",
         "platform_completeness": _completeness,
@@ -1702,7 +1705,9 @@ async def _stage_outcome(comms: BountyComms, bounty: dict, target: dict, reason:
                **{k: _outcome.get(k) for k in OUTCOME_FIELD_KEYS},
                "denial_category": _outcome["denial_category"],
                "submitting_agent_id": _submitting_id,
-               "return_owner_agent": _submitting_id,
+               "return_owner_agent": format_return_owner(
+            _submitting_id, _submitting_name),
+        "return_owner_agent_id": _submitting_id,
                "platform_completeness": _completeness,
                "review_id": _review_id,
                "validity_status": _category["validity_status"],
@@ -3540,7 +3545,9 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             "submitted_to_neon_by": AGENT_NAMES[11],
             "submitting_agent_id": _submitting_id,
             "submitting_agent_name": _submitting_name,
-            "return_owner_agent": _submitting_id,
+            "return_owner_agent": format_return_owner(
+            _submitting_id, _submitting_name),
+        "return_owner_agent_id": _submitting_id,
             "return_status": "NONE",
             "return_reason": "",
             "platform_completeness": _completeness,
@@ -4020,7 +4027,9 @@ async def run_bounty_loop(comms=None, scanner_fn=None, process_fn=None,
                     _group, _match)
                 _match["_correction_owner_agent_id"] = _owner
                 _match["_correction_routing"] = _routing
-                _match["return_owner_agent"] = _owner
+                _match["return_owner_agent"] = format_return_owner(
+                    _owner)
+                _match["return_owner_agent_id"] = _owner
                 if _route_id is not None:
                     _match["assigned_agent_id"] = _route_id
                 print(f"[PIPELINE] Correction ownership: "
