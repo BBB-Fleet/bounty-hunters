@@ -108,6 +108,10 @@ from core.role_pipeline import (
 from core.fleet2_outcome import (
     PASS, POSSIBLE, UNSURE, MORE_RESEARCH_REQUIRED,
     classify_fleet2_outcome, pass_outcome, OUTCOME_FIELD_KEYS)
+from core.correction_loop import (
+    plan_correction_pickup, route_correction_owner,
+    sanitize_review_category, wording_fields)
+from core.platform_completeness import platform_completeness
 from core.practice_arena_fleet2 import (
     get_daily_practice_target,
     review_and_file_practice_submission,
@@ -918,6 +922,32 @@ def _specialist_summary(specialist) -> dict:
     return summary
 
 
+def _submitting_specialist(bounty, analysis=None,
+                           specialist_summary=None):
+    """(agent_id, name) of the bounty hunter who submitted these
+    files to Neon and owns pulling a return back (Blade Dec 28):
+    PoC author first, then the routed/assigned specialist, then
+    the correction owner, then the Closer (11) who stages to
+    Neon — every row records an owner."""
+    a = analysis if isinstance(analysis, dict) else {}
+    spec = specialist_summary if isinstance(
+        specialist_summary, dict) else {}
+    b = bounty if isinstance(bounty, dict) else {}
+    candidates = (
+        a.get("poc_author_agent_id"), spec.get("poc_author_agent_id"),
+        spec.get("agent_id"), b.get("assigned_agent_id"),
+        (b.get("specialist_match") or {}).get("agent_id"),
+        b.get("_correction_owner_agent_id"))
+    for cand in candidates:
+        try:
+            agent_id = int(cand)
+        except (TypeError, ValueError):
+            continue
+        if 1 <= agent_id <= 11:
+            return agent_id, AGENT_NAMES.get(agent_id, "")
+    return 11, AGENT_NAMES[11]
+
+
 def _fleet1_payload_fields(analysis=None, specialist_summary=None,
                            verdict="", verdict_reason="",
                            trial_results=None, scope_check=None,
@@ -988,17 +1018,32 @@ def _fleet1_payload_fields(analysis=None, specialist_summary=None,
                        verdict_reason, category=category,
                        analysis=analysis, trial_results=trials,
                        scope_check=scope_check))
+    # Fix36: no outcome/report field renders a failed validation
+    # as a denial, for any program/platform/chain. Every category
+    # alias carries the sanitized value for this outcome.
+    _outcome_name = outcome.get("fleet2_outcome", UNSURE)
+    _complete = bool(
+        (outcome.get("platform_completeness") or {}).get("complete")
+        or outcome.get("correction_eligible") is False
+        and outcome.get("fleet1_review_category") == "READY_FOR_REVIEW")
+    _sanitized = sanitize_review_category(
+        outcome.get("fleet1_review_category")
+        or category.get("fleet1_review_category")
+        or category.get("denial_category", ""),
+        _outcome_name,
+        gate_passed=(_outcome_name == PASS), complete=_complete)
+    _wording = wording_fields(_outcome_name,
+                              gate_passed=(_outcome_name == PASS),
+                              complete=_complete)
     return {
-        "fleet2_outcome": outcome.get("fleet2_outcome", UNSURE),
+        "fleet2_outcome": _outcome_name,
         "fleet2_outcome_reason": outcome.get("fleet2_outcome_reason", ""),
-        **{k: outcome.get(k) for k in OUTCOME_FIELD_KEYS},
-        "fleet1_review_category": (
-            outcome.get("fleet1_review_category")
-            or category.get("fleet1_review_category")
-            or category.get("denial_category", "")),
-        "denial_category": category.get("denial_category", ""),
-        "review_category": category.get("review_category", ""),
-        "outcome_category": category.get("outcome_category", ""),
+        **{k: (outcome.get(k) if outcome.get(k) is not None
+               else _wording.get(k)) for k in OUTCOME_FIELD_KEYS},
+        "fleet1_review_category": _sanitized,
+        "denial_category": _sanitized,
+        "review_category": _sanitized,
+        "outcome_category": _sanitized,
         "validity_status": category.get("validity_status", ""),
         "category_reason": category.get("category_reason", ""),
         "admin_signer": category.get("admin_signer")
@@ -1158,6 +1203,17 @@ def _outcome_formatted_submission(bounty: dict, reason: str, poc_code: str,
         _fid_line += " — " + "; ".join(str(n) for n in _fid["notes"])[:300]
     _category = classify_denial(reason, root_cause=root_cause,
                                 analysis=_an)
+    # Fix36: render the correction-loop wording for this outcome,
+    # never a denial for a failed validation.
+    _completeness = platform_completeness(
+        bounty, target, _an, poc_code=poc_code,
+        trial_results=trials)
+    _wording = wording_fields(
+        fleet2_outcome, gate_passed=(fleet2_outcome == PASS),
+        complete=_completeness["complete"])
+    _render_category = sanitize_review_category(
+        _category.get("denial_category"), fleet2_outcome,
+        gate_passed=(fleet2_outcome == PASS))
     _author_id = _an.get("poc_author_agent_id")
     if _author_id is None:
         _author_id = spec.get("poc_author_agent_id")
@@ -1186,9 +1242,17 @@ def _outcome_formatted_submission(bounty: dict, reason: str, poc_code: str,
         f"**Program maximum payout:** {program_max_line}",
         f"**Estimated payout (finding-level):** {estimated_line}",
         f"**Fleet 2 outcome:** {fleet2_outcome}",
+        f"**Finding status:** {_wording['finding_status']}",
+        f"**Evidence validation:** {_wording['evidence_validation']}",
+        f"**Approval:** {_wording['approval']}",
+        f"**Platform completeness ({_completeness['platform']}):** "
+        + ("complete — not returnable"
+           if _completeness["complete"] else
+           "incomplete — missing: "
+           + ", ".join(_completeness["missing"])),
         f"**Outcome reason:** {reason}",
         f"**Fleet 1 review category (suggestion):** "
-        f"{_category['denial_category']} — "
+        f"{_render_category} — "
         f"{_category['category_reason']}",
         f"**Validity:** {_category['validity_status']}"
         + (" (admin-signer hypothesis: authorized admin change "
@@ -1377,10 +1441,19 @@ async def _stage_outcome(comms: BountyComms, bounty: dict, target: dict, reason:
     _category = classify_denial(gate_reason, root_cause=root_cause,
                                 analysis=src_analysis,
                                 scope_check=scope_check)
+    _completeness = platform_completeness(
+        bounty, target, src_analysis, poc_code=stored_poc,
+        trial_results=trials)
     _outcome = classify_fleet2_outcome(
         gate_reason, category=_category, analysis=src_analysis,
         trial_results=trials, outcome_kind=outcome_kind,
-        scope_check=scope_check)
+        scope_check=scope_check,
+        platform_complete=_completeness["complete"],
+        incomplete=not _completeness["complete"])
+    _outcome = {**_outcome,
+                "platform_completeness": _completeness}
+    _submitting_id, _submitting_name = _submitting_specialist(
+        bounty, src_analysis, specialist_summary)
     fleet2_outcome = _outcome["fleet2_outcome"]
     status = _outcome["status"]
     print(f"[PIPELINE] Fleet 2 {fleet2_outcome} {bounty_id} "
@@ -1545,6 +1618,24 @@ async def _stage_outcome(comms: BountyComms, bounty: dict, target: dict, reason:
         "verification_status": work_proof["verification_status"],
         "submitted_to_neon_by_agent_id": 11,
         "submitted_to_neon_by": AGENT_NAMES[11],
+        # Fix36 (Blade Dec 28): submitting specialist owns the
+        # return; per-platform completeness shown; complete is
+        # not returnable, only missing/incomplete may be returned.
+        "submitting_agent_id": _submitting_id,
+        "submitting_agent_name": _submitting_name,
+        "return_owner_agent": _submitting_id,
+        "return_status": "NONE",
+        "return_reason": "",
+        "platform_completeness": _completeness,
+        "returnable": _completeness["returnable"],
+        # Fix36: correction history travels with the corrected row
+        # (every original review_id + notes), never overwritten.
+        "correction_of": bounty.get("_correction_of"),
+        "correction_review_ids": list(
+            bounty.get("_correction_review_ids") or []),
+        "correction_notes": bounty.get("_correction_notes") or "",
+        "correction_history": list(
+            bounty.get("_correction_history") or []),
         **chain.to_payload(),
     }
     payload.update(_fleet1_payload_fields(
@@ -1556,10 +1647,13 @@ async def _stage_outcome(comms: BountyComms, bounty: dict, target: dict, reason:
         payload["sandbox_build_hash"] = sandbox_build_hash
     if sandbox_destruction_hash:
         payload["sandbox_destruction_hash"] = sandbox_destruction_hash
+    _review_id = (f"REV-{bounty_id}-try{attempt_count}-"
+                  f"{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}")
+    _staged = False
     try:
         # The Closer submits the final result to Neon.
         await comms_for(comms, 11).save_to_handoff({
-            "review_id": f"REV-{bounty_id}-try{attempt_count}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}",
+            "review_id": _review_id,
             "bounty_platform": bounty.get("bounty_platform"),
             "bounty_id": bounty_id,
             "bounty_title": bounty.get("bounty_title"),
@@ -1584,8 +1678,11 @@ async def _stage_outcome(comms: BountyComms, bounty: dict, target: dict, reason:
             "proof_hash": None,
             "status": status,
             "record_type": "REAL_RUN",
+            "submitting_agent_id": _submitting_id,
+            "submitting_agent_name": _submitting_name,
             "submission_payload": payload,
         })
+        _staged = True
     except Exception as e:
         print(f"[PIPELINE] ⚠️ Could not stage {fleet2_outcome} row for {bounty_id}: {e}")
     outcome = {"outcome": fleet2_outcome.lower(),
@@ -1603,7 +1700,11 @@ async def _stage_outcome(comms: BountyComms, bounty: dict, target: dict, reason:
                "outcome_kind": outcome_kind or fleet2_outcome.lower(),
                "fleet1_review_category": _outcome["fleet1_review_category"],
                **{k: _outcome.get(k) for k in OUTCOME_FIELD_KEYS},
-               "denial_category": _category["denial_category"],
+               "denial_category": _outcome["denial_category"],
+               "submitting_agent_id": _submitting_id,
+               "return_owner_agent": _submitting_id,
+               "platform_completeness": _completeness,
+               "review_id": _review_id,
                "validity_status": _category["validity_status"],
                "triple_verification": verifications,
                "work_proof": work_proof,
@@ -1615,7 +1716,7 @@ async def _stage_outcome(comms: BountyComms, bounty: dict, target: dict, reason:
                    bool(does_not_count_toward_attempt_cap),
                "what_tried": list(what_tried or []),
                "attempt_started_at": attempt_started_at,
-               "staged": True}
+               "staged": _staged}
     if repeat_of_try is not None:
         outcome["repeat_of_try"] = repeat_of_try
     return outcome
@@ -2986,8 +3087,8 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     # Fix24 admin-signer gate: a hypothesis that only works when
     # the authorized admin/owner signs is not a finding without
     # unauthorized-actor evidence. Fleet 2 outcome POSSIBLE/UNSURE,
-    # Fleet 1 review suggestion DENIED_EVIDENCE / not_disproven —
-    # never READY_FOR_REVIEW, never validity-disproven.
+    # returned for correction / not_disproven (Fix36) — never a
+    # denial, never READY_FOR_REVIEW, never validity-disproven.
     _admin = admin_signer_assessment(analysis)
     if _admin["requires_authorized_admin"] \
             and not _admin["unauthorized_evidence"]:
@@ -3355,6 +3456,12 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
     # Neon DB Handoff — all gates passed. save_to_handoff re-checks the
     # hash fail-closed; a refusal here raises and is logged, not staged.
     review_id = boss_res.get("review_id") or f"REV-{bounty_id}-{datetime.now(timezone.utc).strftime('%Y%m%d%H%M%S')}"
+    _completeness = platform_completeness(
+        bounty, target, analysis, poc_code=poc_code,
+        trial_results=triple_run_results,
+        severity=bounty.get("finding_severity"))
+    _submitting_id, _submitting_name = _submitting_specialist(
+        bounty, analysis, _specialist_summary(specialist_res))
     submission = {
         "review_id": review_id,
         "bounty_platform": platform,
@@ -3389,6 +3496,8 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         "verified_consensus_hash": boss_hash,
         "proof_hash": boss_hash,
         "status": closer_res.get("status", "PENDING_FLEET1_REVIEW"),
+        "submitting_agent_id": _submitting_id,
+        "submitting_agent_name": _submitting_name,
         "submission_payload": {
             "bounty": _payload_bounty(bounty),
             "target": _payload_target(target),
@@ -3429,6 +3538,18 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
             "verification_status": work_proof["verification_status"],
             "submitted_to_neon_by_agent_id": 11,
             "submitted_to_neon_by": AGENT_NAMES[11],
+            "submitting_agent_id": _submitting_id,
+            "submitting_agent_name": _submitting_name,
+            "return_owner_agent": _submitting_id,
+            "return_status": "NONE",
+            "return_reason": "",
+            "platform_completeness": _completeness,
+            "returnable": _completeness["returnable"],
+            "correction_of": bounty.get("_correction_of"),
+            "correction_review_ids": list(
+                bounty.get("_correction_review_ids") or []),
+            "correction_history": list(
+                bounty.get("_correction_history") or []),
             **chain.to_payload(),
             "poc_code": poc_code,
             # Fix27: the real-source Foundry proof (test + 3 runs).
@@ -3505,6 +3626,10 @@ async def process_single_bounty(comms: BountyComms, bounty: dict, cycle_index: i
         print(f"[PIPELINE] ⚠️ Notification failed for {review_id} (row is still staged): {e}")
 
     return {"outcome": "pass", "fleet2_outcome": PASS,
+            "review_id": review_id, "staged": True,
+            **{k: pass_outcome().get(k) for k in OUTCOME_FIELD_KEYS},
+            "fleet1_review_category": "READY_FOR_REVIEW",
+            "denial_category": "READY_FOR_REVIEW",
             "status": "PENDING_FLEET1_REVIEW",
             "reason": "all Fleet 2 gates passed; Fleet 1 approves/denies",
             "triple_verification": verifications,
@@ -3589,11 +3714,16 @@ async def _attempt_with_retries(comms, bounty: dict, attempts: dict,
     if bounty.get("_correction_notes"):
         prior_attempts.append({
             "attempt_count": 0, "outcome": "RETURNED_FOR_CORRECTION",
-            "fleet2_outcome": "POSSIBLE",
+            "fleet2_outcome": (bounty.get("_correction_finding_status")
+                               or "POSSIBLE"),
             "reason": ("Fleet 1 correction notes — fix exactly "
                        "these and resubmit: "
                        + str(bounty["_correction_notes"])),
             "correction_of": bounty.get("_correction_of"),
+            "correction_review_ids": list(
+                bounty.get("_correction_review_ids") or []),
+            "correction_history": list(
+                bounty.get("_correction_history") or []),
             "does_not_count_toward_attempt_cap": True,
         })
     # Only tries made under the current attempt epoch count toward the
@@ -3626,7 +3756,8 @@ async def _attempt_with_retries(comms, bounty: dict, attempts: dict,
             accepts_prior = False
     # Fix35: a correction rework runs once even at the 5-try cap —
     # Fleet 1 sent it back to be corrected, it is not a fresh hunt.
-    _correction_pass = bool(bounty.get("_correction_of"))
+    _correction_pass = bool(bounty.get("_correction_of")
+                            or bounty.get("_correction_review_ids"))
     while attempts[bounty_id] < MAX_ATTEMPTS_PER_BOUNTY or _correction_pass:
         _correction_pass = False
         attempts[bounty_id] += 1
@@ -3797,6 +3928,7 @@ async def run_bounty_loop(comms=None, scanner_fn=None, process_fn=None,
     last_practice_date = None
     pools_done = 0
     attempted_this_run = 0
+    corrections_selected_this_run = 0
     try:
         while True:
             today = _utc_today()
@@ -3825,10 +3957,18 @@ async def run_bounty_loop(comms=None, scanner_fn=None, process_fn=None,
             scanner_res = await scanner_fn(
                 comms_for(comms, 1), {"target_platform": TARGET_PLATFORM})
             bounties = normalize_scanner_output(scanner_res)
-            # Fix35 correction pickup (Blade Dec 27): Fleet 1
-            # returns incomplete findings to Neon; bounty hunters
-            # correct those FIRST, with Fleet 1's exact notes as
-            # feedback, then send back for re-review.
+            # Fix35/Fix36 correction pickup (Blade Dec 27-28,
+            # whole system): Fleet 1 returns incomplete findings
+            # to Neon for ANY program/platform/chain; bounty
+            # hunters correct those FIRST, oldest first, with
+            # Fleet 1's exact notes as feedback, then send back
+            # for re-review. ALL returned rows are considered;
+            # same-bounty rows dedupe keeping every review_id and
+            # note. Cap per run: max 5 correction bounties or 1/3
+            # of run slots, whichever smaller, at least 1 — the
+            # remainder stay queued in Neon for the next run, so
+            # corrections never starve new hunting (and queued
+            # bounties are not hunted fresh past the cap).
             _returned = []
             _fn = getattr(comms, "get_returned_for_correction", None)
             if _fn is not None:
@@ -3836,28 +3976,77 @@ async def run_bounty_loop(comms=None, scanner_fn=None, process_fn=None,
                     _returned = await _fn()
                 except Exception as e:
                     print(f"[PIPELINE] correction pickup failed: {e}")
-            for _row in _returned or []:
+            from core.correction_loop import correction_cap
+            _run_cap = correction_cap(
+                max_bounties_per_run if capped_bounties else None)
+            _remaining_cap = max(
+                0, _run_cap - corrections_selected_this_run)
+            _plan = plan_correction_pickup(
+                _returned or [], cap=_remaining_cap)
+            corrections_selected_this_run += len(_plan["selected"])
+            _queued_ids = {g.get("bounty_id")
+                           for g in _plan["queued"]}
+            _correction_bounties = []
+            for _group in _plan["selected"]:
                 _match = next((b for b in bounties
-                               if b.get("bounty_id") == _row.get("bounty_id")),
-                              None)
+                               if b.get("bounty_id")
+                               == _group.get("bounty_id")), None)
                 if _match is None:
                     _match = {
-                        "bounty_id": _row.get("bounty_id"),
-                        "title": _row.get("bounty_title"),
-                        "platform": _row.get("bounty_platform"),
-                        "url": _row.get("platform_url"),
-                        "repo_url": _row.get("repo_url") or "",
+                        "bounty_id": _group.get("bounty_id"),
+                        "bounty_title": _group.get("bounty_title"),
+                        "title": _group.get("bounty_title"),
+                        "bounty_platform": _group.get("bounty_platform"),
+                        "platform": _group.get("bounty_platform"),
+                        "platform_url": _group.get("platform_url"),
+                        "url": _group.get("platform_url"),
+                        "repo_url": _group.get("repo_url") or "",
                         "attemptable": True,
                         "attemptable_reason": "correction pickup",
                     }
-                    bounties.insert(0, _match)
-                else:
-                    bounties.remove(_match)
-                    bounties.insert(0, _match)
-                _match["_correction_of"] = _row.get("review_id")
-                _match["_correction_notes"] = _row.get("correction_notes")
+                _match["_correction_of"] = _group.get("review_id")
+                _match["_correction_review_ids"] = list(
+                    _group.get("review_ids") or [])
+                _match["_correction_notes"] = _group.get(
+                    "correction_notes") or ""
+                _match["_correction_history"] = list(
+                    _group.get("correction_history") or [])
+                _match["_correction_finding_status"] = _group.get(
+                    "finding_status") or ""
+                # Blade Dec 28: whoever submitted the files to
+                # Neon pulls the return back — route to that
+                # same specialist first, then domain, then any.
+                _route_id, _routing, _owner = route_correction_owner(
+                    _group, _match)
+                _match["_correction_owner_agent_id"] = _owner
+                _match["_correction_routing"] = _routing
+                _match["return_owner_agent"] = _owner
+                if _route_id is not None:
+                    _match["assigned_agent_id"] = _route_id
+                print(f"[PIPELINE] Correction ownership: "
+                      f"{_group.get('bounty_id')} owner agent "
+                      f"{_owner} routed to agent {_route_id} "
+                      f"({_routing})")
+                _correction_bounties.append(_match)
                 print(f"[PIPELINE] Correction pickup: "
-                      f"{_row.get('review_id')} reworked first")
+                      f"{_group.get('bounty_id')} "
+                      f"({', '.join(_group.get('review_ids') or [])}) "
+                      f"reworked in oldest-first order")
+            if _plan["queued"]:
+                print(f"[PIPELINE] Correction pickup cap "
+                      f"{_run_cap}/run: {len(_plan['selected'])} "
+                      f"selected, {len(_plan['queued'])} correction "
+                      f"bounty(ies) stay queued in Neon for the "
+                      f"next run (new hunting keeps its slots)")
+            # Corrections first (oldest first), then the scanner
+            # pool in its own order, minus selected/queued
+            # correction bounties (no duplicate or past-cap hunt).
+            _selected_ids = {b.get("bounty_id")
+                             for b in _correction_bounties}
+            bounties = _correction_bounties + [
+                b for b in bounties
+                if b.get("bounty_id") not in _selected_ids
+                and b.get("bounty_id") not in _queued_ids]
             # Fix34: Broadcaster verifies/finds sources; 7
             # specialists 2-8 get WHOLE dataset, verify/pick/work.
             dataset = LAST_SCAN_REPORT.get("bounties_onchain_data")
@@ -3892,7 +4081,12 @@ async def run_bounty_loop(comms=None, scanner_fn=None, process_fn=None,
             attempted_any = False
             pool_outcomes = []
             for bounty in bounties:
-                if not is_attemptable(bounty):
+                # Correction rework is attemptable by construction
+                # (Fleet 1 returned it to be corrected) even when
+                # the scanner pool no longer lists the program.
+                if not (bounty.get("_correction_review_ids")
+                        or bounty.get("_correction_of")) \
+                        and not is_attemptable(bounty):
                     continue  # scanner pool invariant; never staged
                 if capped_bounties and attempted_this_run >= max_bounties_per_run:
                     print(f"[PIPELINE] Run bounty budget reached "
@@ -3902,11 +4096,24 @@ async def run_bounty_loop(comms=None, scanner_fn=None, process_fn=None,
                         f"({max_bounties_per_run} bounties) — ending run.")
                     return
                 result = await _attempt_with_retries(comms, bounty, attempts, process_fn)
-                if bounty.get("_correction_of") and result.get("attempt_ran"):
-                    _mark = getattr(comms, "mark_correction_resubmitted", None)
-                    if _mark is not None:
-                        await _mark(bounty["_correction_of"],
-                                    result.get("review_id"))
+                _correction_ids = list(
+                    bounty.get("_correction_review_ids")
+                    or ([bounty["_correction_of"]]
+                        if bounty.get("_correction_of") else []))
+                # Mark EVERY original returned row resubmitted,
+                # but only after the corrected row was staged.
+                if _correction_ids and result.get("attempt_ran") \
+                        and result.get("staged") is not False:
+                    _mark_all = getattr(
+                        comms, "mark_corrections_resubmitted", None)
+                    _mark = getattr(
+                        comms, "mark_correction_resubmitted", None)
+                    if _mark_all is not None:
+                        await _mark_all(_correction_ids,
+                                        result.get("review_id"))
+                    elif _mark is not None:
+                        for _rid in _correction_ids:
+                            await _mark(_rid, result.get("review_id"))
                 pool_outcomes.append(result)
                 if result.get("attempt_ran"):
                     attempted_this_run += 1

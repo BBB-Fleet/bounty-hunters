@@ -212,6 +212,9 @@ class AgentComms:
             ALTER TABLE bbb_bounty_master_ledger
             ALTER COLUMN estimated_payout DROP DEFAULT;
         """)
+        # Fix36 (Blade Dec 28): dedicated Neon returns columns,
+        # shared Fleet 1 / Fleet 2 contract. Additive only.
+        await self._ensure_return_columns()
         await self._pg_execute("""
             CREATE TABLE IF NOT EXISTS bbb_daily_summaries (
                 id SERIAL PRIMARY KEY,
@@ -230,6 +233,54 @@ class AgentComms:
                 created_at TIMESTAMP DEFAULT NOW()
             );
         """)
+
+    # Fix36 returns columns (additive, IF NOT EXISTS): Fleet 1
+    # returns only missing/incomplete rows by setting
+    # return_status='RETURNED_FOR_CORRECTION' + return_reason +
+    # returned_at; the submitting specialist (return_owner_agent)
+    # pulls the return back; Fleet 2 marks
+    # return_status='FLEET2_CORRECTION_RESUBMITTED' +
+    # resubmitted_at after staging the corrected row.
+    _RETURN_COLUMNS = (
+        ("submitting_agent_id", "INT"),
+        ("submitting_agent_name", "TEXT"),
+        ("return_status", "TEXT DEFAULT 'NONE'"),
+        ("return_owner_agent", "INT"),
+        ("return_reason", "TEXT"),
+        ("returned_at", "TIMESTAMP"),
+        ("resubmitted_at", "TIMESTAMP"),
+    )
+
+    async def _ensure_return_columns(self):
+        if getattr(self, "_return_columns_ready", False):
+            return
+        for name, ddl in self._RETURN_COLUMNS:
+            await self._pg_execute(
+                f"ALTER TABLE bbb_bounty_master_ledger "
+                f"ADD COLUMN IF NOT EXISTS {name} {ddl};")
+        self._return_columns_ready = True
+
+    def _submitting_agent(self, submission, payload_obj):
+        """Submitting specialist/agent for a Neon row: whoever
+        authored/submitted the files owns pulling a return back.
+        Falls back to this comms agent (Closer) so every row has
+        an owner recorded."""
+        for src in (submission, payload_obj):
+            if not isinstance(src, dict):
+                continue
+            for key in ("submitting_agent_id", "return_owner_agent",
+                        "poc_author_agent_id", "author_agent_id",
+                        "assigned_agent_id", "agent_id"):
+                try:
+                    agent_id = int(src.get(key))
+                except (TypeError, ValueError):
+                    continue
+                if 1 <= agent_id <= 11:
+                    name = (src.get("submitting_agent_name")
+                            or src.get("poc_author")
+                            or src.get("agent_name") or "")
+                    return agent_id, str(name)
+        return self.agent_id, self.agent_name
 
     async def save_state(self, key, value):
         state_json = json.dumps({key: value})
@@ -340,6 +391,22 @@ class AgentComms:
         payload_obj = submission.get('submission_payload')
         if not isinstance(payload_obj, dict):
             payload_obj = {}
+        # Fix36: submitting specialist + returns fields on EVERY
+        # Neon row (payload and dedicated columns).
+        submitting_id, submitting_name = self._submitting_agent(
+            submission, payload_obj)
+        _enriched = {**payload_obj,
+                     "submitting_agent_id": submitting_id,
+                     "submitting_agent_name": submitting_name,
+                     "return_owner_agent": submitting_id,
+                     "return_status": payload_obj.get(
+                         "return_status") or "NONE",
+                     "return_reason": payload_obj.get(
+                         "return_reason") or ""}
+        payload_meta = json.dumps(
+            {**_enriched, 'attempt_epoch': ATTEMPT_EPOCH}
+            if not _enriched.get('attempt_epoch') else _enriched)
+        payload_obj = _enriched
         poc_val = submission.get('poc_code')
         if rec_type == 'REAL_RUN' and not (poc_val and str(poc_val).strip()):
             raise ValueError(
@@ -372,6 +439,7 @@ class AgentComms:
                 f"verified_hash={verified_hash_val!r}. Stage it UNSURE/POSSIBLE instead (Fleet 2 never denies)."
             )
 
+        await self._ensure_return_columns()
         await self._pg_execute("""
             INSERT INTO bbb_bounty_master_ledger (
                 review_id, source_fleet, record_type, bounty_platform, bounty_id, bounty_title,
@@ -380,14 +448,18 @@ class AgentComms:
                 consensus_trials, attempt_count, poc_code, formatted_submission, pipeline_standards,
                 evidence_chain_hash, sandbox_build_hash, sandbox_destruction_hash,
                 verified_hash, proof_hash, status, payload,
-                trial_results, source_analysis, created_at
+                trial_results, source_analysis,
+                submitting_agent_id, submitting_agent_name,
+                return_status, return_owner_agent, return_reason,
+                created_at
             ) VALUES (
                 $1, 'fleet2', $2, $3, $4, $5,
                 $6, $7, $8, $9, $10,
                 $11,
                 $12, $13, $14, $15,
                 $16, $17, $18,
-                $19, $20, $21, $22, $23, $24, $25, NOW()
+                $19, $20, $21, $22, $23, $24, $25,
+                $26, $27, 'NONE', $26, NULL, NOW()
             )
             ON CONFLICT (review_id) DO UPDATE SET
                 payload = EXCLUDED.payload,
@@ -408,6 +480,18 @@ class AgentComms:
                     THEN bbb_bounty_master_ledger.status
                     ELSE EXCLUDED.status
                 END,
+                -- Fix36: a re-stage never resets a Fleet 1 return
+                -- (return_status/reason/timestamps preserved);
+                -- ownership is recorded and only filled if absent.
+                submitting_agent_id = COALESCE(
+                    bbb_bounty_master_ledger.submitting_agent_id,
+                    EXCLUDED.submitting_agent_id),
+                submitting_agent_name = COALESCE(
+                    bbb_bounty_master_ledger.submitting_agent_name,
+                    EXCLUDED.submitting_agent_name),
+                return_owner_agent = COALESCE(
+                    bbb_bounty_master_ledger.return_owner_agent,
+                    EXCLUDED.return_owner_agent),
                 -- Fix #11, B-LOW-10: a re-stage must NOT rewrite
                 -- created_at (it means "first staged"); reviewed_at
                 -- records the re-stage time.
@@ -422,7 +506,8 @@ class AgentComms:
              submission.get('sandbox_build_hash'), submission.get('sandbox_destruction_hash'),
              verified_hash_val, proof_hash_val,
              status_val, payload_meta,
-             trial_results_json, source_analysis_json)
+             trial_results_json, source_analysis_json,
+             submitting_id, submitting_name)
 
         proof_display = (proof_hash_val or verified_hash_val or "none")[:16]
         print(f"[{self.agent_name}] ✅ Successfully committed {rev_id} with Proof Hash: {proof_display}...")
@@ -483,19 +568,37 @@ class AgentComms:
             print(f"[{self.agent_name}] ⚠️ has_practice_row_today failed: {e}")
             return False
 
-    async def get_returned_for_correction(self, limit: int = 20) -> list:
-        """Fix35 correction pickup: rows Fleet 1 returned to the
-        Neon console for Fleet 2 to correct (Blade Dec 27).
-        Oldest first; original evidence/history untouched."""
+    async def get_returned_for_correction(self, limit=None) -> list:
+        """Fix35/Fix36 correction pickup: rows Fleet 1 returned to
+        the Neon console for Fleet 2 to correct (Blade Dec 27-28).
+        ALL returned rows are considered (no silent 20-row cutoff
+        starving newer returns), oldest first; the per-run cap and
+        dedupe live in core.correction_loop.plan_correction_pickup.
+        Original evidence/history untouched. `limit` only when a
+        caller explicitly asks for one."""
+        # Dedicated returns column first; old rows Fleet 1
+        # returned via status alone are still picked up, and a
+        # resubmitted row is never re-picked.
+        sql = ("SELECT review_id, bounty_id, bounty_title, "
+               "bounty_platform, platform_url, repo_url, status, "
+               "fleet1_review_notes, payload, attempt_count, "
+               "submitting_agent_id, submitting_agent_name, "
+               "return_status, return_owner_agent, return_reason, "
+               "returned_at, created_at "
+               "FROM bbb_bounty_master_ledger "
+               "WHERE return_status = 'RETURNED_FOR_CORRECTION' "
+               "OR (status = 'RETURNED_FOR_CORRECTION' AND "
+               "COALESCE(return_status, 'NONE') <> "
+               "'FLEET2_CORRECTION_RESUBMITTED') "
+               "ORDER BY COALESCE(returned_at, created_at) ASC, "
+               "id ASC")
         try:
-            rows = await self._pg_fetch(
-                "SELECT review_id, bounty_id, bounty_title, "
-                "bounty_platform, platform_url, repo_url, status, "
-                "fleet1_review_notes, payload, attempt_count, "
-                "created_at FROM bbb_bounty_master_ledger "
-                "WHERE status = 'RETURNED_FOR_CORRECTION' "
-                "ORDER BY created_at ASC, id ASC LIMIT $1",
-                int(limit))
+            await self._ensure_return_columns()
+            if limit is not None and int(limit) > 0:
+                rows = await self._pg_fetch(sql + " LIMIT $1",
+                                            int(limit))
+            else:
+                rows = await self._pg_fetch(sql)
         except Exception as e:
             print(f"[{self.agent_name}] ⚠️ correction pickup failed: {e}")
             return []
@@ -513,9 +616,23 @@ class AgentComms:
                 "platform_url": row["platform_url"],
                 "repo_url": row["repo_url"] or "",
                 "status": row["status"],
-                "correction_notes": row["fleet1_review_notes"] or "",
+                "correction_notes": (row["return_reason"]
+                                     or row["fleet1_review_notes"]
+                                     or ""),
+                "return_status": row["return_status"],
+                "return_owner_agent": row["return_owner_agent"],
+                "return_reason": row["return_reason"] or "",
+                "returned_at": (row["returned_at"].isoformat()
+                                if hasattr(row["returned_at"],
+                                           "isoformat")
+                                else row["returned_at"]),
+                "submitting_agent_id": row["submitting_agent_id"],
+                "submitting_agent_name": row["submitting_agent_name"],
                 "payload": payload if isinstance(payload, dict) else {},
                 "attempt_count": int(row["attempt_count"] or 0),
+                "created_at": (row["created_at"].isoformat()
+                               if hasattr(row["created_at"], "isoformat")
+                               else row["created_at"]),
             })
         return out
 
@@ -525,12 +642,17 @@ class AgentComms:
         a corrected row: status moves on (no re-pickup spam), the
         correction notes/history stay on the row."""
         try:
+            await self._ensure_return_columns()
             await self._pg_execute(
                 "UPDATE bbb_bounty_master_ledger SET "
                 "status = 'FLEET2_CORRECTION_RESUBMITTED', "
+                "return_status = 'FLEET2_CORRECTION_RESUBMITTED', "
+                "resubmitted_at = NOW(), "
                 "fleet1_review_notes = COALESCE(fleet1_review_notes,'') "
                 "|| $2, reviewed_at = NOW() "
-                "WHERE review_id = $1 AND status = 'RETURNED_FOR_CORRECTION'",
+                "WHERE review_id = $1 AND "
+                "(return_status = 'RETURNED_FOR_CORRECTION' OR "
+                "status = 'RETURNED_FOR_CORRECTION')",
                 original_review_id,
                 f" | Fleet 2 corrected and resubmitted as "
                 f"{new_review_id or 'new row'} for Fleet 1 re-review.")
@@ -538,6 +660,18 @@ class AgentComms:
         except Exception as e:
             print(f"[{self.agent_name}] ⚠️ mark resubmitted failed: {e}")
             return False
+
+    async def mark_corrections_resubmitted(self, original_review_ids,
+                                           new_review_id=None):
+        """Mark EVERY original returned row for a bounty after the
+        corrected row is staged (Fix36 dedupe: several returned
+        rows, one rework, all originals closed, history kept)."""
+        marked = []
+        for review_id in original_review_ids or []:
+            if review_id and await self.mark_correction_resubmitted(
+                    review_id, new_review_id):
+                marked.append(review_id)
+        return marked
 
     async def get_attempt_count(self, bounty_id: str) -> int:
         """Highest attempt_count recorded for `bounty_id` (fix #11, item 13).

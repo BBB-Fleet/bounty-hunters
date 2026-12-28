@@ -136,6 +136,62 @@ def _run(cmd, cwd, timeout, env=None):
         return 127, "", f"{type(ex).__name__}: {ex}"
 
 
+def derive_verified_source_remappings(source_files) -> list:
+    """Generic Foundry remappings from fetched verified-source
+    paths, for any no-repo program (Fix36).
+
+    Derived from path structure only, nothing hardcoded to a
+    program: any scoped package `@scope/pkg/...` wherever it was
+    fetched (e.g. under a `verified/<chain>/<address>/` prefix),
+    `forge-std/...` (including the `forge-std/src/...` layout),
+    `lib/<pkg>/...` (including `lib/<pkg>/src/...`, imported as
+    `<pkg>/...`), and `node_modules/...` packages. When the same
+    package was fetched under several prefixes, the shortest
+    prefix wins (deterministic; one remapping per package).
+    """
+    paths = []
+    for f in source_files or []:
+        rel = f.get("path") if isinstance(f, dict) else f
+        rel = str(rel or "").replace("\\", "/").lstrip("/")
+        if rel.lower().endswith(".sol"):
+            paths.append(rel)
+    best = {}  # import prefix -> (priority, target length, target)
+
+    def offer(import_prefix, target, priority=1):
+        cand = (priority, len(target), target)
+        if import_prefix not in best or cand < best[import_prefix]:
+            best[import_prefix] = cand
+
+    for rel in sorted(paths):
+        parts = [seg for seg in rel.split("/") if seg not in ("", ".")]
+        for i, seg in enumerate(parts[:-1]):
+            prefix = "/".join(parts[:i]) + ("/" if i else "")
+            nxt = parts[i + 1]
+            if seg.startswith("@") and len(seg) > 1:
+                # @scope/pkg/... wherever fetched.
+                offer(f"{seg}/{nxt}/", f"{prefix}{seg}/{nxt}/")
+            elif seg == "forge-std":
+                # forge-std/Test.sol, or forge-std/src/Test.sol
+                # imported as forge-std/Test.sol.
+                if nxt == "src":
+                    offer("forge-std/", f"{prefix}forge-std/src/")
+                else:
+                    offer("forge-std/", f"{prefix}forge-std/")
+            elif seg in ("lib", "node_modules"):
+                if nxt.startswith("@") and i + 2 < len(parts):
+                    pkg = parts[i + 2]
+                    offer(f"{nxt}/{pkg}/",
+                          f"{prefix}{seg}/{nxt}/{pkg}/")
+                elif i + 2 < len(parts) and parts[i + 2] == "src":
+                    # lib/<pkg>/src/X.sol imported as <pkg>/X.sol;
+                    # the src layout beats the plain lib layout.
+                    offer(f"{nxt}/", f"{prefix}{seg}/{nxt}/src/",
+                          priority=0)
+                else:
+                    offer(f"{nxt}/", f"{prefix}{seg}/{nxt}/")
+    return sorted(f"{k}={v[2]}" for k, v in best.items())
+
+
 def prepare_verified_source(source_files, workdir: str) -> tuple:
     """Fix35: build from fetched verified source when there is no
     repo (verified-source programs). Writes the exact fetched
@@ -146,8 +202,13 @@ def prepare_verified_source(source_files, workdir: str) -> tuple:
              and str(f.get("path") or "").lower().endswith(".sol")
              and str(f.get("content") or "").strip()]
     if not files:
-        return None, ("gate unverified: repo_url empty and no fetched "
-                      "verified source files to build from")
+        fetched = [f for f in (source_files or [])
+                   if isinstance(f, dict) and f.get("path")]
+        detail = (f"{len(fetched)} fetched file(s), none usable "
+                  f".sol verified source" if fetched else
+                  "no fetched verified source files")
+        return None, (f"gate unverified: repo_url empty and {detail} "
+                      "to build from; not assumed verified")
     root = os.path.join(workdir, "verified_source")
     written = 0
     for f in files:
@@ -162,24 +223,23 @@ def prepare_verified_source(source_files, workdir: str) -> tuple:
     if not written:
         return None, ("gate unverified: fetched verified source had "
                       "no writable .sol files")
-    # Imports like @openzeppelin/... resolve if those files were
-    # fetched under a verified/ prefix: remap to the fetched tree.
-    remaps = []
-    for f in files:
-        rel = str(f["path"]).replace("\\", "/")
-        for marker in ("@openzeppelin/", "@layerzerolabs/", "forge-std/"):
-            i = rel.find(marker)
-            if i > 0:
-                remaps.append(f"{marker}={rel[:i]}{marker}")
+    # Fix36: remappings derived generically from the fetched
+    # paths (any @scope/ package, forge-std, lib/, node_modules),
+    # for every no-repo program — nothing program-specific.
+    remaps = derive_verified_source_remappings(files)
     with open(os.path.join(root, "foundry.toml"), "w") as fh:
         fh.write('[profile.default]\nsrc = "."\nout = "out_bbb"\n'
                  'libs = ["lib"]\nauto_detect_solc = true\n'
                  'bytecode_hash = "none"\n')
         if remaps:
             fh.write("remappings = [%s]\n" % ", ".join(
-                '"%s"' % r for r in sorted(set(remaps))))
+                '"%s"' % r for r in remaps))
     note = _ensure_foundry_config(root)
-    return root, f"built from {written} fetched verified-source file(s); {note}"
+    remap_note = (f"; remappings derived from fetched paths: "
+                  f"{', '.join(remaps)}" if remaps else
+                  "; no package remappings derivable from fetched paths")
+    return root, (f"built from {written} fetched verified-source "
+                  f"file(s); {note}{remap_note}")
 
 
 def prepare_repo(repo_url: str, commit: str, workdir: str) -> tuple:

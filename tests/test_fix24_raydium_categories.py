@@ -66,7 +66,8 @@ class Categories(unittest.TestCase):
             "in-scope address/program list",
             root_cause=["chain unknown: intake could not resolve"],
             analysis=RAYDIUM_ANALYSIS)
-        self.assertEqual(c["denial_category"], "DENIED_SCOPE")
+        self.assertEqual(c["denial_category"],
+                         "RETURNED_FOR_CORRECTION")
         self.assertEqual(c["validity_status"], "not_disproven")
 
     def test_admin_only_is_evidence_not_validity(self):
@@ -75,7 +76,8 @@ class Categories(unittest.TestCase):
         self.assertFalse(a["unauthorized_evidence"])
         c = classify_denial("Admin-signer gate: insufficient",
                             analysis=RAYDIUM_ANALYSIS)
-        self.assertEqual(c["denial_category"], "DENIED_EVIDENCE")
+        self.assertEqual(c["denial_category"],
+                         "RETURNED_FOR_CORRECTION")
         self.assertEqual(c["validity_status"], "not_disproven")
 
     def test_unauthorized_evidence_clears_admin_gate(self):
@@ -87,7 +89,7 @@ class Categories(unittest.TestCase):
     def test_validity_only_on_explicit_disproof(self):
         self.assertEqual(
             classify_denial("no trials ran")["denial_category"],
-            "DENIED_EVIDENCE")
+            "RETURNED_FOR_CORRECTION")
         c = classify_denial("tested and disproven on fork")
         self.assertEqual(c["denial_category"], "DENIED_VALIDITY")
         self.assertEqual(c["validity_status"], "disproven")
@@ -99,8 +101,9 @@ class Categories(unittest.TestCase):
 
 class PayloadAndRender(unittest.TestCase):
     def test_outcome_payload_and_markdown_carry_category(self):
-        # Fix25: scope unverifiable = MORE_RESEARCH_REQUIRED;
-        # DENIED_SCOPE is now only the Fleet 1 review suggestion.
+        # Fix25/Fix36: scope unverifiable =
+        # MORE_RESEARCH_REQUIRED, returned for correction —
+        # never rendered as a denial.
         saved = []
         class Comms:
             async def save_to_handoff(self, sub):
@@ -120,7 +123,8 @@ class PayloadAndRender(unittest.TestCase):
             poc_code="assert True", analysis=RAYDIUM_ANALYSIS,
             source_analysis=RAYDIUM_ANALYSIS))
         payload = saved[0]["submission_payload"]
-        self.assertEqual(payload["denial_category"], "DENIED_SCOPE")
+        self.assertEqual(payload["denial_category"],
+                         "RETURNED_FOR_CORRECTION")
         self.assertEqual(payload["validity_status"], "not_disproven")
         self.assertEqual(payload["chain_status"], "resolved")
         self.assertEqual(payload["chain_source"], "fetched_source")
@@ -128,14 +132,17 @@ class PayloadAndRender(unittest.TestCase):
                          "Solana / Anchor")
         self.assertTrue(payload["admin_signer"]
                         ["requires_authorized_admin"])
-        self.assertEqual(outcome["denial_category"], "DENIED_SCOPE")
+        self.assertEqual(outcome["denial_category"],
+                         "RETURNED_FOR_CORRECTION")
         md = saved[0]["formatted_submission"]
         self.assertEqual(payload["fleet2_outcome"],
                          "MORE_RESEARCH_REQUIRED")
         self.assertEqual(payload["fleet1_review_category"],
-                         "DENIED_SCOPE")
+                         "RETURNED_FOR_CORRECTION")
         self.assertIn("**Fleet 1 review category (suggestion):** "
-                      "DENIED_SCOPE", md)
+                      "RETURNED_FOR_CORRECTION", md)
+        self.assertNotIn("DENIED_EVIDENCE", md)
+        self.assertNotIn("DENIED_SCOPE", md)
         self.assertIn("**Validity:** not_disproven", md)
         self.assertIn("admin-signer hypothesis", md)
 

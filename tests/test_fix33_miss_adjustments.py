@@ -171,11 +171,16 @@ def test_aave_regression_classification_distinguishes_fields():
         reason=reason, category=category, analysis=analysis,
         trial_results=[{"passed": True}] * 3)
     # Candidate stays POSSIBLE (Fleet 2 never denies); the execution
-    # gate is what stopped it; DENIED_EVIDENCE is only Fleet 1's
-    # review category; Fleet 1 verdict not yet made; never PASS.
+    # gate is what stopped it; Fix36: failed validation renders
+    # RETURNED_FOR_CORRECTION, never a denial; Fleet 1 verdict not
+    # yet made; never PASS.
     assert out["candidate_status"] == "POSSIBLE"
     assert out["fleet2_outcome"] == "POSSIBLE"
     assert out["status"] == "FLEET2_POSSIBLE"
     assert out["execution_gate"] == "BLOCKED_SOLIDITY_UNVERIFIED"
-    assert out["fleet1_review_category"] == "DENIED_EVIDENCE"
+    assert out["fleet1_review_category"] == "RETURNED_FOR_CORRECTION"
+    assert out["denial_category"] == "RETURNED_FOR_CORRECTION"
+    assert out["finding_status"] == "POSSIBLE"
+    assert out["evidence_validation"] == "FAILED"
+    assert out["approval"] == "NOT_GRANTED"
     assert out["fleet1_verdict"] == "NOT_YET_REVIEWED"
