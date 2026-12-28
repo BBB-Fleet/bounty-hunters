@@ -136,9 +136,58 @@ def _run(cmd, cwd, timeout, env=None):
         return 127, "", f"{type(ex).__name__}: {ex}"
 
 
+def prepare_verified_source(source_files, workdir: str) -> tuple:
+    """Fix35: build from fetched verified source when there is no
+    repo (verified-source programs). Writes the exact fetched
+    files, path-traversal safe, and makes them forge-buildable.
+    Returns (project_dir, note); (None, exact reason) if no usable
+    verified source was fetched."""
+    files = [f for f in (source_files or []) if isinstance(f, dict)
+             and str(f.get("path") or "").lower().endswith(".sol")
+             and str(f.get("content") or "").strip()]
+    if not files:
+        return None, ("gate unverified: repo_url empty and no fetched "
+                      "verified source files to build from")
+    root = os.path.join(workdir, "verified_source")
+    written = 0
+    for f in files:
+        rel = str(f["path"]).replace("\\", "/").lstrip("/")
+        dest = os.path.normpath(os.path.join(root, rel))
+        if not dest.startswith(os.path.normpath(root) + os.sep):
+            continue
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "w") as fh:
+            fh.write(str(f["content"]))
+        written += 1
+    if not written:
+        return None, ("gate unverified: fetched verified source had "
+                      "no writable .sol files")
+    # Imports like @openzeppelin/... resolve if those files were
+    # fetched under a verified/ prefix: remap to the fetched tree.
+    remaps = []
+    for f in files:
+        rel = str(f["path"]).replace("\\", "/")
+        for marker in ("@openzeppelin/", "@layerzerolabs/", "forge-std/"):
+            i = rel.find(marker)
+            if i > 0:
+                remaps.append(f"{marker}={rel[:i]}{marker}")
+    with open(os.path.join(root, "foundry.toml"), "w") as fh:
+        fh.write('[profile.default]\nsrc = "."\nout = "out_bbb"\n'
+                 'libs = ["lib"]\nauto_detect_solc = true\n'
+                 'bytecode_hash = "none"\n')
+        if remaps:
+            fh.write("remappings = [%s]\n" % ", ".join(
+                '"%s"' % r for r in sorted(set(remaps))))
+    note = _ensure_foundry_config(root)
+    return root, f"built from {written} fetched verified-source file(s); {note}"
+
+
 def prepare_repo(repo_url: str, commit: str, workdir: str) -> tuple:
     """Clone at the recorded commit and make it forge-buildable.
-    Returns (project_dir, note). project_dir None on failure."""
+    Returns (project_dir, note). project_dir None on failure.
+    Fix35: never clone an empty/invalid URL."""
+    if not str(repo_url or "").strip().startswith(("http://", "https://", "git@")):
+        return None, f"gate unverified: repo_url empty/invalid ({repo_url!r}); no clone attempted"
     root = os.path.join(workdir, "repo")
     rc, _o, err = _run(["git", "clone", "--quiet", "--depth", "1",
                         "--recurse-submodules", "--shallow-submodules",
@@ -306,9 +355,18 @@ async def verify_with_foundry(analysis: dict, target: dict, bounty: dict, llm=No
             project = prepared_dir
         else:
             work = tempfile.mkdtemp(prefix="bbb_foundry_")
-            project, note = await asyncio.to_thread(prepare_repo, repo_url, commit, work)
+            if repo_url.strip().startswith(("http://", "https://", "git@")):
+                project, note = await asyncio.to_thread(prepare_repo, repo_url, commit, work)
+                stage = "clone"
+            else:
+                # Verified-source program, no repo: build from the
+                # fetched verified source. Never clone ''.
+                project, note = await asyncio.to_thread(
+                    prepare_verified_source, files, work)
+                stage = "verified_source"
+            res["source_note"] = note
             if not project:
-                res.update(stage="clone", reason=note)
+                res.update(stage=stage, reason=note)
                 return res
         full = os.path.join(project, target_file)
         if os.path.isfile(full):

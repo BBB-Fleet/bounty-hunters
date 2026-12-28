@@ -150,7 +150,10 @@ def classify_fleet2_outcome(reason="", category=None, analysis=None,
         why = ("the specialist's analysis read the fetched code and "
                "reported no actionable finding in the files it reviewed; "
                "those files are recorded so later tries read others")
+    from core.correction_loop import wording_fields
+    _w = wording_fields(outcome)
     return {
+        **_w,
         "candidate_status": NO_FINDING if (no_finding and outcome == UNSURE)
                             else outcome,
         "execution_gate": execution_gate_for(text, outcome_kind),
@@ -159,17 +162,22 @@ def classify_fleet2_outcome(reason="", category=None, analysis=None,
         "fleet2_outcome": outcome,
         "fleet2_outcome_reason": why,
         "status": STATUS_BY_OUTCOME[outcome],
-        "fleet1_review_category": review_category,
-        # Legacy alias so existing Fleet 1 readers keep working; it
-        # is a review suggestion, not a Fleet 2 denial.
-        "denial_category": review_category,
+        # Fix35: POSSIBLE is returned for correction, never
+        # DENIED_EVIDENCE. Legacy alias carries the same value.
+        "fleet1_review_category": _w["fleet1_review_category"]
+            if outcome == POSSIBLE else review_category,
+        "denial_category": _w["fleet1_review_category"]
+            if outcome == POSSIBLE else review_category,
         "validity_status": category.get("validity_status",
                                         "not_disproven"),
     }
 
 
 def pass_outcome() -> dict:
+    from core.correction_loop import wording_fields
+    _w = wording_fields(PASS, gate_passed=True)
     return {
+        **_w,
         "candidate_status": PASS,
         "execution_gate": "PASSED",
         "fleet1_verdict": "NOT_YET_REVIEWED",

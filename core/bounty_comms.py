@@ -404,7 +404,7 @@ class AgentComms:
                 -- Never overwrite a Fleet 1-side decision (fix #7): a
                 -- re-stage must not reset APPROVED/REJECTED/HOLD.
                 status = CASE
-                    WHEN bbb_bounty_master_ledger.status IN ('FLEET1_APPROVED', 'FLEET1_REJECTED', 'FLEET1_REVIEW_HOLD')
+                    WHEN bbb_bounty_master_ledger.status IN ('FLEET1_APPROVED', 'FLEET1_REJECTED', 'FLEET1_REVIEW_HOLD', 'RETURNED_FOR_CORRECTION', 'FLEET2_CORRECTION_RESUBMITTED')
                     THEN bbb_bounty_master_ledger.status
                     ELSE EXCLUDED.status
                 END,
@@ -481,6 +481,62 @@ class AgentComms:
             return row is not None
         except Exception as e:
             print(f"[{self.agent_name}] ⚠️ has_practice_row_today failed: {e}")
+            return False
+
+    async def get_returned_for_correction(self, limit: int = 20) -> list:
+        """Fix35 correction pickup: rows Fleet 1 returned to the
+        Neon console for Fleet 2 to correct (Blade Dec 27).
+        Oldest first; original evidence/history untouched."""
+        try:
+            rows = await self._pg_fetch(
+                "SELECT review_id, bounty_id, bounty_title, "
+                "bounty_platform, platform_url, repo_url, status, "
+                "fleet1_review_notes, payload, attempt_count, "
+                "created_at FROM bbb_bounty_master_ledger "
+                "WHERE status = 'RETURNED_FOR_CORRECTION' "
+                "ORDER BY created_at ASC, id ASC LIMIT $1",
+                int(limit))
+        except Exception as e:
+            print(f"[{self.agent_name}] ⚠️ correction pickup failed: {e}")
+            return []
+        out = []
+        for row in rows or []:
+            payload = row["payload"]
+            if isinstance(payload, str):
+                try: payload = json.loads(payload)
+                except Exception: payload = {}
+            out.append({
+                "review_id": row["review_id"],
+                "bounty_id": row["bounty_id"],
+                "bounty_title": row["bounty_title"],
+                "bounty_platform": row["bounty_platform"],
+                "platform_url": row["platform_url"],
+                "repo_url": row["repo_url"] or "",
+                "status": row["status"],
+                "correction_notes": row["fleet1_review_notes"] or "",
+                "payload": payload if isinstance(payload, dict) else {},
+                "attempt_count": int(row["attempt_count"] or 0),
+            })
+        return out
+
+    async def mark_correction_resubmitted(self, original_review_id,
+                                          new_review_id=None):
+        """Close the loop on the original row after Fleet 2 stages
+        a corrected row: status moves on (no re-pickup spam), the
+        correction notes/history stay on the row."""
+        try:
+            await self._pg_execute(
+                "UPDATE bbb_bounty_master_ledger SET "
+                "status = 'FLEET2_CORRECTION_RESUBMITTED', "
+                "fleet1_review_notes = COALESCE(fleet1_review_notes,'') "
+                "|| $2, reviewed_at = NOW() "
+                "WHERE review_id = $1 AND status = 'RETURNED_FOR_CORRECTION'",
+                original_review_id,
+                f" | Fleet 2 corrected and resubmitted as "
+                f"{new_review_id or 'new row'} for Fleet 1 re-review.")
+            return True
+        except Exception as e:
+            print(f"[{self.agent_name}] ⚠️ mark resubmitted failed: {e}")
             return False
 
     async def get_attempt_count(self, bounty_id: str) -> int:
